@@ -1,0 +1,9 @@
+name: wikileaks_scrap
+dependencies:
+  - python=3.9  # Specify a compatible Python version
+  - pip
+  - pip:
+      - numpy==1.24.3
+      - pandas==1.5.3
+      - selenium
+      - tqdm

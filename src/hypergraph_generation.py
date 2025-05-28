@@ -18,7 +18,7 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
     output_dir = cfg.networks.output_dir
 
     # Generate the hypergraph
-    hypergraph = create_hypergraph(cfg.networks.input_dir)
+    hypergraph = create_hypergraph(cfg.networks.input_dir,cfg.networks.dataset_name)
     print(f"Hypergraph generated with type: {cfg.networks.network_type}")
     # Ensure the output directory exists
     os.makedirs(output_dir, exist_ok=True)
