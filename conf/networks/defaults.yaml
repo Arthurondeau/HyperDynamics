@@ -1,12 +1,18 @@
-network_type: RandomHyperGraph #Type of hypergraph to instantiate
-dataset_name: WORLDREP #Name of the dataset to be used
+network_name: US_Cables_Clean #Type of hypergraph to instantiate
+dataset_name: US_Cables_Clean #Name of the dataset to be used choose among the list [US_Cables, US_Cables_Clean, US_Cables_Unclassified, WORLDREP, email-eu, email-enron,email-enron-core,co-authors-mag,email-eu,coauth-DBLP,email-enron,senate-bills,senate-committees]]
 
 input_dir: ${hydra:runtime.cwd}/datasets/${networks.dataset_name} #Input directory for the generated hypergraph
 output_dir: ${hydra:runtime.cwd}/networks/${networks.dataset_name} #Output directory for the generated hypergraph
 project_clique: True #True if you want to use the projected clique
-W_weights_type: normal #Type of weights of the hyperedge weight matrix W
 EDVW_params:
+  EDVW: True
   R_type: normal #Type of EDVW weight of the vertex-weight matrix R
+  W_type: uniform # {uniform, random_uniform} #Type of EDVW weight of the hyperedge weight matrix W
+
+US_Cables:
+  timespan: 2000-2012 #Time span of the dataset
+US_Cables_Unclassified:
+  timespan: 2000-2012 #Time span of the dataset
 RandomHyperGraph:
   _target_: src.utils.networks_dict.RandomHyperGraph
   n: 5  # Int, Number of nodes
@@ -15,5 +21,9 @@ RandomHyperGraph:
   seed: None  # Seed for the random number generator
   EDVW: true  # If true, use the vertex-weight matrix R model
   weighted: true  # If true, use the hyperedge weight matrix W model
+subgraph: False # If true, use the subgraph model
+subgraph_size: 0.05 # Ratio of the subgraph model (ratio of kept hyperedges)
 
 
+senate-bills:
+  EDVW_method: 'majority_ratio' # Method to compute the EDVW weights on senate-bills dataset

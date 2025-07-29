@@ -6,3 +6,4 @@ defaults:
   - models: defaults
   - networks : defaults
   - datasets: defaults
+  - edge_prediction: defaults

@@ -14,15 +14,17 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
         cfg (DictConfig): Configuration object loaded by Hydra.
     """
     # Extract parameters from the configuration
-    hypergraph_name = cfg.networks.network_type
+    hypergraph_name = cfg.networks.network_name
     output_dir = cfg.networks.output_dir
 
     # Generate the hypergraph
-    hypergraph = create_hypergraph(cfg.networks.input_dir)
-    print(f"Hypergraph generated with type: {cfg.networks.network_type}")
+    dataset_name = cfg.networks.input_dir,cfg.networks.dataset_name
+    hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(cfg.networks.input_dir,cfg.networks.dataset_name,cfg)
+    
+    print(f"Hypergraph generated with type: {cfg.networks.network_name}")
     # Ensure the output directory exists
     os.makedirs(output_dir, exist_ok=True)
-
+    
     # Define the output file path
     output_file = os.path.join(output_dir, hypergraph_name + '.json')
 
@@ -33,4 +35,4 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
 
     print(f"Hypergraph saved to {output_file}")
 
-    return hypergraph
+    return hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping

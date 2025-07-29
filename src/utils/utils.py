@@ -10,6 +10,9 @@ from sqlalchemy import create_engine, inspect
 import pandas as pd
 import os 
 from datasets import load_dataset
+from scipy.stats import mannwhitneyu
+import scipy.sparse as sp
+from typing import Union, Tuple
 
 def EDVW_vertex_weights(H: xgi.Hypergraph, R_type: str) -> np.ndarray:
     """
@@ -191,15 +194,653 @@ def random_walk_P(R:np.ndarray,W:np.ndarray) -> int:
       matrix.
     """
     
-    
-    # create diagonal matrix with entries d(v)
-    D_V = degree_matrix(W)
+    print("Unique values in W:", np.unique(W))
 
-    # create prob trans matrix
-    P = np.linalg.inv(D_V).dot(W).dot(R)
-    P = np.transpose(P) # since we're using column vectors
+    # Assume W: |V| x |E|, R: |E| x |V|
+    W = sp.csr_matrix(W)
+    R = sp.csr_matrix(R)
 
+    # Degree matrices (diagonal)
+    d_v = np.array(W.dot(np.ones(W.shape[1]))).flatten()  # sum over edges
+    d_e = np.array(R.dot(np.ones(R.shape[1]))).flatten()  # sum over vertices
+
+    D_V_inv = sp.diags(1.0 / np.where(d_v == 0, 1, d_v))  # avoid div by 0
+    D_E_inv = sp.diags(1.0 / np.where(d_e == 0, 1, d_e))
+
+    # Efficient computation
+    P = D_V_inv.dot(W).dot(D_E_inv).dot(R)
+    """
+    # P is now a sparse matrix, convert to dense if needed
+    P = P.todense() if sp.issparse(P) else P
+    """
     return P
+
+
+import numpy as np
+
+import numpy as np
+
+import numpy as np
+
+import numpy as np
+
+def score_walk_matrix_safe(P: np.ndarray, max_K: int = 100) -> np.ndarray:
+    """
+    Compute score matrix S = (1/K) * sum_{i=1}^K P^i,
+    stopping when:
+    - S contains no zero values, and
+    - percentage change from previous S is above 0
+
+    Parameters:
+    -----------
+    P : np.ndarray
+        Transition matrix (V x V)
+    max_K : int
+        Maximum number of steps to avoid infinite loops
+
+    Returns:
+    --------
+    np.ndarray
+        Final score matrix S
+    """
+    print('Transition matrix statistics:')
+    print('shape:', P.shape)
+    print('zero entries in P:', np.sum(P == 0))
+
+    S = np.zeros_like(P)
+    prev_S_avg = None
+    K = 0
+
+    while K < max_K:
+        K += 1
+        Pk = np.linalg.matrix_power(P, K)
+        S += Pk
+        S_avg = S / K
+
+        num_zeros = np.sum(S_avg == 0)
+
+        if prev_S_avg is not None:
+            # L1 norm of difference
+            delta = np.sum(np.abs(S_avg - prev_S_avg))
+            base = np.sum(np.abs(prev_S_avg)) + 1e-10  # Avoid division by 0
+            percent_change = (delta / base) * 100
+        else:
+            percent_change = np.inf  # First iteration
+
+        print(f"Step k={K}: zeros={num_zeros}, % change from prev = {percent_change:.6f}%")
+
+        if num_zeros == 0 and percent_change > 0:
+            print(f"✅ Stopping at k = {K}: no zeros and S changed.")
+            break
+
+        prev_S_avg = S_avg.copy()
+
+    if K == max_K:
+        print(f"⚠️ Reached max_K = {max_K} without full convergence.")
+
+    print('Final score matrix statistics:')
+    print('non-zeros:', np.count_nonzero(S_avg))
+    print('zeros:', np.sum(S_avg == 0))
+    print('min:', np.min(S_avg))
+    print('max:', np.max(S_avg))
+    print('mean:', np.mean(S_avg))
+    print('std:', np.std(S_avg))
+
+    return S_avg
+
+def score_walk_matrix(P: np.ndarray, K: int = 10000) -> np.ndarray:
+    """
+    Compute score matrix S = (1/K) * sum_{i=1}^K P^i,
+    stopping when:
+    - S contains no zero values, and
+    - percentage change from previous S is above 0
+
+    Parameters:
+    -----------
+    P : np.ndarray
+        Transition matrix (V x V)
+    max_K : int
+        Maximum number of steps to avoid infinite loops
+
+    Returns:
+    --------
+    np.ndarray
+        Final score matrix S
+    """
+    print('Transition matrix statistics:')
+    print('shape:', P.shape)
+    print('zero entries in P:', np.sum(P == 0))
+
+    # Initialize score matrix S
+    S = np.zeros_like(P)
+
+    # Number of steps in the random walk
+
+    # Accumulate matrix powers P^1 + P^2 + ... + P^K
+    for k in range(1, K + 1):
+        Pk = np.linalg.matrix_power(P, k)
+        S += Pk
+
+
+    print(f"Computed score matrix S after {K} steps.")
+    print('Final score matrix statistics:')
+    print('non-zeros:', np.count_nonzero(S))
+    print('zeros:', np.sum(S == 0))
+
+    return S/K
+
+
+def score_walk_matrix_sparse_outdated(P: sp.csr_matrix, K: int = 10000, tol: float = 1e-6) -> np.ndarray:
+    """
+    Compute sparse score matrix S = (1/K) * sum_{i=1}^K P^i,
+    stopping early if:
+    - S contains no zero entries (in dense form), AND
+    - relative Frobenius norm change < tol
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V)
+    K : int
+        Maximum number of steps
+    tol : float
+        Convergence tolerance for early stopping
+
+    Returns
+    -------
+    np.ndarray
+        Final score matrix S (dense)
+    """
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+
+    for k in range(1, K + 1):
+        prev_S = S.copy()
+        S += Pk
+        Pk = Pk @ P  # Efficient sparse matrix multiplication
+
+        # Compute convergence statistics every few steps to save time
+        if k % 5 == 0 or k == K:
+            delta = sp.linalg.norm(S - prev_S)
+            norm_prev = sp.linalg.norm(prev_S) + 1e-10
+            rel_change = delta / norm_prev
+
+            # Early stopping: if support is full + converged
+            support_dense = S.toarray()
+            full_support = np.all(support_dense > 0)
+            if full_support and rel_change < tol:
+                print(f"Early stop at step {k}: full support + rel change = {rel_change:.2e}")
+                break
+
+    # Return dense normalized version
+    final_S = S.toarray() / k
+    print(f"Computed score matrix S after {k} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+    return final_S
+
+import numpy as np
+import scipy.sparse as sp
+
+def score_walk_matrix_sparse_original(P: sp.csr_matrix, K: int = 10000, tol: float = 1e-6) -> np.ndarray:
+    """
+    Compute sparse score matrix S = (1/K) * sum_{i=1}^K P^i,
+    stopping early if:
+    - S contains no zero entries (in dense form), AND
+    - relative Frobenius norm change < tol
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V)
+    K : int
+        Maximum number of steps
+    tol : float
+        Convergence tolerance for early stopping
+
+    Returns
+    -------
+    np.ndarray
+        Final score matrix S (dense)
+    """
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+
+    for k in range(1, K + 1):
+        prev_S = S.copy()
+        S += Pk
+        Pk = Pk @ P  # Efficient sparse matrix multiplication
+
+        # Compute convergence statistics every few steps to save time
+        if k % 5 == 0 or k == K:
+            delta = sp.linalg.norm(S - prev_S)
+            norm_prev = sp.linalg.norm(prev_S) + 1e-10
+            rel_change = delta / norm_prev
+
+            # Early stopping: if support is full + converged
+            support_dense = S.toarray()
+            full_support = np.all(support_dense > 0)
+            if full_support and rel_change < tol:
+                print(f"Early stop at step {k}: full support + rel change = {rel_change:.2e}")
+                break
+
+    # Return dense normalized version
+    final_S = S.toarray() / k
+    print(f"Computed score matrix S after {k} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+    return final_S
+def score_walk_matrix_sparse_old(P: sp.csr_matrix, K: int = 10000, tol: float = 1e-6, stationary_tol: float = 1e-5) -> np.ndarray:
+    """
+    Compute sparse score matrix S = (1/K) * sum_{i=1}^K P^i,
+    stopping early if:
+    - S contains no zero entries (in dense form), AND
+    - relative Frobenius norm change < tol
+
+    Additionally checks if P^k appears to have converged to stationary (rows ≈ equal).
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V)
+    K : int
+        Maximum number of steps
+    tol : float
+        Convergence tolerance for early stopping
+    stationary_tol : float
+        Threshold for checking if P^k rows have converged to same distribution
+
+    Returns
+    -------
+    np.ndarray
+        Final score matrix S (dense)
+    """
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+
+    for k in range(1, K + 1):
+        prev_S = S.copy()
+        S += Pk
+        Pk = Pk @ P  # Efficient sparse matrix multiplication
+
+        # Check convergence statistics
+        if k % 5 == 0 or k == K:
+            delta = sp.linalg.norm(S - prev_S)
+            norm_prev = sp.linalg.norm(prev_S) + 1e-10
+            rel_change = delta / norm_prev
+
+            support_dense = S.toarray()
+            full_support = np.all(support_dense > 0)
+
+            # --- Check if P^k rows have converged to stationary ---
+            Pk_dense = Pk.toarray()
+            max_row_diff = max(
+                np.linalg.norm(Pk_dense[i] - Pk_dense[j], ord=1)
+                for i in range(Pk_dense.shape[0])
+                for j in range(i + 1, Pk_dense.shape[0])
+            )
+            if max_row_diff < stationary_tol:
+                print(f"[Warning] P^{k} appears stationary (max row diff = {max_row_diff:.2e})")
+
+            if full_support and rel_change < tol:
+                print(f"Early stop at step {k}: full support + rel change = {rel_change:.2e}")
+                break
+
+    final_S = S.toarray() / k
+    print(f"Computed score matrix S after {k} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+    return final_S
+
+def score_walk_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
+                             tol: float = 1e-6,
+                             stationary_tol: float = 1e-5,
+                             temporal_tol: float = 1e-6,
+                             verbose: bool = True):
+    """
+    Compute score matrix S = (1/K) * sum_{i=1}^K P^i and check convergence to stationarity.
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V)
+    K : int
+        Maximum number of steps
+    tol : float
+        Convergence tolerance for early stopping based on score change
+    stationary_tol : float
+        Threshold for checking if rows of P^k are approximately equal (mixing)
+    temporal_tol : float
+        Threshold for checking if P^k ≈ P^{k-1} (stationary)
+    verbose : bool
+        Whether to print detailed diagnostics
+
+    Returns
+    -------
+    S : np.ndarray
+        Final score matrix (dense)
+    convergence_step : int | None
+        Step at which P^k converged to stationary distribution (None if not detected)
+    """
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+    Pk_prev_dense = None
+    convergence_steps = []
+
+    for k in range(1, K + 1):
+        prev_S = S.copy()
+        S += Pk
+        Pk_dense = Pk.toarray()
+
+        # -- Temporal convergence: P^k ≈ P^{k-1}
+        if Pk_prev_dense is not None:
+            delta_Pk = np.linalg.norm(Pk_dense - Pk_prev_dense, ord='fro')
+        else:
+            delta_Pk = np.inf
+
+        # -- Mixing: check row similarity
+        max_row_diff = max(
+            np.linalg.norm(Pk_dense[i] - Pk_dense[j], ord=1)
+            for i in range(Pk_dense.shape[0])
+            for j in range(i + 1, Pk_dense.shape[0])
+        )
+
+        if verbose and (k % 5 == 0 or k == K):
+            print(f"Step {k:4d} | Δ(P^k): {delta_Pk:.2e} | Max row diff: {max_row_diff:.2e}")
+
+        # Save for next step
+        Pk_prev_dense = Pk_dense.copy()
+        Pk = Pk @ P
+
+        # Score matrix convergence check (optional early stop)
+        delta = sp.linalg.norm(S - prev_S)
+        norm_prev = sp.linalg.norm(prev_S) + 1e-10
+        rel_change = delta / norm_prev
+
+        support_dense = S.toarray()
+        full_support = np.all(support_dense > 0)
+
+        #if convergence_steps is None and delta_Pk < temporal_tol and max_row_diff < stationary_tol:
+        if delta_Pk < temporal_tol:
+            convergence_steps.append(k)
+            print(f"\n[✓] P^{k} has converged to stationarity:")
+            print(f"    - Max row difference = {max_row_diff:.2e}")
+            print(f"    - Frobenius Δ(P^k)   = {delta_Pk:.2e}")
+
+        if full_support and rel_change < tol:
+            print(f"\n[✓] Early stop at step {k}: full support + stable score matrix (ΔS = {rel_change:.2e})")
+            break
+
+    final_S = S.toarray() / k
+    print(f"\nComputed score matrix S after {k} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+    return final_S, min(convergence_steps) if len(convergence_steps) >=1 else None
+
+def score_walk_k_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
+                             tol: float = 1e-6,
+                             stationary_tol: float = 1e-5,
+                             temporal_tol: float = 1e-6,
+                             verbose: bool = True):
+    """
+    Compute score matrix S = (1/K) * P^k and check convergence to stationarity.
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V)
+    K : int
+        Maximum number of steps
+    tol : float
+        Convergence tolerance for early stopping based on score change
+    stationary_tol : float
+        Threshold for checking if rows of P^k are approximately equal (mixing)
+    temporal_tol : float
+        Threshold for checking if P^k ≈ P^{k-1} (stationary)
+    verbose : bool
+        Whether to print detailed diagnostics
+
+    Returns
+    -------
+    S : np.ndarray
+        Final score matrix (dense)
+    convergence_step : int | None
+        Step at which P^k converged to stationary distribution (None if not detected)
+    """
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+
+    #Compute S = P^K 
+    S = sp.linalg.matrix_power(P,K)
+    # Convert in dense matrix score
+    final_S = S.toarray() / K
+    print(f"\nComputed score matrix S for {K} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+    return final_S, None
+
+
+def check_markov_chain_convergence(P: sp.csr_matrix, K: int = 10000,
+                                    stationary_tol: float = 1e-5,
+                                    temporal_tol: float = 1e-6,
+                                    verbose: bool = True):
+    """
+    Check whether the Markov chain has converged to stationarity and/or is well mixed.
+    Returns the step k at which it converged, or None if not.
+    """
+    Pk = P.copy()
+    Pk_prev = None
+
+    for k in range(1, K + 1):
+        Pk_dense = Pk.toarray()
+
+        # 1. Check row uniformity (mixing)
+        max_row_diff = max(
+            np.linalg.norm(Pk_dense[i] - Pk_dense[j], ord=1)
+            for i in range(Pk_dense.shape[0])
+            for j in range(i + 1, Pk_dense.shape[0])
+        )
+
+        # 2. Check if matrix is not changing anymore (stationarity)
+        if Pk_prev is not None:
+            delta_Pk = np.linalg.norm(Pk_dense - Pk_prev, ord='fro')
+        else:
+            delta_Pk = np.inf
+
+        if verbose and (k % 5 == 0 or k == K):
+            print(f"Step {k:4d} | Δ(P^k): {delta_Pk:.2e} | Max row diff: {max_row_diff:.2e}")
+
+        # Report status
+        if max_row_diff < stationary_tol and delta_Pk < temporal_tol:
+            if verbose:
+                print(f"\n[✓] Converged at step {k}:")
+                print(f"    - All rows ≈ equal (mixed), max diff = {max_row_diff:.2e}")
+                print(f"    - Matrix stable over time, Δ(P^k) = {delta_Pk:.2e}")
+            return k
+
+        Pk_prev = Pk_dense
+        Pk = Pk @ P  # next power
+
+    if verbose:
+        print("\n[!] Reached maximum steps without full convergence.")
+        print(f"    Final max row diff: {max_row_diff:.2e}")
+        print(f"    Final Δ(P^k): {delta_Pk:.2e}")
+    return None
+
+import numpy as np
+from itertools import combinations
+
+import numpy as np
+
+def jensen_shannon_divergence(p, q):
+    """
+    Compute Jensen-Shannon divergence between two distributions.
+    Also prints the portion of unsafe (zero) values replaced in p, q, and m.
+    """
+    p = np.asarray(p)
+    q = np.asarray(q)
+    m = 0.5 * (p + q)
+
+    # Count unsafe (zero) values before replacement
+    p_unsafe_ratio = np.sum(p == 0) / len(p)
+    q_unsafe_ratio = np.sum(q == 0) / len(q)
+    m_unsafe_ratio = np.sum(m == 0) / len(m)
+
+    #print(f"Unsafe values (zeros) - p: {p_unsafe_ratio:.2%}, q: {q_unsafe_ratio:.2%}, m: {m_unsafe_ratio:.2%}")
+
+    # Replace zeros to avoid log(0)
+    #p_safe = np.where(p == 0, 1, p)
+   #q_safe = np.where(q == 0, 1, q)
+    #m_safe = np.where(m == 0, 1, m)
+
+    kl_pm = np.sum(p * np.log2(p / m))
+    kl_qm = np.sum(q * np.log2(q / m))
+
+    return 0.5 * (kl_pm + kl_qm)
+
+
+def generalized_js_divergence(distributions, weights=None):
+    """
+    Compute the Generalized Jensen-Shannon divergence over multiple distributions.
+    """
+    distributions = np.array(distributions)  # shape (t, K)
+    t, K = distributions.shape
+    
+    if weights is None:
+        weights = np.full(t, 1.0 / t)
+    else:
+        weights = np.asarray(weights)
+
+    # Mixture distribution r(x)
+    r = np.sum(weights[:, None] * distributions, axis=0)
+    #r_safe = np.where(r == 0, 1, r)
+
+    gjs = 0.0
+    for i in range(t):
+        pi = distributions[i]
+        #pi_safe = np.where(pi == 0, 1, pi)
+        #gjs += weights[i] * np.sum(pi * np.log2(pi_safe / r_safe))
+        gjs += weights[i] * np.sum(pi * np.log2(pi / r))
+
+    return gjs
+
+def compute_hyperedge_scores(hyperedges, S, node_map, methods):
+    """
+    Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
+    
+    Parameters:
+    - hyperedges: List of hyperedges (each is a list of node IDs)
+    - S: np.ndarray of shape (n_nodes, n_features), each row is a probability distribution
+    - node_map: dict mapping node IDs to row indices in S
+    - methods: list of method names: ['js', 'generalized_js']
+    
+    Returns:
+    - scores: dict from method name to array of scores
+    """
+    scores = {}
+    print('S:', S)
+    for method in methods:
+        method_scores = []
+
+        for hyperedge in hyperedges:
+            nodes = [node_map[n] for n in hyperedge if n in node_map]
+            if len(nodes) <= 1:
+                method_scores.append(0.0)
+                continue
+
+            if method == 'js':  # LRW-JS
+                total_js = 0.0
+                pair_count = 0
+                for i, j in combinations(nodes, 2):
+                    Si = S[i]
+                    Sj = S[j]
+                    js = jensen_shannon_divergence(Si, Sj)
+                    total_js += js
+                    pair_count += 1
+                avg_js = total_js / pair_count if pair_count > 0 else 0.0
+                score = 1 - avg_js
+                method_scores.append(score)
+
+            elif method == 'js_generalized':  # LRW-GJS
+                t = len(nodes)
+                distributions = S[nodes]
+                gjs = generalized_js_divergence(distributions)
+                score = 1 - gjs / np.log2(t)
+                method_scores.append(score)
+
+        scores[method] = np.array(method_scores)
+
+
+    return scores
+
+def compute_pairwise_hyperedge_scores(hyperedges, S, node_map, methods):
+    """
+    Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
+    
+    Parameters:
+    - hyperedges: List of hyperedges (each is a list of node IDs)
+    - S: np.ndarray of shape (n_nodes, n_features), each row is a probability distribution
+    - node_map: dict mapping node IDs to row indices in S
+    - methods: list of method names: ['js', 'generalized_js']
+    
+    Returns:
+    - scores: dict from method name to array of scores
+    """
+    print("Computing pairwise hyperedge scores...")
+    scores = {}
+    method_scores = []
+    method = 'js'
+    for hyperedge in hyperedges:
+        nodes_index = [node_map[n] for n in hyperedge if n in node_map]
+        if len(nodes_index) <= 1:
+            method_scores.append(0.0)
+            continue
+        if method == 'js':  # LRW-JS
+            total_js = 0.0
+            pair_count = 0
+            for i, j in combinations(nodes_index, 2):
+                Si = S[i]  # Exclude last two elements
+                Sj = S[j]
+                """
+                # Create a boolean mask where both Si and Sj are non-zero
+                mask = (Si != 0) & (Sj != 0)
+                # Apply the mask to filter out zero entries at the same index
+                Si = Si[mask]
+                Sj = Sj[mask]
+                """
+
+                js = jensen_shannon_divergence(Si, Sj)
+                total_js += js
+                pair_count += 1
+            avg_js = total_js / pair_count if pair_count > 0 else 0.0
+            score = 1 - avg_js
+            method_scores.append(score)
+
+    scores[method] = np.array(method_scores)
+
+
+    return scores
+
 
 def degree_matrix(X:np.ndarray)-> np.ndarray:
     """
@@ -408,3 +1049,84 @@ def gh_rank(universe, pi_list):
     r=0.40
     rankings = compute_pr(P, r, n)
     return universe[np.argsort(rankings)]
+
+
+def compute_AUC_U_test(test_pos_scores, test_neg_scores, alternative='greater') -> float:
+    # Compute AUC using Mann–Whitney U Test
+    U, _ = mannwhitneyu(test_pos_scores, test_neg_scores, alternative='greater')
+    auc = U / (len(test_pos_scores) * len(test_neg_scores))
+
+    print(f"\nAUC based on GJS divergence: {auc:.4f}")
+    return auc
+
+
+import numpy as np
+from itertools import combinations
+from concurrent.futures import ProcessPoolExecutor
+from typing import List, Dict
+
+# Assumes jensen_shannon_divergence and generalized_js_divergence are defined elsewhere
+
+def _score_hyperedge(hyperedge, S, node_map, methods):
+    """
+    Compute scores for a single hyperedge across all methods.
+    Returns: dict of method -> score
+    """
+    nodes = [node_map[n] for n in hyperedge if n in node_map]
+    if len(nodes) <= 1:
+        return {method: 0.0 for method in methods}
+
+    scores = {}
+    for method in methods:
+        if method == 'js':
+            total_js = 0.0
+            pair_count = 0
+            for i, j in combinations(nodes, 2):
+                Si = S[i]
+                Sj = S[j]
+                js = jensen_shannon_divergence(Si, Sj)
+                total_js += js
+                pair_count += 1
+            avg_js = total_js / pair_count if pair_count > 0 else 0.0
+            scores[method] = 1 - avg_js
+
+        elif method == 'js_generalized':
+            t = len(nodes)
+            distributions = S[nodes]
+            gjs = generalized_js_divergence(distributions)
+            scores[method] = 1 - gjs / np.log2(t)
+
+        else:
+            scores[method] = 0.0  # Unknown method fallback
+
+    return scores
+
+
+def compute_hyperedge_scores_paral(hyperedges: List[List[int]],
+                             S: np.ndarray,
+                             node_map: Dict[int, int],
+                             methods: List[str],
+                             max_workers: int = None) -> Dict[str, np.ndarray]:
+    """
+    Parallelized computation of hyperedge scores.
+    
+    Returns:
+    - dict mapping each method name to a NumPy array of scores (in original hyperedge order)
+    """
+    from functools import partial
+
+    scores_dict = {method: [0.0] * len(hyperedges) for method in methods}
+
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        func = partial(_score_hyperedge, S=S, node_map=node_map, methods=methods)
+        results = list(executor.map(func, hyperedges))
+
+    for idx, method_scores in enumerate(results):
+        for method in methods:
+            scores_dict[method][idx] = method_scores[method]
+
+    for method in methods:
+        scores_dict[method] = np.array(scores_dict[method])
+
+    return scores_dict
+
