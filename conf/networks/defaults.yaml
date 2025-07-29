@@ -13,6 +13,8 @@ US_Cables:
   timespan: 2000-2012 #Time span of the dataset
 US_Cables_Unclassified:
   timespan: 2000-2012 #Time span of the dataset
+US_Cables_Clean:
+  timespan: 2000-2012 #Time span of the dataset
 RandomHyperGraph:
   _target_: src.utils.networks_dict.RandomHyperGraph
   n: 5  # Int, Number of nodes
