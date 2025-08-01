@@ -1,7 +1,7 @@
 import hydra
 from omegaconf import DictConfig
 from src.hypergraph_generation import generate_hypergraph
-from MC_reversibility_pipeline import check_MC_hypergraph_reversibility
+from MC_check_convergence_pipeline import check_MC_hypergraph_graph_convergence
 import xgi
 
 @hydra.main(config_path="../conf", config_name="defaults", version_base="1.1")
@@ -23,7 +23,7 @@ def main(cfg: DictConfig):
     
     # 2. Run Check of MC hypergraph reversibility
     
-    check_MC_hypergraph_reversibility(
+    check_MC_hypergraph_graph_convergence(
     H, edge_role_mapping, edge_ID_mapping, cfg, num_trials=10
     )
     

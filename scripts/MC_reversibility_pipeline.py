@@ -3,7 +3,7 @@ import numpy as np
 from src.utils.utils import (
     random_walk_P,
 )
-from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set
+from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -116,20 +116,35 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     """
     import xgi
 
+    # Check that the subset Eo_raw is connected
+    
     Heo = xgi.Hypergraph()
     Heo.add_edges_from(Eo_raw)
-    if not xgi.is_connected(Heo):
-        return None
 
+    # Print number of components of the hypergraph
+    components = list(xgi.connected_components(Heo))
+    if len(components) > 1:
+        raise ValueError(
+            f"Hypergraph Eo is not connected. Number of components: {len(components)}"
+        )
+    
     ## Compute the Random Walk
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
 
     # EDVW Hypergraph
     P = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_ID_mapping, cfg)
+
     # Check if P is a sparse matrix and convert to dense if needed
     if sp.issparse(P):
         P = P.todense()
 
+    # Ensure it's a NumPy array of floats
+    P = np.array(P, dtype=np.float64)
+
+    # Optional: safety checks
+    if not np.all(np.isfinite(P)):
+        raise ValueError("Transition matrix P contains NaNs or Infs.")
+    
     stochastic = is_row_stochastic(P)
     if not stochastic:
         raise ValueError("Transition matrix P is not row-stochastic. Each row must sum to 1.")
@@ -141,14 +156,24 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
         [0.25, 0.15, 0.6]
     ])
     """
-    # Ensure it's a NumPy array of floats
-    P = np.array(P, dtype=np.float64)
+    # Check if P correspond to a irreducible Markov Chain
+    is_irreducible, info = check_irreducible(P)
+    if not is_irreducible:
+        raise ValueError(
+            f"Transition matrix P is not irreducible. Info: {info}"
+        )
+    
+    # Check if P has self-loops
+    self_loop = has_self_loop(P, tol=1e-10)
+    if not self_loop:
+        raise ValueError(
+            "Transition matrix P does not have self-loops. "
+            "This is required for the random walk to be aperiodic."
+        )
+    if self_loop and is_irreducible:
+        print("Transition matrix P is irreducible and aperiodic. Stationary distribution exists and it is unique. Proceeding with reversibility check.")
 
-    # Optional: safety checks
-    if not np.all(np.isfinite(P)):
-        raise ValueError("Transition matrix P contains NaNs or Infs.")
-
-
+    # Compute Stationary Distribution
     pi, Pn = compute_stationary_distribution(P, tol=1e-10)
 
     # Check Reversibility of the Markov Chain

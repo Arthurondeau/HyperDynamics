@@ -3,8 +3,9 @@ import numpy as np
 from scipy.linalg import eig
 from scipy import sparse as sp
 import warnings
+from scipy.sparse.csgraph import connected_components
 
-def compute_stationary_distribution(P, tol=1e-12):
+def compute_stationary_distribution(P, tol=1e-12,check_multiplicity=True):
     """
     Compute the stationary distribution of a transition matrix P.
     This gives the limit of P^n as n approaches infinity.
@@ -17,25 +18,35 @@ def compute_stationary_distribution(P, tol=1e-12):
     stationary: the stationary distribution (1D array)
     limit_matrix: the limit matrix P^∞ (2D array with all rows = stationary)
     """
-    # Find left eigenvectors (transpose P)
-    eigenvals, eigenvecs = eig(P.T)
-    
-    # Find eigenvalue closest to 1 (should be exactly 1 for stochastic matrices)
-    idx = np.argmin(np.abs(eigenvals - 1.0))
-    
-    if np.abs(eigenvals[idx] - 1.0) > tol:
-        warnings.warn(f"No eigenvalue close to 1 found. Closest is {eigenvals[idx]:.10f}")
-    
-    # Get the corresponding eigenvector (stationary distribution)
-    stationary = np.real(eigenvecs[:, idx])
-    
-    # Ensure all entries are positive and normalize
-    stationary = np.abs(stationary) / np.sum(np.abs(stationary))
-    
-    # Create the limit matrix (all rows equal to stationary distribution)
     n = P.shape[0]
+
+    # Ensure P is square and stochastic
+    if not np.allclose(P.sum(axis=1), 1.0, atol=tol):
+        raise ValueError("P must be row-stochastic (rows must sum to 1)")
+
+    # Compute left eigenvectors (transpose P)
+    eigenvals, eigenvecs = eig(P.T)
+
+    # Find all eigenvalues ≈ 1
+    close_to_one = np.abs(eigenvals - 1.0) < tol
+    num_close = np.sum(close_to_one)
+
+    if num_close == 0:
+        raise ValueError("No eigenvalue close to 1 found. Stationary distribution undefined.")
+    elif check_multiplicity and num_close > 1:
+        raise ValueError(f"Multiple eigenvalues ≈ 1 found ({num_close}). Stationary distribution may not be unique.")
+
+    # Use the eigenvector corresponding to eigenvalue ≈ 1
+    idx = np.argmin(np.abs(eigenvals - 1.0))
+    stationary = np.real(eigenvecs[:, idx])
+
+    # Normalize to get a probability distribution
+    stationary = np.abs(stationary)
+    stationary /= np.sum(stationary)
+
+    # Build limit matrix with each row = stationary distribution
     limit_matrix = np.tile(stationary, (n, 1))
-    
+
     return stationary, limit_matrix
 
 
@@ -303,3 +314,59 @@ def steps_to_stationary(P, pi_stationary, epsilon=1e-10, max_steps=1000, initial
         'converged': False,
         'final_tv_distance': tv_distance
     }
+
+
+def check_irreducible(P):
+    """
+    Check if a Markov chain is irreducible.
+    
+    Parameters:
+    -----------
+    P : numpy array
+        Transition matrix (n x n)
+    
+    Returns:
+    --------
+    bool : True if irreducible, False otherwise
+    dict : Additional information about communicating classes
+    """
+    
+    # Create adjacency matrix (states i->j if P[i,j] > 0)
+    adjacency = (P > 0).astype(int)
+    
+    # Find strongly connected components
+    n_components, labels = connected_components(adjacency, directed=True, connection='strong')
+    
+    # Chain is irreducible if there's only one strongly connected component
+    is_irreducible = (n_components == 1)
+    
+    # Identify communicating classes
+    communicating_classes = []
+    for i in range(n_components):
+        class_states = np.where(labels == i)[0].tolist()
+        communicating_classes.append(class_states)
+    
+    info = {
+        'is_irreducible': is_irreducible,
+        'n_components': n_components,
+        'communicating_classes': communicating_classes
+    }
+    
+    return is_irreducible, info
+
+def has_self_loop(P, tol=1e-10):
+    """
+    Check whether there is at least one self-loop in the Markov chain.
+
+    Parameters:
+    -----------
+    P : np.ndarray
+        Transition matrix (n x n)
+    tol : float
+        Tolerance for positivity check
+
+    Returns:
+    --------
+    bool : True if any P[i, i] > tol, False otherwise
+    """
+    return np.any(np.diag(P) > tol)
