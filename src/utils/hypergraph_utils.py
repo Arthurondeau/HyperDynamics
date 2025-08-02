@@ -332,7 +332,13 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             ) = (
                 result := mapping_variations_clean()
             ).values()
-            
+            # Add this sorting block:
+            all_countries_from = sorted(all_countries_from)
+            all_countries_to = sorted(all_countries_to)
+            all_cities_from = sorted(all_cities_from)
+            all_cities_to = sorted(all_cities_to)
+            all_us_offices_from = sorted(all_us_offices_from)
+            all_us_offices_to = sorted(all_us_offices_to)
             # List of dictionaries, each representing a cable
             cables_with_entities = []
             cables_with_ID = {}
@@ -409,9 +415,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
                             # Step 3: Partial match fallback using in-string matching
                             if direction == 'From':
-                                matched_city = next((city for city in all_cities_from if city in e), None)
+                                matches = [city for city in all_cities_from if city in e]
                             else:
-                                matched_city = next((city for city in all_cities_to if city in e), None)
+                                matches = [city for city in all_cities_to if city in e]
+                            matched_city = min(matches, key=len) if matches else None
                             if matched_city:
                                 matched_entity = matched_city
                                 matched = True
@@ -445,7 +452,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             seen_hyperedges = set()
 
             for ID, cable_dict in cables_with_ID.items():
-                entity_list = deduplicate_preserve_order(list(cable_dict.keys()))
+                entity_list = deduplicate_preserve_order(sorted(cable_dict.keys()))
                 edge_key = frozenset(entity_list)
 
                 if edge_key in seen_hyperedges:
