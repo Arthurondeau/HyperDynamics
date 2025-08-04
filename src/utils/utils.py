@@ -209,10 +209,7 @@ def random_walk_P(R:np.ndarray,W:np.ndarray) -> int:
 
     # Efficient computation
     P = D_V_inv.dot(W).dot(D_E_inv).dot(R)
-    """
-    # P is now a sparse matrix, convert to dense if needed
-    P = P.todense() if sp.issparse(P) else P
-    """
+
     return P
 
 
@@ -504,7 +501,7 @@ def score_walk_matrix_sparse_old(P: sp.csr_matrix, K: int = 10000, tol: float = 
     print('  zeros:', np.sum(final_S == 0))
     return final_S
 
-def score_walk_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
+def score_walk_matrix_sparse_old(P: sp.csr_matrix, K: int = 10000,
                              tol: float = 1e-6,
                              stationary_tol: float = 1e-5,
                              temporal_tol: float = 1e-6,
@@ -568,31 +565,58 @@ def score_walk_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
         Pk_prev_dense = Pk_dense.copy()
         Pk = Pk @ P
 
-        # Score matrix convergence check (optional early stop)
-        delta = sp.linalg.norm(S - prev_S)
-        norm_prev = sp.linalg.norm(prev_S) + 1e-10
-        rel_change = delta / norm_prev
 
-        support_dense = S.toarray()
-        full_support = np.all(support_dense > 0)
 
-        #if convergence_steps is None and delta_Pk < temporal_tol and max_row_diff < stationary_tol:
-        if delta_Pk < temporal_tol:
-            convergence_steps.append(k)
-            print(f"\n[✓] P^{k} has converged to stationarity:")
-            print(f"    - Max row difference = {max_row_diff:.2e}")
-            print(f"    - Frobenius Δ(P^k)   = {delta_Pk:.2e}")
-
-        if full_support and rel_change < tol:
-            print(f"\n[✓] Early stop at step {k}: full support + stable score matrix (ΔS = {rel_change:.2e})")
-            break
-
-    final_S = S.toarray() / k
+    final_S = S.toarray() / K
     print(f"\nComputed score matrix S after {k} steps.")
     print('  non-zeros:', np.count_nonzero(final_S))
     print('  zeros:', np.sum(final_S == 0))
     return final_S, min(convergence_steps) if len(convergence_steps) >=1 else None
 
+
+def score_walk_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
+                             tol: float = 1e-6,
+                             verbose: bool = True):
+    """
+    Compute score matrix S = (1/K) * sum_{i=1}^K P^i
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Sparse transition matrix (V x V), row-stochastic
+    K : int
+        Maximum number of steps
+    tol : float
+        Unused (retained for interface compatibility)
+    verbose : bool
+        Whether to print step diagnostics
+
+    Returns
+    -------
+    S : np.ndarray
+        Final score matrix (dense)
+    convergence_step : None
+        Always returns None (no convergence detection used)
+    """
+
+    print('Transition matrix statistics:')
+    print('  shape:', P.shape)
+    print('  non-zero entries in P:', P.nnz)
+
+    S = sp.csr_matrix(P.shape)
+    Pk = P.copy()
+    Pk_prev_dense = None
+
+    for k in range(1, K + 1):
+        S += Pk
+        Pk = Pk @ P
+
+    final_S = S.toarray() / K
+    print(f"\nComputed score matrix S after {k} steps.")
+    print('  non-zeros:', np.count_nonzero(final_S))
+    print('  zeros:', np.sum(final_S == 0))
+
+    return final_S, None
 def score_walk_k_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
                              tol: float = 1e-6,
                              stationary_tol: float = 1e-5,
@@ -758,12 +782,12 @@ def compute_hyperedge_scores(hyperedges, S, node_map, methods):
     - scores: dict from method name to array of scores
     """
     scores = {}
-    print('S:', S)
     for method in methods:
         method_scores = []
 
         for hyperedge in hyperedges:
-            nodes = [node_map[n] for n in hyperedge if n in node_map]
+            #nodes = [node_map[n] for n in hyperedge if n in node_map]
+            nodes = [node_map[n] for n in hyperedge]
             if len(nodes) <= 1:
                 method_scores.append(0.0)
                 continue
@@ -788,6 +812,21 @@ def compute_hyperedge_scores(hyperedges, S, node_map, methods):
                 score = 1 - gjs / np.log2(t)
                 method_scores.append(score)
 
+
+            elif method == 'similarity':
+                total_sim = 0.0
+                for i, j in combinations(nodes, 2):
+                    Sij = S[i][j]
+                    Sji = S[j][i]
+                    total_sim += (Sij + Sji)
+                
+                n = len(nodes)
+                if n > 1:
+                    score = (2 / (n * (n - 1))) * total_sim
+                else:
+                    score = 0.0
+
+                method_scores.append(score)
         scores[method] = np.array(method_scores)
 
 
@@ -1130,3 +1169,312 @@ def compute_hyperedge_scores_paral(hyperedges: List[List[int]],
 
     return scores_dict
 
+
+
+
+def generate_connected_Em_Eo_split_from_H(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seed=42):
+    """
+    Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
+    and retaining the rest in Eo, ensuring Eo is fully connected.
+
+    Args:
+        H (xgi.Hypergraph): Original hypergraph
+        num_trials (int): Number of valid splits to return
+        ratio (float): Proportion of hyperedges to remove for Em
+        seed (int): Random seed for reproducibility
+
+    Returns:
+        all_splits (list of tuples): List of (Eo_edges, Em_edges) where each edge list contains node sets
+    """
+
+    random.seed(seed)  # Set the seed for reproducibility
+
+    edge_ids = list(H.edges)
+    all_splits = []
+    print('num trials', num_trials)
+    while len(all_splits) < num_trials:
+
+        # Sample Em edges by ID
+        num_to_remove = int(len(edge_ids) * ratio)
+        Em_ids = set(random.sample(edge_ids, num_to_remove))
+
+        # Create Eo as a copy of H and remove Em
+        H_Eo = H.copy()
+        H_Eo.remove_edges_from(Em_ids)
+
+        Em = [H.edges.members(e) for e in Em_ids]
+        Eo = [H.edges.members(e) for e in H_Eo.edges]
+        # Check if Eo has isolated nodes : 
+        isolated_nodes = H_Eo.nodes.isolates()
+        print(f"Trial: {len(all_splits) + 1}, isolated nodes in Eo: {len(isolated_nodes)}")
+
+        #Check that Eo has the same number of nodes as original hypergraph
+        Eo_nodes = len(set(node for hedge in Eo for node in hedge))
+        # Remove Em, Eo edges containing isolated nodes
+        Em = [e for e in Em if not any(node in isolated_nodes for node in e)]
+        Eo = [e for e in Eo if not any(node in isolated_nodes for node in e)]
+        all_splits.append((Eo, Em))
+
+
+    return all_splits, isolated_nodes
+
+def random_walk_P_from_hyperedges(hyperedges, edge_role_mapping, node_map, edge_ID_mapping, cfg):
+    m = len(hyperedges)
+    n = len(node_map)
+
+
+    R = np.zeros([m, n])
+    W = np.zeros([n, m])
+
+    if cfg.networks.dataset_name in ['senate-bills', 'senate-committees']:
+        for i, hyperedge in enumerate(hyperedges):
+            roles = edge_role_mapping.get(frozenset(hyperedge), {})
+
+            # Classify nodes by party
+            party_map = {
+                node: roles[node][0]
+                for node in hyperedge
+                if node in roles and roles[node][0] in {'Democrat', 'Republican'}
+            }
+
+            dem_count = sum(1 for p in party_map.values() if p == 'Democrat')
+            rep_count = sum(1 for p in party_map.values() if p == 'Republican')
+            total = dem_count + rep_count
+
+            # Compute weights
+            if dem_count == total or rep_count == total:
+                # Homogeneous party: assign weight 1 to all known-party nodes
+                for node in party_map:
+                    idx = node_map.get(node)
+                    R[i, idx] = 1
+                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                        W[idx,i] = np.random.uniform(0, 1)
+                    elif cfg.networks.EDVW_params.W_type == 'uniform':
+                        W[idx,i] = 1       
+            else:
+                # Mixed-party: apply signed relative ratio
+                ratio = (dem_count - rep_count) / total
+                for node, party in party_map.items():
+                    idx = node_map.get(node)
+                    sign = +1 if party == 'Democrat' else -1
+                    R[i, idx] = 1 + sign * ratio
+                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                        W[idx,i] = np.random.uniform(0, 1)
+                    elif cfg.networks.EDVW_params.W_type == 'uniform':
+                        W[idx,i] = 1
+    elif cfg.networks.dataset_name in ['US_Cables_Clean_Ind']:
+        for i, hyperedge in enumerate(hyperedges):
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
+                idx = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[i, idx] = 1.5 # 1.5
+                elif direction == ['From']:
+                    R[i, idx] = 2 # 2 
+                elif direction == ['To']:
+                    R[i, idx] = 1 # 1 
+                if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                    W[idx,i] = np.random.uniform(0, 1)
+                elif cfg.networks.EDVW_params.W_type == 'uniform':
+                    W[idx,i] = 1
+
+        # === STEP 2: Normalize R so that each node has equal weight across its edges ===
+        # This ensures that each node has the same weight among all hyperedges it belongs to for an EIVW hypergraph formulation
+        for node_idx in range(R.shape[1]):
+            nonzero_rows = R[:, node_idx].nonzero()[0]
+            if len(nonzero_rows) > 0:
+                R[nonzero_rows, node_idx] = 1 / len(nonzero_rows)
+
+    elif cfg.networks.dataset_name in ['US_Cables_Clean','US_Cables_UNCLASSIFIED','email-eu','email-enron']:
+        for i, hyperedge in enumerate(hyperedges):
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
+                idx = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[i, idx] = 1.5 # 1.5
+                elif direction == ['From']:
+                    R[i, idx] = 2 # 2 
+                elif direction == ['To']:
+                    R[i, idx] = 1 # 1 
+                if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                    W[idx,i] = np.random.uniform(0, 1)
+                elif cfg.networks.EDVW_params.W_type == 'uniform':
+                    W[idx,i] = 1
+    P = random_walk_P(R, W)
+
+    return P, R, W
+
+
+from collections import defaultdict
+
+def compute_projected_transition_matrix(R, W):
+    """
+    Compute projected graph using element-wise implementation from hypergraph.
+
+    Parameters
+    ----------
+    R : scipy.sparse.csr_matrix
+        Edge × Vertex matrix (|E| x |V|), with R[e, v] = γ_e(v)
+    W : scipy.sparse.csr_matrix
+        Vertex × Edge matrix (|V| x |E|), with W[v, e] = ω(e) if v ∈ e else 0
+
+    Returns
+    -------
+    P : scipy.sparse.csr_matrix
+        Projected graph matrix (|V| × |V|)
+    """
+    R = sp.csr_matrix(R)
+    W = sp.csr_matrix(W)
+
+    E, V = R.shape
+    projected_data = defaultdict(float)
+
+    # Step 1: Get ω(e) for each edge
+    omega = np.array(W.max(axis=0)).flatten()
+
+    # Step 2: Iterate over each edge
+    for e in range(E):
+        # Get all nodes in edge e
+        nodes_in_e = R[e].nonzero()[1]
+        if len(nodes_in_e) < 2:
+            continue
+
+        gamma_vals = R[e, nodes_in_e].toarray().flatten()
+        delta_e = gamma_vals.sum()
+
+        if delta_e == 0:
+            continue
+
+        w_e = omega[e]
+
+        # Step 3: For each pair (u, v) in edge e
+        for i in range(len(nodes_in_e)):
+            u = nodes_in_e[i]
+            γu = gamma_vals[i]
+            for j in range(i, len(nodes_in_e)):
+                v = nodes_in_e[j]
+                γv = gamma_vals[j]
+
+                contrib = w_e * γu * γv / delta_e
+
+                # Accumulate to symmetric position
+                projected_data[(u, v)] += contrib
+                if u != v:
+                    projected_data[(v, u)] += contrib
+
+    # Step 4: Build sparse matrix
+    rows, cols, data = zip(*[(u, v, val) for (u, v), val in projected_data.items()])
+    P = sp.coo_matrix((data, (rows, cols)), shape=(V, V)).tocsr()
+
+    return P
+
+
+import numpy as np
+from scipy.sparse import csr_matrix
+
+def compute_weighted_adjacency_simple(R, W):
+    """
+    Simple element-wise implementation of the weighted adjacency matrix.
+    
+    Formula: w_{u,v} = ∑_{e∈E(u,v)} ω(e)γₑ(u)γₑ(v)/δ(e)
+    
+    Parameters:
+    -----------
+    R : numpy.ndarray, shape (|E|, |V|)
+        Vertex-weight matrix with entries R(e, v) = γₑ(v)
+    W : numpy.ndarray, shape (|V|, |E|)
+        Hyperedge weight matrix with W(v, e) = ω(e) if v ∈ e, else 0
+        
+    Returns:
+    --------
+    numpy.ndarray, shape (|V|, |V|)
+        Weighted adjacency matrix where entry (u,v) represents w_{u,v}
+    """
+    
+    num_edges, num_vertices = R.shape
+    
+    # Initialize the result matrix
+    w = np.zeros((num_vertices, num_vertices))
+    
+    # For each pair of vertices (u, v)
+    for u in range(num_vertices):
+        for v in range(num_vertices):
+            
+            total = 0.0
+            
+            # Sum over all hyperedges e
+            for e in range(num_edges):
+                
+                # Check if both u and v are in hyperedge e
+                # (both W[u,e] and W[v,e] should be non-zero)
+                if W[u, e] > 0 and W[v, e] > 0:
+                    
+                    # Get ω(e) - the hyperedge weight
+                    omega_e = W[u, e]  # Since W[v,e] = ω(e) when v ∈ e
+                    
+                    # Get γₑ(u) and γₑ(v) - the vertex weights for this hyperedge
+                    gamma_e_u = R[e, u]
+                    gamma_e_v = R[e, v]
+                    
+                    # Compute δ(e) = ∑_{v∈e} γₑ(v) - the hyperedge degree
+                    delta_e = 0.0
+                    for vertex in range(num_vertices):
+                        if W[vertex, e] > 0:  # vertex is in hyperedge e
+                            delta_e += R[e, vertex]
+                    
+                    # Add the contribution: ω(e) * γₑ(u) * γₑ(v) / δ(e)
+                    if delta_e > 0:  # Avoid division by zero
+                        contribution = omega_e * gamma_e_u * gamma_e_v / delta_e
+                        total += contribution
+            
+            # Set the result
+            w[u, v] = total
+    P = csr_matrix(w)  # Convert if needed
+
+    return P
+
+def compute_pairwise_transition_matrix(R, W):
+    """
+    Vectorized version of weighted adjacency matrix computation.
+    
+    Formula: w_{u,v} = ∑_{e∈E(u,v)} ω(e)γₑ(u)γₑ(v)/δ(e)
+    
+    Parameters:
+    -----------
+    R : numpy.ndarray, shape (|E|, |V|)
+        Vertex-weight matrix with entries R[e, v] = γₑ(v)
+    W : numpy.ndarray, shape (|V|, |E|)
+        Hyperedge weight matrix with W[v, e] = ω(e) if v ∈ e, else 0
+        
+    Returns:
+    --------
+    csr_matrix, shape (|V|, |V|)
+        Weighted adjacency matrix
+    """
+    E, V = R.shape
+
+    # Compute delta_e = ∑_{v∈e} γₑ(v) for each edge
+    delta = R.sum(axis=1)  # shape (E,)
+
+    # Compute ω(e) from W (all non-zero values in each column are equal)
+    omega = np.max(W, axis=0)  # shape (E,)
+
+    # Avoid division by zero
+    delta = np.where(delta == 0, 1e-10, delta)
+
+    # Rescale R: R'[e, v] = ω(e) * γₑ(v) / δ(e)
+    scaled_R = (omega / delta)[:, None] * R  # shape (E, V)
+
+    # Compute w = R'.T @ R' = ∑ₑ (ω(e) / δ(e)) * γₑ(u) * γₑ(v)
+    w = scaled_R.T @ R  # shape (V, V)
+
+    # Normalize rows to make w row-stochastic
+    row_sums = np.sum(w, axis=1, keepdims=True)
+    row_sums = np.where(row_sums == 0, 1, row_sums)  # avoid division by 0
+    P = w / row_sums
+
+    return csr_matrix(P)

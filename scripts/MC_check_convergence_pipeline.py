@@ -2,8 +2,11 @@ import random
 import numpy as np
 from src.utils.utils import (
     random_walk_P,
+    generate_connected_Em_Eo_split_from_H,
+    random_walk_P_from_hyperedges,
+    compute_pairwise_transition_matrix,
 )
-from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set
+from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, min_steps_to_convergence, summarize_convergence_steps_to_csv
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -30,7 +33,7 @@ def check_MC_hypergraph_graph_convergence(H: xgi.hypergraph, edge_role_mapping: 
     splits, _ = generate_connected_Em_Eo_split_from_H(H, num_trials=num_trials, ratio=0.1)
     
     # Compute the time reversibility check for all splits 
-    results_list = []
+    min_steps_list = []
     with ProcessPoolExecutor() as executor:
         futures = [
             executor.submit(
@@ -42,58 +45,12 @@ def check_MC_hypergraph_graph_convergence(H: xgi.hypergraph, edge_role_mapping: 
             result = future.result()
             if result is None:
                 continue
-            is_balanced, balance_matrix, max_violation, violations = result
-            results_list.append((is_balanced, balance_matrix, max_violation, violations))
+            min_steps_list.append(result)
     # Analyze the results
-    analysis = analyze_detailed_balance_results_set(results_list, tol=1e-6, verbose=True)
+    analysis = summarize_convergence_steps_to_csv(min_steps_list,cfg)
 
 
 
-
-def generate_connected_Em_Eo_split_from_H(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seed=42):
-    """
-    Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
-    and retaining the rest in Eo, ensuring Eo is fully connected.
-
-    Args:
-        H (xgi.Hypergraph): Original hypergraph
-        num_trials (int): Number of valid splits to return
-        ratio (float): Proportion of hyperedges to remove for Em
-        seed (int): Random seed for reproducibility
-
-    Returns:
-        all_splits (list of tuples): List of (Eo_edges, Em_edges) where each edge list contains node sets
-    """
-
-
-    edge_ids = list(H.edges)
-    all_splits = []
-    print('num trials', num_trials)
-    while len(all_splits) < num_trials:
-
-        # Sample Em edges by ID
-        num_to_remove = int(len(edge_ids) * ratio)
-        Em_ids = set(random.sample(edge_ids, num_to_remove,seed=seed))
-
-        # Create Eo as a copy of H and remove Em
-        H_Eo = H.copy()
-        H_Eo.remove_edges_from(Em_ids)
-
-        Em = [H.edges.members(e) for e in Em_ids]
-        Eo = [H.edges.members(e) for e in H_Eo.edges]
-        # Check if Eo has isolated nodes : 
-        isolated_nodes = H_Eo.nodes.isolates()
-        print(f"Trial: {len(all_splits) + 1}, isolated nodes in Eo: {len(isolated_nodes)}")
-
-        #Check that Eo has the same number of nodes as original hypergraph
-        Eo_nodes = len(set(node for hedge in Eo for node in hedge))
-        # Remove Em, Eo edges containing isolated nodes
-        Em = [e for e in Em if not any(node in isolated_nodes for node in e)]
-        Eo = [e for e in Eo if not any(node in isolated_nodes for node in e)]
-        all_splits.append((Eo, Em))
-
-
-    return all_splits, isolated_nodes
 
 
 
@@ -123,41 +80,28 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     ## Compute the Random Walk
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
 
+
     # EDVW Hypergraph
-    P = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_ID_mapping, cfg)
+    P_hyper, R, W = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_ID_mapping, cfg)
 
-    # Check if P is a sparse matrix and convert to dense if needed
-    if sp.issparse(P):
-        P = P.todense()
-
-    # Ensure it's a NumPy array of floats
-    P = np.array(P, dtype=np.float64)
+    # Clique Graph 
+    P_clique = compute_pairwise_transition_matrix(R,W)
     
-    # Optional: safety checks
-    if not np.all(np.isfinite(P)):
-        raise ValueError("Transition matrix P contains NaNs or Infs.")
-    
-    # Check if P is row stochastic
-    stochastic = is_row_stochastic(P)
-    if not stochastic:
-        raise ValueError("Transition matrix P is not row-stochastic. Each row must sum to 1.")
-    
-    """
-    P = np.array([
-        [0.6, 0.3, 0.1],
-        [0.5, 0.4, 0.1],
-        [0.25, 0.15, 0.6]
-    ])
-    """
+    experiment_type = cfg.experiments.experiment_type
+    if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
+        P = P_hyper
+    else:
+        P = P_clique
 
-    pi, Pn = compute_stationary_distribution(P, tol=1e-10)
+    # Compute the stationary distribution
+    pi, Pn = compute_stationary_distribution(P, tol=cfg['experiments'][experiment_type]['params']['tol'])
 
-    # Check Reversibility of the Markov Chain
-    is_balanced, balance_matrix, max_violation, violations = check_detailed_balance(P, pi, tol=1e-6)
+    # Check Convergence of the Markov Chain
+    min_step = min_steps_to_convergence(P, pi)
     #analysis = analyze_detailed_balance(P, pi, tol=1e-6, verbose=True)
 
 
-    return is_balanced, balance_matrix, max_violation, violations
+    return min_step
 
 #######
 #UTILS#
@@ -222,71 +166,6 @@ def generate_negative_samples(Em, V, original_set, isolated_nodes, alpha=0.5, la
     print(f"Generated {len(Ef)} fake hyperedges (Ef) from {len(Em)} Em.")
     return Ef
 
-def random_walk_P_from_hyperedges(hyperedges, edge_role_mapping, node_map, edge_ID_mapping, cfg):
-    m = len(hyperedges)
-    n = len(node_map)
-
-
-    R = np.zeros([m, n])
-    W = np.zeros([n, m])
-
-    if cfg.networks.dataset_name in ['senate-bills', 'senate-committees']:
-        for i, hyperedge in enumerate(hyperedges):
-            roles = edge_role_mapping.get(frozenset(hyperedge), {})
-
-            # Classify nodes by party
-            party_map = {
-                node: roles[node][0]
-                for node in hyperedge
-                if node in roles and roles[node][0] in {'Democrat', 'Republican'}
-            }
-
-            dem_count = sum(1 for p in party_map.values() if p == 'Democrat')
-            rep_count = sum(1 for p in party_map.values() if p == 'Republican')
-            total = dem_count + rep_count
-
-            # Compute weights
-            if dem_count == total or rep_count == total:
-                # Homogeneous party: assign weight 1 to all known-party nodes
-                for node in party_map:
-                    idx = node_map.get(node)
-                    R[i, idx] = 1
-                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
-                        W[idx,i] = np.random.uniform(0, 1)
-                    elif cfg.networks.EDVW_params.W_type == 'uniform':
-                        W[idx,i] = 1       
-            else:
-                # Mixed-party: apply signed relative ratio
-                ratio = (dem_count - rep_count) / total
-                for node, party in party_map.items():
-                    idx = node_map.get(node)
-                    sign = +1 if party == 'Democrat' else -1
-                    R[i, idx] = 1 + sign * ratio
-                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
-                        W[idx,i] = np.random.uniform(0, 1)
-                    elif cfg.networks.EDVW_params.W_type == 'uniform':
-                        W[idx,i] = 1
-    else:
-        for i, hyperedge in enumerate(hyperedges):
-            for entity in hyperedge:
-                if entity not in node_map:
-                    continue
-                direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
-                idx = node_map[entity]
-                if direction == ['From', 'To']:
-                    R[i, idx] = 1.5 # 1.5
-                elif direction == ['From']:
-                    R[i, idx] = 2 # 2 
-                elif direction == ['To']:
-                    R[i, idx] = 1 # 1 
-                if cfg.networks.EDVW_params.W_type == 'random_uniform':
-                    W[idx,i] = np.random.uniform(0, 1)
-                elif cfg.networks.EDVW_params.W_type == 'uniform':
-                    W[idx,i] = 1
-    
-    P = random_walk_P(R, W)
-
-    return P
 
 
 def build_pairwise_role_mapping_with_edge_list(all_edges, edge_role_mapping, cfg):
@@ -356,14 +235,3 @@ def build_pairwise_role_mapping_with_edge_list(all_edges, edge_role_mapping, cfg
     return cleaned_role_mapping, cleaned_edge_list
 
 
-def is_row_stochastic(P, tol=1e-10):
-    P = np.array(P)
-    
-    # Check that all entries are non-negative
-    non_negative = np.all(P >= 0)
-    
-    # Check that each row sums to 1 within a tolerance
-    row_sums = np.sum(P, axis=1)
-    rows_sum_to_one = np.all(np.abs(row_sums - 1) < tol)
-    
-    return non_negative and rows_sum_to_one

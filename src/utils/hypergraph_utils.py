@@ -34,7 +34,7 @@ def filter_cables_by_year(cables, year_range_str):
 
 def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> xgi.Hypergraph:
 
-    if dataset_name == 'US_Cables' or dataset_name == 'WORLDREP' or dataset_name == 'US_Cables_Unclassified' or dataset_name == 'US_Cables_Clean':
+    if dataset_name == 'US_Cables' or dataset_name == 'WORLDREP' or dataset_name == 'US_Cables_Unclassified' or dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind':
         csv_files = [f for f in os.listdir(path_folder) if f.endswith('.csv')]
         if len(csv_files) != 1:
             raise ValueError("The folder must contain exactly one CSV file.")
@@ -316,7 +316,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
             return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
 
-    elif dataset_name == 'US_Cables_Clean':
+    elif dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind':
             (
                 variation_to_country_from,
                 variation_to_city_from,
@@ -457,13 +457,15 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
                 if edge_key in seen_hyperedges:
                     continue  # skip duplicates
-
+                if len(entity_list) < 2:
+                    print(f"Skipping cable with ID {ID} due to insufficient entities: {entity_list}")
+                    continue
                 seen_hyperedges.add(edge_key)
                 edge_role_mapping[edge_key] = cable_dict
                 cable_country_entities.append(entity_list)
                 edge_ID_mapping[edge_key] = ID
 
-            # Create country-level hypergraph
+            # Create embassy/consulate-level hypergraph
             H = xgi.Hypergraph()
             H.add_edges_from(cable_country_entities)
 

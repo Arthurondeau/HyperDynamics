@@ -4,6 +4,11 @@ from scipy.linalg import eig
 from scipy import sparse as sp
 import warnings
 from scipy.sparse.csgraph import connected_components
+from omegaconf import DictConfig
+import pandas as pd
+from scipy.sparse import csr_matrix
+from scipy.sparse import isspmatrix_csr
+import os 
 
 def compute_stationary_distribution(P, tol=1e-12,check_multiplicity=True):
     """
@@ -18,6 +23,23 @@ def compute_stationary_distribution(P, tol=1e-12,check_multiplicity=True):
     stationary: the stationary distribution (1D array)
     limit_matrix: the limit matrix P^∞ (2D array with all rows = stationary)
     """
+
+    # Check if P is a sparse matrix and convert to dense if needed
+    if sp.issparse(P):
+        P = P.todense()
+
+    # Ensure it's a NumPy array of floats
+    P = np.array(P, dtype=np.float64)
+
+    # Optional: safety checks
+    if not np.all(np.isfinite(P)):
+        raise ValueError("Transition matrix P contains NaNs or Infs.")
+    
+    # Check if P is row stochastic
+    stochastic = is_row_stochastic(P)
+    if not stochastic:
+        raise ValueError("Transition matrix P is not row-stochastic. Each row must sum to 1.")
+    
     n = P.shape[0]
 
     # Ensure P is square and stochastic
@@ -165,13 +187,14 @@ def analyze_detailed_balance(P, stationary, tol=1e-6, verbose=True):
 
 
 
-def analyze_detailed_balance_results_set(results_list, tol=1e-6, verbose=True):
+def analyze_detailed_balance_results_set(results_list, architecture, tol=1e-6, verbose=True):
     """
     Analyze a set of detailed balance results, each from check_detailed_balance(...).
 
     Parameters:
         results_list (list): Each item is a tuple:
             (is_balanced: bool, balance_matrix: np.ndarray, max_violation: float, violations: list of (i, j, diff))
+        architecture (str): architecture of graph (e.g., 'hypergraph', 'clique').
         tol (float): Numerical tolerance threshold.
         verbose (bool): Whether to print detailed summary.
 
@@ -202,6 +225,7 @@ def analyze_detailed_balance_results_set(results_list, tol=1e-6, verbose=True):
     num_balanced = sum(is_balanced_flags)
 
     summary = {
+        'architecture': architecture,
         'num_trials': num_results,
         'num_balanced': num_balanced,
         'num_unbalanced': num_results - num_balanced,
@@ -370,3 +394,197 @@ def has_self_loop(P, tol=1e-10):
     bool : True if any P[i, i] > tol, False otherwise
     """
     return np.any(np.diag(P) > tol)
+
+
+
+def min_steps_to_convergence(P, pi, tolerance=1e-6, max_steps=10000):
+    """
+    Find the minimal number of steps for a Markov chain to converge to its stationary distribution.
+    
+    Parameters:
+    -----------
+    P : numpy.ndarray
+        Transition matrix (n x n) where P[i,j] is the probability of transitioning from state i to state j
+    pi : numpy.ndarray
+        Stationary distribution (1D array of length n)
+    tolerance : float, default=1e-6
+        Convergence tolerance - maximum allowed difference between current and stationary distribution
+    max_steps : int, default=10000
+        Maximum number of steps to check before giving up
+    
+    Returns:
+    --------
+    int or None
+        Minimal number of steps to reach convergence, or None if convergence not reached within max_steps
+    
+    Raises:
+    -------
+    ValueError
+        If dimensions don't match or if P is not a valid transition matrix
+    """
+    
+    # Input validation
+    P = np.array(P)
+    pi = np.array(pi)
+    
+    if P.ndim != 2 or P.shape[0] != P.shape[1]:
+        raise ValueError("Transition matrix P must be square")
+    
+    n = P.shape[0]
+    
+    if len(pi) != n:
+        raise ValueError("Stationary distribution pi must have same length as transition matrix dimension")
+    
+    if not np.allclose(np.sum(P, axis=1), 1.0):
+        raise ValueError("Transition matrix rows must sum to 1")
+    
+    if not np.allclose(np.sum(pi), 1.0):
+        raise ValueError("Stationary distribution must sum to 1")
+    
+    # We'll check convergence from the worst-case initial distribution
+    # This is typically when we start from a single state (delta distribution)
+    # We check all possible starting states and take the maximum
+    
+    max_steps_needed = 0
+    
+    for start_state in range(n):
+        # Create initial distribution concentrated on start_state
+        current_dist = np.zeros(n)
+        current_dist[start_state] = 1.0
+        
+        steps = 0
+        P_k = np.eye(n)  # P^0 = Identity matrix
+        
+        for step in range(1, max_steps + 1):
+            P_k = P_k @ P  # P^k = P^(k-1) * P
+            current_dist = P_k[start_state, :]  # k-step distribution starting from start_state
+            
+            # Check convergence using total variation distance
+            # TV distance = 0.5 * ||current_dist - pi||_1
+            tv_distance = 0.5 * np.sum(np.abs(current_dist - pi))
+            
+            if tv_distance <= tolerance:
+                steps = step
+                break
+        else:
+            # If we reach here, convergence wasn't achieved within max_steps
+            return None
+        
+        max_steps_needed = max(max_steps_needed, steps)
+    
+    return max_steps_needed
+
+
+
+def min_steps_to_convergence(P, pi, tolerance=1e-6, max_steps=10000):
+    """
+    Efficient sparse version using matrix powers.
+
+    Computes the minimal number of steps k such that all rows of P^k
+    are within total variation distance `tolerance` of the stationary distribution pi.
+
+    Parameters:
+        P : scipy.sparse.csr_matrix
+            Row-stochastic transition matrix (n x n).
+        pi : array-like
+            Stationary distribution (length n).
+        tolerance : float
+            Convergence threshold for total variation distance.
+        max_steps : int
+            Maximum number of steps to check.
+
+    Returns:
+        int or None:
+            Minimum number of steps to convergence, or None if not reached.
+    """
+    # Convert to sparse matrix if not already
+    if not isspmatrix_csr(P):
+        P = csr_matrix(P)
+
+    pi = np.array(pi)
+    n = P.shape[0]
+
+    if pi.shape[0] != n:
+        raise ValueError("Length of pi must match dimension of P")
+
+    if not np.allclose(P.sum(axis=1), 1.0, atol=1e-10):
+        raise ValueError("Rows of P must sum to 1")
+
+    if not np.isclose(np.sum(pi), 1.0):
+        raise ValueError("pi must sum to 1")
+
+    P_k = P.copy()
+
+    for step in range(1, max_steps + 1):
+        # Efficient row-wise total variation distance calculation
+        max_tv = 0.0
+        for i in range(n):
+            row = P_k.getrow(i).toarray().flatten()
+            tv = 0.5 * np.sum(np.abs(row - pi))
+            max_tv = max(max_tv, tv)
+
+        if max_tv <= tolerance:
+            return step
+
+        # Update matrix power
+        if step < max_steps:
+            P_k = P_k @ P
+
+    return None
+
+
+
+def summarize_convergence_steps_to_csv(steps_list, cfg=DictConfig):
+    """
+    Compute summary statistics from a list of convergence steps and save to CSV.
+
+    Parameters:
+        cfg (DictConfig): Config file.
+        csv_path (str): File path to save the summary CSV.
+
+    Returns:
+        summary (dict): Dictionary of computed statistics.
+    """
+    experiment_type = cfg.experiments.experiment_type
+    architecture = cfg['experiments'][experiment_type]['architecture']
+    n_trials = cfg['experiments'][experiment_type]['params']['num_trials']
+    tol = cfg['experiments'][experiment_type]['params']['tol']
+
+    csv_path = cfg['experiments'][experiment_type]['output_dir'] + '/convergence_summary.csv'
+    # Ensure the output directory exists
+    output_dir = os.path.dirname(csv_path)
+    os.makedirs(output_dir, exist_ok=True)
+    steps = np.array(steps_list)
+
+    summary = {
+        'experiment_type': experiment_type,
+        'n_trials': n_trials,
+        'architecture': architecture,
+        'tolerance': tol,
+        'count': len(steps),
+        'min': int(np.min(steps)),
+        'max': int(np.max(steps)),
+        'mean': float(np.mean(steps)),
+        'median': float(np.median(steps)),
+        'std_dev': float(np.std(steps)),
+        '25th_percentile': float(np.percentile(steps, 25)),
+        '75th_percentile': float(np.percentile(steps, 75)),
+    }
+
+    # Save as single-row CSV
+    df = pd.DataFrame([summary])
+    df.to_csv(csv_path, index=False)
+
+    return summary
+
+def is_row_stochastic(P, tol=1e-10):
+    P = np.array(P)
+    
+    # Check that all entries are non-negative
+    non_negative = np.all(P >= 0)
+    
+    # Check that each row sums to 1 within a tolerance
+    row_sums = np.sum(P, axis=1)
+    rows_sum_to_one = np.all(np.abs(row_sums - 1) < tol)
+    
+    return non_negative and rows_sum_to_one

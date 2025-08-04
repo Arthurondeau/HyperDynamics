@@ -28,53 +28,40 @@ def main(cfg: DictConfig):
     # Print number of components of the hypergraph
     components = list(xgi.connected_components(H))
     print(f"Number of components in the hypergraph: {len(components)}")
+
+    """
     # 2. Generate Subgraph if needed
     if cfg.networks.subgraph:
         H, edge_role_mapping, node_map = extract_subgraph_from_nodes(H,edge_roles_mapping=edge_role_mapping,ratio=cfg.networks.subgraph_size)
         print(f"Extracted subgraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
+    """
     # 2. Run random walk hyperedge prediction evaluation
-    #run_random_walk_score_experiment(H, R, W, edge_role_mapping, node_map, cfg)
+        # Sets parameters
+    experiment_type = cfg.experiments.experiment_type
 
-    # 3. Run random walk pairwise hyperedge prediction evaluation
-    #run_random_walk_pairwise_experiment(H, R, W, edge_role_mapping, node_map, cfg)
-    #run_random_walk_score_v2(H, R, W, edge_role_mapping, node_map, cfg)
-    #run_random_walk_score_comparison(H, R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg)
 
-    # Inspect hyperedges distribution
-    #inspect_dataset(H,R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg)
-
-    # 4. Run phase portrait 
-    """
-    results_df = plot_auc_difference_phase_portrait_parallel(H, R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg,
-                                                    alpha_value=0.5, k_range=(6,106), k_step=10,
-                                                    num_trials=10, lam=1)
-    """
-    # Phase Portrait Intervals
+    if experiment_type == 'Edge_Prediction':
+        results_df = plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_mapping, cfg,
+        alpha_value=cfg['experiments'][experiment_type]['params']['alpha'], k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
+        num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'])
     
-    plot_auc_difference_phase_portrait_parallel_by_size(
-    H, R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg,
-    alpha_value=0.5, k_range=(2, 80), k_step=1,
-    num_trials=1, lam=1,
-    size_bins=[(2, 2), (3, 6), (7, 10), (11, float('inf'))]
-)
+    elif experiment_type == 'Edge_Prediction_intervals':
+    
+        intervals = []
+        for low, high in cfg['experiments'][experiment_type]['params']['hyperedges_intervals']:
+            if isinstance(high, str) and high.lower() == 'inf':
+                high = float('inf')
+            intervals.append((low, high))
+
+        plot_auc_difference_phase_portrait_parallel_by_size(
+        H, edge_role_mapping, edge_ID_mapping, cfg,
+        alpha_value=cfg['experiments'][experiment_type]['params']['alpha'], k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
+        num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'],
+        size_bins=intervals
+    )
     
 
-    """
-    plot_auc_difference_phase_portrait_parallel(
-    H, R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg,
-    alpha_value=0.5, k_range=(2, 42), k_step=1,
-    num_trials=1, lam=1,
-)
-    """
-    """
-    # Test Convergence Random Walk on Hypergraph + Pairwise
-    test_convergence_LRW_parallelized(H, R, W, edge_role_mapping, node_map, edge_ID_mapping, cfg,
-                                                   alpha_value=0.5, K=300,
-                                                   num_trials=10, lam=1)
-    """
-    #run_random_walk_score_fast_comparison(H, R, W, edge_role_mapping, node_map, cfg)
-    # 4. Run random walk score experiment with pariwise scores
-    #run_random_walk_score_v2_pairwise(H, R, W, edge_role_mapping, node_map, cfg)
+
 
 if __name__ == "__main__":
     main()
