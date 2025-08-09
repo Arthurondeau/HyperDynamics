@@ -14,8 +14,12 @@ from src.utils.utils import (
     compute_projected_transition_matrix,
     compute_weighted_adjacency_simple,
     compute_clique_P,
+    compute_R_W_EDVW,
+    compute_R_W_EDVW_clique,
+    build_pairwise_role_mapping_with_edge_list,
 )
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
+from src.utils.NMC_utils import simulate_random_walks_hypergraph, step_distributions_from_paths
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -86,6 +90,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
         _type_: _description_
     """
     import xgi
+    experiment_type = cfg.experiments.experiment_type
 
     # Check that the subset Eo_raw is connected
     
@@ -115,23 +120,47 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
 
-    # EDVW Hypergraph
-    P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)
+    if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
+        # EDVW Hypergraph
+        P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)
 
-    # Clique Graph 
-    P_clique = compute_clique_P(R,W)
+        # Clique Graph 
+        P_clique = compute_clique_P(R,W)
+        # Check if the transition matrices are equal
+        result = compare_matrices(P_clique,P_hyper,tol=1e-10)
+        print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
+    else : 
+        V = len(node_map)
 
+        # HyperWalk
+        
+        R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
+        
+        paths_by_start = simulate_random_walks_hypergraph(W, R, node_map, K=cfg['experiments'][experiment_type]['params']['walk_length'], N=cfg['experiments'][experiment_type]['params']['N_walks'], seed=None)
+        P_steps = step_distributions_from_paths(paths_by_start, V, cfg['experiments'][experiment_type]['params']['walk_length'])
+        P_hyper = P_steps[0]  # First step distribution
+        # Clique graph
+        pairwise_edge_role_mapping, Eo = build_pairwise_role_mapping_with_edge_list(Eo_raw, edge_role_mapping,cfg)
+        # check if W has any zeros rows
 
-    # Check if the transition matrices are equal
-    result = compare_matrices(P_clique,P_hyper,tol=1e-10)
-    print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
+        R, W = compute_R_W_EDVW_clique(R)
+        if np.any(np.sum(W, axis=1) == 0):
+            raise ValueError("W has zero rows, which means some nodes are not reachable. This is not allowed.")
+        paths_by_start = simulate_random_walks_hypergraph(W, R, node_map, K=cfg['experiments'][experiment_type]['params']['walk_length'], N=cfg['experiments'][experiment_type]['params']['N_walks'], seed=None)
+        P_steps = step_distributions_from_paths(paths_by_start, V, cfg['experiments'][experiment_type]['params']['walk_length'])
+        P_clique = P_steps[0]  # First step distribution
 
+        # Check if the transition matrices are equal
+        result = compare_matrices(P_clique,P_hyper,tol=1e-10)
+        print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
 
-    experiment_type = cfg.experiments.experiment_type
     if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
         P = P_hyper
     else:
         P = P_clique
+
+    # Check if P is a valid probability matrix
+    is_prob_matrix, diagnostics = is_probability_matrix(P, tol=cfg['experiments'][experiment_type]['params']['tol'])
 
     # Check if P is a sparse matrix and convert to dense if needed
     if sp.issparse(P):

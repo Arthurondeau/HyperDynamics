@@ -2432,3 +2432,276 @@ def compare_rows(A, B, tol=1e-8):
     }
     
 
+
+def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, normalized=True):
+    m = len(hyperedges)
+    n = len(node_map)
+
+
+    R = np.zeros([m, n])
+    W = np.zeros([n, m])
+
+
+    if cfg.networks.dataset_name in ['senate-bills', 'senate-committees']:
+        for edge_idx, hyperedge in enumerate(hyperedges):
+            roles = edge_role_mapping.get(frozenset(hyperedge), {})
+            #edge_idx = edge_map.get(frozenset(hyperedge), {})
+            # Classify nodes by party
+            party_map = {
+                node: roles[node][0]
+                for node in hyperedge
+                if node in roles and roles[node][0] in {'Democrat', 'Republican'}
+            }
+
+            dem_count = sum(1 for p in party_map.values() if p == 'Democrat')
+            rep_count = sum(1 for p in party_map.values() if p == 'Republican')
+            total = dem_count + rep_count
+
+            # Compute weights
+            if dem_count == total or rep_count == total:
+                # Homogeneous party: assign weight 1 to all known-party nodes
+                for node in party_map:
+                    idx = node_map.get(node)
+                    R[edge_idx, idx] = 1
+                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                        W[idx,edge_idx] = np.random.uniform(0, 1)
+                    elif cfg.networks.EDVW_params.W_type == 'uniform':
+                        W[idx,edge_idx] = 1      
+                    elif cfg.networks.EDVW_params.W_type == 'size_ratio':
+                        W[idx,edge_idx] = len(party_map) 
+            else:
+                # Mixed-party: apply signed relative ratio
+                ratio = (dem_count - rep_count) / total
+                for node, party in party_map.items():
+                    idx = node_map.get(node)
+                    sign = +1 if party == 'Democrat' else -1
+                    R[edge_idx, idx] = 1 + sign * ratio
+                    if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                        W[idx,edge_idx] = np.random.uniform(0, 1)
+                    elif cfg.networks.EDVW_params.W_type == 'uniform':
+                        W[idx,edge_idx] = 1
+                    elif cfg.networks.EDVW_params.W_type == 'size_ratio':
+                        W[idx,edge_idx] = len(party_map)
+
+
+    elif cfg.networks.dataset_name in ['US_Cables_Clean_Ind']:
+        for edge_idx, hyperedge in enumerate(hyperedges):
+            #edge_idx = edge_map.get(frozenset(hyperedge), {})
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
+                idx = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[edge_idx, idx] = 1.5 # 1.5
+                elif direction == ['From']:
+                    R[edge_idx, idx] = 2 # 2 
+                elif direction == ['To']:
+                    R[edge_idx, idx] = 1 # 1 
+                if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                    W[idx,edge_idx] = np.random.uniform(0, 1)
+                elif cfg.networks.EDVW_params.W_type == 'uniform':
+                    W[idx,edge_idx] = 1
+                elif cfg.networks.EDVW_params.W_type == 'size_ratio':
+                    W[idx,edge_idx] = len(hyperedge)           
+
+        # === STEP 2: Normalize R so that each node has equal weight across its edges ===
+        # This ensures that each node has the same weight among all hyperedges it belongs to for an EIVW hypergraph formulation
+        for node_idx in range(R.shape[1]):
+            nonzero_rows = R[:, node_idx].nonzero()[0]
+            if len(nonzero_rows) > 0:
+                R[nonzero_rows, node_idx] = 1 / len(nonzero_rows)
+
+    elif cfg.networks.dataset_name in ['US_Cables_Clean','US_Cables_UNCLASSIFIED','email-eu','email-enron']:
+        for i, hyperedge in enumerate(hyperedges):
+            edge_idx = edge_map.get(frozenset(hyperedge), {})
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
+                idx = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[edge_idx, idx] = 1.5 + np.random.uniform(0, 1) # 1.5
+                elif direction == ['From']:
+                    R[edge_idx, idx] = 2 + np.random.uniform(0, 1) # 2 
+                elif direction == ['To']:
+                    R[edge_idx, idx] = 1 + np.random.uniform(0, 1) # 1 
+                if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                    W[idx,edge_idx] = np.random.uniform(0, 1)
+                elif cfg.networks.EDVW_params.W_type == 'uniform':
+                    W[idx,edge_idx] = 1
+                elif cfg.networks.EDVW_params.W_type == 'size_ratio':
+                    W[idx,edge_idx] = len(hyperedge)
+
+    if normalized:
+        #normalize W  
+        Wnorm =W/W.sum(axis=1)[:,None]
+        #normalize R
+        Rnorm = R / R.sum(axis=1)[:, None]
+        return Rnorm, Wnorm
+    else:
+        return R, W
+    
+
+
+def build_pairwise_role_mapping_with_edge_list(all_edges, edge_role_mapping, cfg):
+    """
+    Builds a pairwise role/weight mapping and edge list.
+    For 'senate-bills', computes weights per node in each pair using:
+        weight = 1 + sign * ((#Dem - #Rep) / (#Dem + #Rep))
+        sign = +1 if node is Democrat, -1 if Republican
+        If all same party, assigns weight = 1
+
+    Returns:
+        cleaned_role_mapping: dict of pair -> dict of node -> [role or weight]
+        cleaned_edge_list: list of (node1, node2)
+    """
+    pairwise_role_mapping = defaultdict(lambda: defaultdict(set))
+    edge_list = set()
+
+    for hyperedge in all_edges:
+        he_set = frozenset(hyperedge)
+        role_map = edge_role_mapping.get(he_set, {})
+
+        # Filter valid party roles
+        party_roles = {
+            node: role_map[node][0]
+            for node in hyperedge
+            if node in role_map and role_map[node][0] in {"Democrat", "Republican"}
+        }
+
+        dem_count = sum(1 for p in party_roles.values() if p == "Democrat")
+        rep_count = sum(1 for p in party_roles.values() if p == "Republican")
+        total = dem_count + rep_count
+
+        if total > 0:
+            homogeneous = (dem_count == total or rep_count == total)
+            ratio = (dem_count - rep_count) / total if not homogeneous else 0
+
+        for i in range(len(hyperedge)):
+            for j in range(i + 1, len(hyperedge)):
+                e1 = list(hyperedge)[i]
+                e2 = list(hyperedge)[j]
+                pair = frozenset([e1, e2])
+                edge_list.add(pair)
+
+                if cfg.networks.dataset_name == 'senate-bills':
+                    for e in (e1, e2):
+                        party = party_roles.get(e)
+                        if not party:
+                            continue
+                        sign = 1 if party == "Democrat" else -1
+                        weight = 1 if total == 0 or homogeneous else round(1 + sign * ratio, 4)
+                        pairwise_role_mapping[pair][e].add(weight)
+                else:
+                    if e1 in role_map:
+                        pairwise_role_mapping[pair][e1].update(role_map[e1])
+                    if e2 in role_map:
+                        pairwise_role_mapping[pair][e2].update(role_map[e2])
+
+    # Final cleanup
+    cleaned_role_mapping = {
+        pair: {entity: sorted(list(roles)) for entity, roles in role_dict.items()}
+        for pair, role_dict in pairwise_role_mapping.items()
+    }
+
+    cleaned_edge_list = [tuple(sorted(pair)) for pair in edge_list]
+
+
+    return cleaned_role_mapping, cleaned_edge_list
+
+
+def compute_R_W_EDVW_clique_old(hyperedges, edge_role_mapping, node_map, cfg):
+    """
+    Constructs incidence matrix R and weights W from a pairwise edge list with role-aware weighting.
+    """
+    m = len(hyperedges)  # Number of hyperedges (pairs)
+    n = len(node_map)    # Number of nodes
+
+    R = np.zeros((m, n))
+    W = np.zeros((n, m))
+
+    if cfg.networks.EDVW_params.EDVW:
+        for i, pair in enumerate(hyperedges):
+            edge_key = frozenset(pair)
+            role_dict = edge_role_mapping.get(edge_key, {})
+
+            for entity in pair:
+                if entity not in node_map:
+                    continue
+                node_idx = node_map[entity]
+                roles = role_dict.get(entity, [])
+                # Convert roles to numeric values
+                role_values = []
+                for r in roles:
+                    if r == 'From':
+                        role_values.append(2)
+                    elif r == 'To':
+                        role_values.append(1)
+                if role_values:
+                    mean_role_value = np.mean(role_values)
+                else:
+                    mean_role_value = 1  # default if no known roles
+
+                R[i, node_idx] = mean_role_value
+                if cfg.networks.EDVW_params.W_type == 'random_uniform':
+                    W[node_idx,i] = np.random.uniform(0, 1)
+                elif cfg.networks.EDVW_params.W_type == 'uniform':
+                    W[node_idx,i] = 1
+    return R, W
+
+def compute_R_W_EDVW_clique(R_h):
+    """
+    Inputs
+    ------
+    R_h : (E_h, V) array
+        Hypergraph vertex-weight matrix with R_h[e, u] = γ_e(u) and 0 if u ∉ e.
+
+    Outputs
+    -------
+    R_c : (E_pairs, V) array
+        Clique-graph vertex-weight matrix (per-edge rows).
+    W_c : (V, E_pairs) array
+        Clique-graph edge-weight incidence (columns are edges), with ω(e_uv)=2.
+    DE_c : (E_pairs,) array
+        Hyperedge-degree vector δ(e_uv) = sum of its row in R_c over {u,v}.
+    DV_c : (V,) array
+        Vertex-degree vector d(u) = sum_e ω(e) over edges incident to u = 2 * deg_clique(u).
+    pairs : list of (u, v)
+        Edge index map: row/column k corresponds to pair pairs[k] with u < v.
+    """
+    E_h, V = R_h.shape
+    # Membership (boolean): X[e, v] = 1 iff v ∈ e
+    X = (R_h > 0).astype(np.int8)
+
+    # Co-occurrence counts: C[u, v] = number of hyperedges containing both u and v
+    C = X.T @ X
+    np.fill_diagonal(C, 0)
+
+    # List of clique edges: all pairs with co-occurrence > 0 (u<v to avoid duplicates)
+    us, vs = np.where(np.triu(C, k=1) > 0)
+    pairs = list(zip(us.tolist(), vs.tolist()))
+    E_pairs = len(pairs)
+
+    # M[u, v] = sum_e R_h[e, u] * 1_{v ∈ e}
+    # This equals ∑_{e: v∈e} γ_e(u), and since γ_e(u)=0 if u∉e, it is effectively ∑_{e: u,v∈e} γ_e(u)
+    M = R_h.T @ X  # shape (V, V)
+
+    # Build R_c
+    R_c = np.zeros((E_pairs, V), dtype=R_h.dtype)
+    for k, (u, v) in enumerate(pairs):
+        R_c[k, u] = M[u, v]
+        R_c[k, v] = M[v, u]
+        # all other vertices get 0 by construction
+
+    # Build W_c: each edge column has two entries == 2 at its endpoints
+    W_c = np.zeros((V, E_pairs), dtype=R_h.dtype)
+    for k, (u, v) in enumerate(pairs):
+        W_c[u, k] = 2.0
+        W_c[v, k] = 2.0
+
+    # Degrees
+    DE_c = R_c.sum(axis=1)               # δ(e_uv) = R(e_uv,u)+R(e_uv,v)
+    DV_c = (W_c.sum(axis=1)).astype(R_h.dtype)  # each incident edge contributes 2 → 2*deg_clique(u)
+
+    return R_c, W_c
