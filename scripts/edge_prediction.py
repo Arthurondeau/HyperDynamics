@@ -42,7 +42,7 @@ def main(cfg: DictConfig):
 
     if experiment_type == 'Edge_Prediction':
         results_df = plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_mapping, cfg,
-        alpha_value=cfg['experiments'][experiment_type]['params']['alpha'], k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
+        k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
         num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'])
     
     elif experiment_type == 'Edge_Prediction_intervals':
@@ -55,7 +55,7 @@ def main(cfg: DictConfig):
 
         plot_auc_difference_phase_portrait_parallel_by_size(
         H, edge_role_mapping, edge_ID_mapping, cfg,
-        alpha_value=cfg['experiments'][experiment_type]['params']['alpha'], k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
+        k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
         num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'],
         size_bins=intervals
     )

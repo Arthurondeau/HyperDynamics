@@ -720,13 +720,11 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             sender = nodes[0]
             receivers = nodes[1:]
             all_entities = [sender] + receivers
-
-            # Define uniqueness based on sender + set of receivers
-            sender_receiver_key = (sender, frozenset(receivers))
+            # Define uniqueness based on all entities (no distinction on the directionality of edges)
+            sender_receiver_key = frozenset(all_entities)
             if sender_receiver_key in edge_set:
                 continue  # already added
             edge_set.add(sender_receiver_key)
-
             edge_list.append(all_entities)
 
             # Assign roles
@@ -791,7 +789,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 all_entities = [sender] + receivers
 
                 # Define uniqueness based on sender + set of receivers
-                sender_receiver_key = (sender, frozenset(receivers))
+                sender_receiver_key = frozenset(all_entities)
                 if sender_receiver_key in edge_set:
                     continue  # already added
                 edge_set.add(sender_receiver_key)

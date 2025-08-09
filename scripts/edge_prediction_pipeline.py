@@ -20,10 +20,19 @@ from src.utils.utils import (
     score_walk_k_matrix_sparse,
     check_markov_chain_convergence,
     generate_connected_Em_Eo_split_from_H,
+    generate_connected_Em_Eo_split_from_H_old,
     random_walk_P_from_hyperedges,
     compute_projected_transition_matrix,
     compute_weighted_adjacency_simple,
     compute_pairwise_transition_matrix,
+    compare_matrices,
+    compare_rows,
+    compute_hyperedge_lrw_scores,
+    compute_hyperedge_lrw_scores_geom,
+    compute_hyperedge_lrw_scores_sum_norm,
+    compute_gh_transition_matrix,
+    compute_clique_P,
+    
 )
 from src.utils.MC_utils import (
     compute_stationary_distribution,
@@ -251,10 +260,11 @@ def generate_alpha_negative_samples(Em, Vpool, E, alpha=0.5, lam=1,seed=42):
     return Ef
 
 
-def generate_negative_samples_k_replace(Em, Vpool, E, k_nodes=1, lam=1,seed=42):
+def generate_negative_samples_k_replace(Em, Vpool, E, k_nodes=1, lam=1, seed=42):
     """
     Generate Ef such that each fake hyperedge:
     - replaces exactly k_nodes from each Em edge
+    - if k_nodes > size of edge, replace all nodes
     - does not include any isolated node
     - is not already in the original set
 
@@ -284,14 +294,21 @@ def generate_negative_samples_k_replace(Em, Vpool, E, k_nodes=1, lam=1,seed=42):
 
     for e in Em:
         size = len(e)
-        if k_nodes > size:
-            raise ValueError(f"k_nodes = {k_nodes} must be less than edge size = {size}")
+        
+        # If more nodes to replace than available, replace them all
+        if k_nodes >= size:
+            num_replace = size
+            num_preserve = 0
+        else:
+            num_replace = k_nodes
+            num_preserve = size - k_nodes
 
         count = 0
         while count < lam:
-            preserved = random.sample(e, size - k_nodes)
-            replaced = random.sample([v for v in V_pool if v not in preserved], k_nodes)
+            preserved = random.sample(e, num_preserve) if num_preserve > 0 else []
+            replaced = random.sample([v for v in V_pool if v not in preserved], num_replace)
             fake_edge = preserved + replaced
+            
             if frozenset(fake_edge) not in existing:
                 Ef.append(fake_edge)
                 existing.add(frozenset(fake_edge))
@@ -299,6 +316,7 @@ def generate_negative_samples_k_replace(Em, Vpool, E, k_nodes=1, lam=1,seed=42):
 
     print(f"Generated {len(Ef)} fake hyperedges (Ef) from {len(Em)} Em.")
     return Ef
+
 import bisect
 
 def generate_degree_negative_samples(Em, Vpool, E, degrees, lam=1, max_attempts=10,seed=42):
@@ -364,6 +382,98 @@ def generate_degree_negative_samples(Em, Vpool, E, degrees, lam=1, max_attempts=
                 attempts += 1
 
     print(f"Generated {len(Ef)} degree-matched fake hyperedges (Ef) from {len(Em)} Em.")
+    return Ef
+
+def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1, lam=1, max_attempts=10, seed=42):
+    """
+    Generate Ef such that each fake hyperedge:
+    - replaces exactly k_nodes from each Em edge
+    - replaced nodes are selected to match degree distribution as closely as possible
+    - avoids duplicates and existing real edges
+
+    Parameters:
+    -----------
+    Em : list of lists
+        List of true/missing hyperedges
+    Vpool : iterable
+        List or set of all available node IDs
+    E : list of lists
+        Original set of real edges (for exclusion)
+    degrees : dict
+        Mapping node -> degree
+    k_nodes : int
+        Number of nodes to replace
+    lam : int
+        Number of fake edges to generate per Em edge
+    max_attempts : int
+        Attempts before skipping
+    seed : int
+        Random seed for reproducibility
+    """
+    random.seed(seed)
+
+    Ef = []
+    V_pool = list(set(Vpool))
+    existing = {frozenset(e) for e in E}
+
+    # Map: degree -> nodes
+    degree_to_nodes = defaultdict(list)
+    for v in V_pool:
+        d = degrees.get(v, 0)
+        degree_to_nodes[d].append(v)
+
+    sorted_degrees = sorted(degree_to_nodes.keys())
+
+    def find_closest_degree(d_target):
+        pos = bisect.bisect_left(sorted_degrees, d_target)
+        if pos == 0:
+            return sorted_degrees[0]
+        if pos == len(sorted_degrees):
+            return sorted_degrees[-1]
+        before = sorted_degrees[pos - 1]
+        after = sorted_degrees[pos]
+        return before if abs(before - d_target) <= abs(after - d_target) else after
+
+    for e in Em:
+        size = len(e)
+        if k_nodes >= size:  # replace all
+            preserve_count = 0
+            replace_count = size
+        else:
+            preserve_count = size - k_nodes
+            replace_count = k_nodes
+
+        count = 0
+        attempts = 0
+
+        while count < lam :
+            preserved_nodes = random.sample(e, preserve_count) if preserve_count > 0 else []
+            replaced_nodes = []
+
+            # Pick k_nodes replacements matching degree of replaced nodes
+            nodes_to_replace = [v for v in e if v not in preserved_nodes]
+            for v_old in nodes_to_replace:
+                d_old = degrees.get(v_old, 0)
+                matched_d = find_closest_degree(d_old)
+                candidates = [v for v in degree_to_nodes[matched_d] 
+                              if v not in preserved_nodes and v not in replaced_nodes]
+                if not candidates:
+                    break
+                replaced_nodes.append(random.choice(candidates))
+
+            if len(replaced_nodes) != replace_count:
+                attempts += 1
+                continue
+
+            fake_edge = preserved_nodes + replaced_nodes
+            if frozenset(fake_edge) not in existing:
+                Ef.append(fake_edge)
+                existing.add(frozenset(fake_edge))
+                count += 1
+            else:
+                attempts += 1
+
+    print(f"Generated {len(Ef)} degree-matched k-replace fake hyperedges (Ef) from {len(Em)} Em.")
     return Ef
 
 def compute_sampled_auc(R1, R0, n=1000, seed=None):
@@ -828,7 +938,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg,
+def single_trial_auc_old(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg,
                      alpha_value=0.5, lam=1, K=10):
     import xgi
     from src.utils.utils import (
@@ -869,6 +979,13 @@ def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg,
     experiment_type = cfg['experiments']['experiment_type']
     method_classic, method_pairwise = cfg.experiments[experiment_type]['score_methods']
     try:
+        P_hyper, R, W = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_ID_mapping, cfg)
+        P_pair = compute_pairwise_transition_matrix(R,W)
+
+        result = compare_matrices(P_pair,P_hyper,tol=1e-6)
+        result_row = compare_rows(P_pair, P_hyper, tol=1e-6)
+        print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
+        print(f"Pairwise and Hypergraph transition matrices have equal rows: {result_row}")
         # Hypergraph random walk score
         P_hyper, R, W = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_ID_mapping, cfg)
         S_classic, _ = score_walk_matrix_sparse(
@@ -879,7 +996,10 @@ def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg,
         S_pairwise, _ = score_walk_matrix_sparse(
             compute_pairwise_transition_matrix(R,W), K=K)
         scores_pairwise = compute_hyperedge_scores(Ec, S_pairwise, node_map, methods = [method_pairwise])
-        
+        result = compare_matrices(S_pairwise,S_classic,tol=1e-5)
+        result_row = compare_rows(S_pairwise, S_classic, tol=1e-5)
+        print(f"Pairwise and Hypergraph scores matrices are equal: {result}")
+        print(f"Pairwise and Hypergraph scores matrices have equal rows: {result_row}") 
     except Exception as e:
         print(f"Error during scoring: {e}")
         return None
@@ -917,13 +1037,142 @@ def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg,
 
     return auc_classic, auc_pairwise, precision_classic, precision_pairwise
 
+def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg, lam=1, K=10):
+    import xgi
+    from src.utils.utils import (
+        compute_hyperedge_scores,
+        score_walk_matrix_sparse,
+    )
+
+    Heo = xgi.Hypergraph()
+    Heo.add_edges_from(Eo)
+
+    
+    ##### Sanity checks ##### 
+
+    # Check connectivity of Eo
+    components = list(xgi.connected_components(Heo))
+    if len(components) > 1:
+        raise ValueError(
+            f"Hypergraph Eo is not connected. Number of components: {len(components)}"
+        )
+    
+    all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+    duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+    if duplicates:
+        raise ValueError(
+            f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
+            "This is not allowed."
+        )
+    #check that non edge is empty
+    if any(len(e) == 0 for e in all_edges):
+        raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+    
+
+    ### Build the edge map and node map #### 
+    edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
+    node_map = {node: i for i, node in enumerate(Heo.nodes)}
+
+
+
+    experiment_type = cfg['experiments']['experiment_type']
+    negative_sampling_method = cfg['experiments'][experiment_type]['negative_sampling_method']
+    param_negative_sampling = cfg['experiments'][experiment_type][negative_sampling_method]['param']
+    # Generate Ef (negative samples)
+    if negative_sampling_method is None:
+        print(f"No negative sampling method found for experiment type '{experiment_type}'. Skipping trial.")
+        return None
+    elif negative_sampling_method == 'degree_method':
+        Ef = generate_degree_negative_samples_k_replace(
+            Em, set(Heo.nodes), all_edges, Heo.nodes.degree.asdict(), k_nodes=param_negative_sampling, lam=lam
+        )
+    elif negative_sampling_method == 'alpha_method':
+        Ef = generate_alpha_negative_samples(
+            Em, set(Heo.nodes), all_edges, alpha=param_negative_sampling, lam=lam
+        )
+    elif negative_sampling_method == 'k_replace_method':
+        Ef = generate_negative_samples_k_replace(
+            Em, set(Heo.nodes), all_edges, k_nodes=param_negative_sampling, lam=lam
+        )
+    # Candidate pool for scoring
+    Ec = Em + Ef
+
+
+    method_classic, method_pairwise = cfg.experiments[experiment_type]['score_methods']
+
+    try:
+        # Transition matrices
+        P_hyper, R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
+        #P_pair = compute_pairwise_transition_matrix(R, W)
+        P_clique = compute_clique_P(R,W)
+
+        # Score matrices
+        """
+        S_classic, _ = score_walk_matrix_sparse(P_hyper, K=K)
+        scores_classic = compute_hyperedge_scores(Ec, S_classic, node_map, methods=[method_classic])
+        
+        S_pairwise, _ = score_walk_matrix_sparse(P_clique, K=K)
+        scores_pairwise = compute_hyperedge_scores(Ec, S_pairwise, node_map, methods=[method_pairwise])
+        """
+        # Compute scores for hypergraph and pairwise methods
+        scores_classic = compute_hyperedge_lrw_scores(Ec,node_map,P_hyper,R, W, K, type='hypergraph')
+        scores_pairwise = compute_hyperedge_lrw_scores(Ec,node_map,P_clique,R, W, K, type='clique')
+
+    except Exception as e:
+        print(f"Error during scoring: {e}")
+        return None
+
+    try:
+        # Extract Em and Ef scores for both methods
+        scores_em_classic = np.array(scores_classic[method_classic][:len(Em)])
+        scores_ef_classic = np.array(scores_classic[method_classic][len(Em):])
+        scores_em_pairwise = np.array(scores_pairwise[method_pairwise][:len(Em)])
+        scores_ef_pairwise = np.array(scores_pairwise[method_pairwise][len(Em):])
+        print('first 5 true scores hyper',scores_em_classic[:5])
+        print('first 5 fakes scores hyper',scores_ef_classic[:5])
+        print('first 5 true scores pairwise',scores_em_pairwise[:5])
+        print('first 5 fakes scores pairwise',scores_ef_pairwise[:5])
+    except Exception as e:
+        print(f"Error during summary scoring: {e}")
+        return None
+
+    if min(len(scores_em_classic), len(scores_ef_classic),
+           len(scores_em_pairwise), len(scores_ef_pairwise)) == 0:
+        return None
+
+    # Make Em/Ef sampling identical across methods
+    sample_size = min(len(scores_em_classic), len(scores_ef_classic),
+                      len(scores_em_pairwise), len(scores_ef_pairwise))
+
+    em_indices = np.random.choice(len(scores_em_classic), size=sample_size, replace=False)
+    ef_indices = np.random.choice(len(scores_ef_classic), size=sample_size, replace=False)
+
+    sample_em_classic = scores_em_classic[em_indices]
+    sample_em_pairwise = scores_em_pairwise[em_indices]
+    sample_ef_classic = scores_ef_classic[ef_indices]
+    sample_ef_pairwise = scores_ef_pairwise[ef_indices]
+
+    # Compute AUC
+    num_auc_samples = cfg['experiments'][experiment_type]['params']['num_auc_samples']
+    auc_classic = compute_sampled_auc(sample_em_classic,sample_ef_classic , n=num_auc_samples)
+    auc_pairwise = compute_sampled_auc(sample_em_pairwise, sample_ef_pairwise, n=num_auc_samples)
+    print(f"Trial: AUC Hypergraph = {auc_classic:.4f}, AUC Pairwise = {auc_pairwise:.4f}")
+
+    # Compute Precision@L
+    L = cfg['experiments'][experiment_type]['params']['precision_candidates']
+    precision_classic = compute_precision_at_L(scores_em_classic, scores_ef_classic, L=L)
+    precision_pairwise = compute_precision_at_L(scores_em_pairwise, scores_ef_pairwise, L=L)
+    print(f"Trial: Precision Hypergraph = {precision_classic:.4f}, Precision Pairwise = {precision_pairwise:.4f}")
+
+    return auc_classic, auc_pairwise, precision_classic, precision_pairwise
+
 def plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_mapping, cfg,
-                                       alpha_value=0.5, k_range=(2, 50), k_step=2,
+                                       k_range=(2, 50), k_step=2,
                                        num_trials=1, lam=1):
 
     #all_edges = [list(H.edges.members(e)) for e in H.edges if len(H.edges.members(e)) > 1]
     #V = set(H.nodes)
-    splits, _ = generate_connected_Em_Eo_split_from_H(H, num_trials=num_trials, ratio=0.1)
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=0.1)
 
     if isinstance(k_range, (list, tuple, ListConfig)) and len(k_range) == 2:
         k_values = list(range(k_range[0], k_range[1] + 1, k_step))
@@ -934,7 +1183,7 @@ def plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_ma
     auc_results = []
 
     for K in k_values:
-        print(f"\nRunning for K = {K} and alpha = {alpha_value}")
+        print(f"\nRunning for K = {K}")
         auc_hypergraph_list = []
         auc_pairwise_list = []
         precision_hypergraph_list = []
@@ -944,7 +1193,7 @@ def plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_ma
             futures = [
                 executor.submit(
                     single_trial_auc, Eo, Em,
-                    edge_role_mapping, edge_ID_mapping, cfg, alpha_value, lam, K
+                    edge_role_mapping, edge_ID_mapping, cfg, lam, K
                 )
                 for Eo, Em in splits
             ]
@@ -974,15 +1223,16 @@ def plot_auc_difference_phase_portrait_parallel(H, edge_role_mapping, edge_ID_ma
     # Prepare results for plotting
     k_vals, auc_h, auc_p, delta, prec_h, prec_p = zip(*auc_results)
 
+    negative_samp_method = cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']
     results_df = pd.DataFrame({
         'experiment_type': [cfg['experiments']['experiment_type']],
-        'negative_sampling_method': [cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']],
-        'alpha': alpha_value,
+        'negative_sampling_method': [negative_samp_method],
+        'params_negative_sampling': cfg['experiments'][cfg['experiments']['experiment_type']][negative_samp_method]['param'],
         'Number_of_trials': num_trials,
         'lambda': lam,
         'k_step': k_step,
         'k_range': [k_range],
-
+        'score_methods': [cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods']],
         'AUC_hypergraph': [auc_h],
         'AUC_pairwise': [auc_p],
         'Precision_hypergraph': [prec_h],
@@ -1176,7 +1426,7 @@ def plot_auc_difference_phase_portrait_parallel_by_size_old(H, R, W, edge_role_m
     return results_by_bin
 
 def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, edge_ID_mapping, cfg,
-                                                        alpha_value=0.5, k_range=(2, 50), k_step=2,
+                                                        k_range=(2, 50), k_step=2,
                                                         num_trials=1, lam=1,
                                                         size_bins=[(2, 2), (3, 5), (6, 9), (10, float('inf'))]):
     import matplotlib.pyplot as plt
@@ -1185,8 +1435,7 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
-    splits, _ = generate_connected_Em_Eo_split_from_H(H, num_trials=num_trials, ratio=0.1)
-    print(f"k_range = {k_range}, type = {type(k_range)}, len = {len(k_range)}")
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=0.1)
 
     if isinstance(k_range, (list, tuple, ListConfig)) and len(k_range) == 2:
         k_values = list(range(k_range[0], k_range[1] + 1, k_step))
@@ -1212,7 +1461,7 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
                 futures = [
                     executor.submit(
                         single_trial_auc, Eo, Em,
-                        edge_role_mapping, edge_ID_mapping, cfg, alpha_value, lam, K
+                        edge_role_mapping, edge_ID_mapping, cfg, lam, K
                     )
                     for Eo, Em in splits
                 ]
@@ -1240,17 +1489,19 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
 
             results_by_bin[label].append((K, auc_h_mean, auc_p_mean, delta_auc, pre_h_mean, pre_p_mean))
 
+            negative_samp_method = cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']
             all_results.append({
                 'experiment_type': cfg['experiments']['experiment_type'],
                 'dataset_name': cfg['networks']['dataset_name'],
-                'negative_sampling_method': cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method'],
-                'alpha': alpha_value,
+                'negative_sampling_method': [negative_samp_method],
+                'params_negative_sampling': cfg['experiments'][cfg['experiments']['experiment_type']][negative_samp_method]['param'],
                 'Number_of_trials': num_trials,
                 'lambda': lam,
                 'k_step': k_step,
                 'k_range': str(k_range),
                 'size_bin': label,
                 'K': K,
+                'score_methods': [cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods']],
                 'AUC_hypergraph': auc_h_mean,
                 'AUC_pairwise': auc_p_mean,
                 'Precision_hypergraph': pre_h_mean,
@@ -1286,7 +1537,7 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
     fig, axs = plt.subplots(2, 1, figsize=(14, 12), sharex=True)
 
     for label, result_list in results_by_bin.items():
-        ks, auc_hs, auc_ps, deltas = zip(*result_list)
+        ks, auc_hs, auc_ps, deltas, precision_h, precision_p = zip(*result_list)
         axs[0].plot(ks, deltas, marker='o', label=f"Δ AUC ({label})")
         axs[1].plot(ks, auc_hs, marker='o', label=f"Hypergraph AUC ({label})")
         axs[1].plot(ks, auc_ps, marker='s', label=f"Pairwise AUC ({label})")

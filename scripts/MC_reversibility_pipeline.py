@@ -3,14 +3,24 @@ import numpy as np
 from src.utils.utils import (
     random_walk_P,
     generate_connected_Em_Eo_split_from_H,
+    generate_connected_Em_Eo_split_from_H_old,
     random_walk_P_from_hyperedges,
     compute_pairwise_transition_matrix,
+    random_walk_P_from_hyperedges_old,
+    compute_gh_transition_matrix,
+    random_walk_P_old,
+    random_walk_sanity_check,
+    compare_matrices,
+    compute_projected_transition_matrix,
+    compute_weighted_adjacency_simple,
+    compute_clique_P,
 )
-from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop
+from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
 import scipy.sparse as sp
+from collections import Counter
 
 
 def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10):
@@ -31,7 +41,8 @@ def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict
     from collections import defaultdict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
-    splits, _ = generate_connected_Em_Eo_split_from_H(H, num_trials=num_trials, ratio=0.1)
+    experiment_type = cfg.experiments.experiment_type
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'])
     
     # Compute the time reversibility check for all splits 
     results_list = []
@@ -81,23 +92,41 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     Heo = xgi.Hypergraph()
     Heo.add_edges_from(Eo_raw)
 
+    ##### Sanity checks ##### 
+
     # Print number of components of the hypergraph
     components = list(xgi.connected_components(Heo))
     if len(components) > 1:
         raise ValueError(
             f"Hypergraph Eo is not connected. Number of components: {len(components)}"
         )
+    all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+    duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+    if duplicates:
+        raise ValueError(
+            f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
+            "This is not allowed."
+        )
+    #check that non edge is empty
+    if any(len(e) == 0 for e in all_edges):
+        raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     
-    ## Compute the Random Walk
+    ### Build the edge map and node map #### 
+    edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
 
     # EDVW Hypergraph
-    P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_ID_mapping, cfg)
-
+    P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)
 
     # Clique Graph 
-    P_clique = compute_pairwise_transition_matrix(R,W)
-    
+    P_clique = compute_clique_P(R,W)
+
+
+    # Check if the transition matrices are equal
+    result = compare_matrices(P_clique,P_hyper,tol=1e-10)
+    print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
+
+
     experiment_type = cfg.experiments.experiment_type
     if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
         P = P_hyper
@@ -115,10 +144,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     if not np.all(np.isfinite(P)):
         raise ValueError("Transition matrix P contains NaNs or Infs.")
     
-    stochastic = is_row_stochastic(P)
-    if not stochastic:
-        raise ValueError("Transition matrix P is not row-stochastic. Each row must sum to 1.")
-    
+
     """
     P = np.array([
         [0.6, 0.3, 0.1],
@@ -287,14 +313,38 @@ def build_pairwise_role_mapping_with_edge_list(all_edges, edge_role_mapping, cfg
     return cleaned_role_mapping, cleaned_edge_list
 
 
-def is_row_stochastic(P, tol=1e-10):
-    P = np.array(P)
-    
-    # Check that all entries are non-negative
-    non_negative = np.all(P >= 0)
-    
-    # Check that each row sums to 1 within a tolerance
-    row_sums = np.sum(P, axis=1)
-    rows_sum_to_one = np.all(np.abs(row_sums - 1) < tol)
-    
-    return non_negative and rows_sum_to_one
+
+
+
+
+def is_probability_matrix(P, tol=1e-12):
+    """
+    Check if a matrix is a valid transition probability matrix.
+
+    Args:
+        P (np.ndarray): Matrix to check (n x n)
+        tol (float): Numerical tolerance for sum-to-1 check
+
+    Returns:
+        bool: True if P is a valid probability matrix, False otherwise
+        dict: Detailed diagnostics
+    """
+    P = np.array(P, dtype=float)  # ensure float type
+
+    # Condition 1: Non-negativity
+    non_neg = np.all(P >= -tol)  # allow tiny negative values due to floating point errors
+
+    # Condition 2: Rows sum to 1
+    row_sums = P.sum(axis=1)
+    rows_sum_to_1 = np.all(np.abs(row_sums - 1.0) <= tol)
+
+    diagnostics = {
+        "shape": P.shape,
+        "non_negative": non_neg,
+        "rows_sum_to_1": rows_sum_to_1,
+        "min_value": P.min(),
+        "max_value": P.max(),
+        "max_row_sum_error": np.max(np.abs(row_sums - 1.0))
+    }
+
+    return non_neg and rows_sum_to_1, diagnostics

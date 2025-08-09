@@ -577,14 +577,31 @@ def summarize_convergence_steps_to_csv(steps_list, cfg=DictConfig):
 
     return summary
 
+
 def is_row_stochastic(P, tol=1e-10):
-    P = np.array(P)
-    
-    # Check that all entries are non-negative
-    non_negative = np.all(P >= 0)
-    
-    # Check that each row sums to 1 within a tolerance
-    row_sums = np.sum(P, axis=1)
-    rows_sum_to_one = np.all(np.abs(row_sums - 1) < tol)
-    
-    return non_negative and rows_sum_to_one
+    """
+    Check if a matrix is row-stochastic:
+    - All entries non-negative
+    - Square
+    - Each row sums to 1 within tolerance
+    Works for both dense and sparse matrices.
+    """
+    # Handle sparse matrix case
+    if sp.issparse(P):
+        # Check non-negativity
+        if P.min() < 0:
+            raise ValueError("Transition matrix P must be non-negative (all entries >= 0)")
+        # Convert row sums to dense vector
+        row_sums = np.array(P.sum(axis=1)).flatten()
+    else:
+        P = np.array(P)
+        if np.any(P < 0):
+            raise ValueError("Transition matrix P must be non-negative (all entries >= 0)")
+        row_sums = P.sum(axis=1)
+
+    # Check square
+    if P.shape[0] != P.shape[1]:
+        raise ValueError("Transition matrix P must be square")
+
+    # Check if rows sum to 1
+    return np.all(np.abs(row_sums - 1) < tol)
