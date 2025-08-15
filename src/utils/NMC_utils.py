@@ -1,7 +1,135 @@
 import numpy as np
 from collections import defaultdict
 import random
-def simulate_random_walks_hypergraph(
+import matplotlib.pyplot as plt
+
+def simulate_random_walks_hyperwalk(
+    W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
+):
+    """
+    Simulate the specified two-stage hypergraph random walk with 'sticky edge' restarts.
+
+    Progress
+    --------
+    - If `progress=True`, shows a tqdm progress bar over total walks (|V| * N).
+    - Falls back silently (no bar) if tqdm is not available.
+    """
+    # Optional tqdm import with graceful fallback
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(iterable=None, **kwargs):
+                return iterable if iterable is not None else None
+    else:
+        def _tqdm(iterable=None, **kwargs):
+            return iterable if iterable is not None else None
+    if seed is not None:
+        rng = np.random.default_rng(seed)
+    else:
+        rng = np.random.default_rng()
+
+
+    V, E = W.shape[0], W.shape[1]
+    assert R.shape == (E, V), "Shape mismatch: R must be (|E|, |V|), W must be (|V|, |E|)."
+
+    # -------- Precompute incident edges for each vertex and their (locally) normalized ω --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v = [[] for _ in range(V)]  # aligned with incident_edges[v]
+
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)  # edges containing v
+        incident_edges[v] = edges_v.tolist()
+        if edges_v.size == 0:
+            raise ValueError(f"Vertex {v} has no incident edges in W. Ensure W is properly defined.")
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        if s <= 0:
+            probs = np.full(edges_v.size, 1.0 / edges_v.size)
+        else:
+            probs = weights / s
+        p_edge_given_v[v] = probs.tolist()
+
+    # -------- Precompute vertices per edge and their (locally) normalized γ_e --------
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e = [[] for _ in range(E)]  # aligned with vertices_in_edge[e]
+
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        vertices_in_edge[e] = verts_e.tolist()
+        if verts_e.size == 0:
+            raise ValueError(f"Edge {e} has no incident vertices in R. Ensure R is properly defined.")
+
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        if s <= 0:
+            probs = np.full(verts_e.size, 1.0 / verts_e.size)
+        else:
+            probs = gammas / s
+        p_vertex_given_e[e] = probs.tolist()
+
+    # -------- Simulation helpers --------
+    def draw_edge_given_vertex(v):
+        Ev = incident_edges[v]
+        if not Ev:
+            return None
+        return rng.choice(Ev, p=p_edge_given_v[v])
+
+    def draw_vertex_given_edge(e):
+        Ve = vertices_in_edge[e]
+        if not Ve:
+            return None
+        return rng.choice(Ve, p=p_vertex_given_e[e])
+
+    # -------- Simulate N walks from each start vertex --------
+    paths_by_start = defaultdict(list)
+    edge_paths_by_start = defaultdict(list)
+    total_walks = V * N
+    pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
+
+    for v0 in range(V):
+        for _ in range(N):
+            path = [v0]
+            current_vertex = v0
+            edge_path = [None]  # edge path starts with None (no edge)
+            keep_edge = False  # next step will pick an edge (step 1)
+            current_edge = None
+
+            for _step in range(K):
+                if not keep_edge or current_edge is None:
+                    current_edge = draw_edge_given_vertex(current_vertex)
+                if current_edge is None or not vertices_in_edge[current_edge]: # sanity check if problem with edge node stays at current vertex
+                    w = current_vertex
+                else:
+                    w = draw_vertex_given_edge(current_edge)
+                    if w is None: # sanity check if no vertex, stay at current vertex
+                        w = current_vertex
+
+                current_vertex = int(w)
+                path.append(current_vertex)
+                edge_path.append(current_edge)
+                """
+                keep_edge = (rng.random() < 0.5)
+                if not keep_edge:
+                    current_edge = None
+                """
+                # Choose to stay in current edge with probability proportional to the number of vertices in the edge minus 2
+                p_keep = (len(vertices_in_edge[current_edge]) - 2) / len(vertices_in_edge[current_edge])
+                keep_edge = rng.random() < p_keep
+                if not keep_edge:
+                    current_edge = None
+                
+            paths_by_start[v0].append(path)
+            edge_paths_by_start[v0].append(edge_path)
+            if pbar is not None:
+                pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
+
+    return paths_by_start, edge_paths_by_start
+
+def simulate_random_walks_EDVW_hypergraph(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
 ):
     """
@@ -82,7 +210,7 @@ def simulate_random_walks_hypergraph(
 
     # -------- Simulate N walks from each start vertex --------
     paths_by_start = defaultdict(list)
-
+    edge_paths_by_start = defaultdict(list)
     total_walks = V * N
     pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
 
@@ -90,7 +218,7 @@ def simulate_random_walks_hypergraph(
         for _ in range(N):
             path = [v0]
             current_vertex = v0
-
+            edge_path = [None]  # edge path starts with None (no edge)
             keep_edge = False  # next step will pick an edge (step 1)
             current_edge = None
 
@@ -106,18 +234,135 @@ def simulate_random_walks_hypergraph(
 
                 current_vertex = int(w)
                 path.append(current_vertex)
-                """
-                keep_edge = (rng.random() < 0.5)
-                if not keep_edge:
-                    current_edge = None
-                """
-                # Choose to stay in current edge with probability proportional to the number of vertices in the edge minus 2
-                keep_edge = True if random.random() < (len(vertices_in_edge[current_edge])-2)/len(vertices_in_edge[current_edge]) else False
+                edge_path.append(current_edge)
+
+
+                keep_edge = False # always reset keep_edge to False, as we want to pick a new edge each time
                 if not keep_edge:
                     current_edge = None
                 
             paths_by_start[v0].append(path)
+            edge_paths_by_start[v0].append(edge_path)
+            if pbar is not None:
+                pbar.update(1)
 
+    if pbar is not None:
+        pbar.close()
+
+    return paths_by_start, edge_paths_by_start
+
+def two_section_components(W, R):
+    # |V| x |E| co-membership via W>0 or R>0 (either definition is fine if consistent)
+    V, E = W.shape
+    # adjacency: i~j if ∃e with both (i,e) and (j,e)
+    A = (W > 0).astype(int)  # V x E
+    B = (A @ A.T)            # V x V, counts of shared edges
+    np.fill_diagonal(B, 0)
+    G = (B > 0)
+    # label components
+    comp = -np.ones(V, dtype=int)
+    cid = 0
+    for v in range(V):
+        if comp[v] != -1: continue
+        stack = [v]; comp[v] = cid
+        while stack:
+            u = stack.pop()
+            for w in np.flatnonzero(G[u]):
+                if comp[w] == -1:
+                    comp[w] = cid
+                    stack.append(w)
+        cid += 1
+    return comp, cid  # component id per vertex, number of components
+
+def simulate_random_walks_markov(
+    P: np.ndarray,
+    K: int,
+    N: int,
+    *,
+    seed: None ,
+    progress: bool = True,
+    desc: str = "Simulating V→V walks",
+):
+    """
+    Simulate N random walks of length K (K transitions, K+1 vertices) from *every* start vertex,
+    on a Markov chain with transition matrix P.
+
+    Parameters
+    ----------
+    P : (V, V) ndarray
+        Row-stochastic transition matrix (P[i, j] = Pr[i -> j]).
+        If a row has sum 0, it will be turned into an absorbing self-loop.
+    K : int
+        Number of steps (transitions) per walk.
+    N : int
+        Number of walks to start from each vertex.
+    seed : int | None
+        RNG seed.
+    progress : bool
+        If True, shows a tqdm progress bar over total walks.
+    desc : str
+        Progress bar description.
+
+    Returns
+    -------
+    paths_by_start : dict[int, list[list[int]]]
+        For each start vertex v0, a list of N paths; each path has length K+1 (including the start).
+    """
+    if P.ndim != 2 or P.shape[0] != P.shape[1]:
+        raise ValueError("P must be a square (V, V) array.")
+    V = P.shape[0]
+
+    # Optional tqdm import with graceful fallback
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(iterable=None, **kwargs):
+                return iterable if iterable is not None else None
+    else:
+        def _tqdm(iterable=None, **kwargs):
+            return iterable if iterable is not None else None
+
+    # Make a working copy as float
+    P = np.asarray(P, dtype=float)
+
+    # Fix numerical issues / dangling rows: if a row sums to 0 → make it an absorbing state
+    row_sums = P.sum(axis=1, keepdims=True)
+    dangling = (row_sums.squeeze() == 0.0)
+    if np.any(dangling):
+        P[dangling, :] = 0.0
+        P[dangling, np.where(dangling)[0]] = 1.0
+        row_sums = P.sum(axis=1, keepdims=True)
+
+    # Normalize rows to be stochastic (tolerant to small drift)
+    P = np.divide(P, row_sums, out=np.zeros_like(P), where=row_sums != 0)
+
+    # Precompute per-row categorical distributions (indices & probs) for faster sampling
+    neighbors = []
+    probs = []
+    for i in range(V):
+        nz = np.flatnonzero(P[i] > 0)
+        neighbors.append(nz if nz.size else np.array([i]))  # safety
+        if nz.size:
+            probs.append(P[i, nz] / P[i, nz].sum())
+        else:
+            probs.append(np.array([1.0]))
+
+    rng = np.random.default_rng(seed)
+
+    paths_by_start = defaultdict(list)
+    total_walks = V * N
+    pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
+
+    for v0 in range(V):
+        for _ in range(N):
+            path = [v0]
+            v = v0
+            for _step in range(K):
+                nxt = rng.choice(neighbors[v], p=probs[v])
+                v = int(nxt)
+                path.append(v)
+            paths_by_start[v0].append(path)
             if pbar is not None:
                 pbar.update(1)
 
@@ -158,9 +403,6 @@ def step_distributions_from_paths(paths_by_start, V, K):
             continue
         # shape: (N_i, K+1)
         arr = np.asarray(paths_i, dtype=int)
-        # Sanity: all paths should start at i; if not, ignore or fix
-        # (optional) assert np.all(arr[:, 0] == i)
-
         N_i = arr.shape[0]
         for t in range(1, K + 1):
             # endpoints at step t for start i
@@ -168,11 +410,12 @@ def step_distributions_from_paths(paths_by_start, V, K):
             counts = np.bincount(col, minlength=V)
             P_steps[t, i, :] = counts / float(N_i)
 
-    return P_steps
+    return P_steps[1:]  # return only steps 1..K, not the identity at step 0
 
 
-def score_matrix_NMC_RW(
+def score_steps_matrixes_NMC_RW(
     P_steps: np.ndarray,
+    method : str,
 ) -> np.ndarray:
     """
     Compute score matrix
@@ -181,6 +424,7 @@ def score_matrix_NMC_RW(
     ----------
     P_steps : array, shape (K, n, n)
         P_steps[k-1, i, j] = Pr{ X_{t+k} = j | X_t = i }.
+    
 
     Returns
     -------
@@ -188,9 +432,34 @@ def score_matrix_NMC_RW(
         One score per hyperedge.
     """
 
-    S = np.zeros(P_steps.shape[0], dtype=float)
-    K = P_steps.shape[0] - 1  # number of steps (K+1 in P_steps)
-    Pk = np.sum(P_steps[1:, :, :], axis=0)  # sum over t=1..K
-    S = Pk + Pk.T  # symmetrize
-    S = S / K
-    return S
+    K_range = P_steps.shape[0]  # maximal number of steps (K in P_steps)
+    S_k = np.zeros(P_steps.shape, dtype=float)
+
+    for K in range(1, K_range + 1):
+        if np.any(np.isnan(P_steps[K - 1, :, :])):
+            raise ValueError(f"NaN values found in P_steps at step {K}. Ensure the random walk simulation is valid.")
+        # Compute the score matrix S
+        S = np.zeros(P_steps.shape[0], dtype=float)
+        if method == 'sum':
+            S_k[K-1,:,:] = (np.sum(P_steps[0:K, :, :], axis=0))/K  # sum over t=1..K
+        elif method == 'no_sum':
+            S_k[K-1,:,:] = P_steps[K-1, :, :]  # sum over t=1..K
+    return S_k
+
+
+
+def plot_zero_evolution(tensor):
+    """
+    Plot the number of zeros in a (K+1, V, V) tensor over K steps.
+    """
+    # Count zeros per step along the two V dimensions
+    zero_counts = np.sum(tensor == 0, axis=(1, 2))
+
+    steps = np.arange(tensor.shape[0])  # 0 to K
+    plt.figure(figsize=(8, 5))
+    plt.plot(steps, zero_counts, marker='o')
+    plt.xlabel('Step k')
+    plt.ylabel('Number of zeros')
+    plt.title('Evolution of Zero Counts over Steps')
+    plt.grid(True)
+    plt.show()

@@ -726,6 +726,49 @@ def score_walk_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
     print('  zeros:', np.sum(final_S == 0))
 
     return final_S, None
+
+def steps_score_walk_matrix(P: sp.csr_matrix, K: int, method: str) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute cumulative sum of powers of P up to each k, storing all intermediate sums.
+
+    Parameters
+    ----------
+    P : sp.csr_matrix
+        Row-stochastic sparse transition matrix (V x V)
+    K : int
+        Number of steps
+
+    Returns
+    -------
+    Sk : np.ndarray
+        Dense array of shape (K, V, V) where Sk[k-1] = sum_{i=1}^k P^i
+    final_S : np.ndarray
+        Dense average score matrix (sum_{i=1}^K P^i / K)
+    """
+    if not sp.isspmatrix_csr(P):
+        P = P.tocsr()
+    if P.dtype != np.float64:
+        P = P.astype(np.float64, copy=False)
+
+    n = P.shape[0]
+    Sk = np.zeros((K, n, n), dtype=np.float64)  # store partial sums
+    S = sp.csr_matrix(P.shape, dtype=np.float64)
+
+    Pk = P.copy()
+
+    for k in range(1, K + 1):
+        if method == 'no_sum':
+            S = sp.linalg.matrix_power(P,k)
+            Sk[k-1] = S.toarray()
+        elif method == 'sum':
+            S += Pk
+            Sk[k-1] = Pk.toarray()  # Store dense matrix for this step
+            Pk = Pk @ P
+
+    final_S = Sk[-1] / K
+    print('Sk shape:', Sk.shape)
+    print('Sk',Sk)
+    return Sk, final_S
 def score_walk_k_matrix_sparse(P: sp.csr_matrix, K: int = 10000,
                              tol: float = 1e-6,
                              stationary_tol: float = 1e-5,
@@ -852,7 +895,7 @@ def jensen_shannon_divergence(p, q):
     return 0.5 * (kl_pm + kl_qm)
 
 
-def generalized_js_divergence(distributions, weights=None):
+def generalized_js_divergence_old(distributions, weights=None):
     """
     Compute the Generalized Jensen-Shannon divergence over multiple distributions.
     """
@@ -876,6 +919,93 @@ def generalized_js_divergence(distributions, weights=None):
         gjs += weights[i] * np.sum(pi * np.log2(pi / r))
 
     return gjs
+def generalized_js_divergence(distributions, weights=None, base=2.0, eps=1e-12, on_error_return=1e-12):
+    """
+    Safe Generalized Jensen–Shannon divergence over multiple discrete distributions.
+
+    - Accepts any nonnegative arrays; negatives/NaNs/±inf are sanitized.
+    - Row-normalizes inputs; all-zero rows become uniform (low-information).
+    - Mixture and inputs are clipped to [eps, 1] before logs (no warnings).
+    - If anything is ill-posed (bad shapes, t<2, K==0, etc.), returns a very low value.
+    - Output is clamped to [0, log_base(t)].
+
+    Parameters
+    ----------
+    distributions : array-like, shape (t, K)
+        Each row is a (possibly unnormalized) nonnegative vector.
+    weights : array-like of shape (t,), optional
+        Mixture weights; defaults to uniform.
+    base : float
+        Log base (2.0 gives bits).
+    eps : float
+        Small positive number to avoid log(0).
+    on_error_return : float
+        Value to return on any error/degenerate case (very low score).
+
+    Returns
+    -------
+    float
+        D_JS({p_i}; {w_i}) in the chosen log base.
+    """
+    try:
+        P = np.asarray(distributions, dtype=float)
+
+        # Basic sanity checks
+        if P.ndim != 2:
+            return float(on_error_return)
+        t, K = P.shape
+        if t < 2 or K == 0:
+            return float(on_error_return)
+
+        # Sanitize inputs
+        if not np.all(np.isfinite(P)):
+            P = np.nan_to_num(P, nan=0.0, posinf=0.0, neginf=0.0)
+        P = np.clip(P, 0.0, None)
+
+        # Row-normalize; replace all-zero rows by uniform (low-information)
+        row_sums = P.sum(axis=1, keepdims=True)
+        bad = (row_sums <= eps).squeeze()
+        if np.any(bad):
+            P[bad] = 1.0 / K
+            row_sums = P.sum(axis=1, keepdims=True)
+        P = P / row_sums
+
+        # Weights
+        if weights is None:
+            w = np.full(t, 1.0 / t, dtype=float)
+        else:
+            w = np.asarray(weights, dtype=float).reshape(-1)
+            if w.shape != (t,) or not np.all(np.isfinite(w)):
+                w = np.full(t, 1.0 / t, dtype=float)
+            s = w.sum()
+            w = (w / s) if s > eps else np.full(t, 1.0 / t, dtype=float)
+
+        # Mixture
+        M = np.sum(w[:, None] * P, axis=0)
+        M = np.clip(M, eps, 1.0)
+        P = np.clip(P, eps, 1.0)
+
+        # Log base handling
+        if base == 2.0:
+            log = np.log2
+            denom = 1.0
+        else:
+            denom = np.log(base) if np.isfinite(base) and base > 0 else np.log(2.0)
+            log = np.log
+
+        # KL(p_i || M) per row
+        kl = np.sum(P * (log(P) - log(M)), axis=1) / denom
+        gjs = float(np.sum(w * kl))
+
+        # Clamp to valid range
+        max_js = (np.log2(t) if base == 2.0 else np.log(t) / np.log(base)) if t > 1 else 0.0
+        if not np.isfinite(gjs):
+            return float(on_error_return)
+        return float(np.clip(gjs, 0.0, max_js))
+
+    except Exception:
+        # Anything unexpected -> very low score, not an error
+        return float(on_error_return)
 
 def compute_hyperedge_scores(hyperedges, S, node_map, methods):
     """
@@ -940,6 +1070,441 @@ def compute_hyperedge_scores(hyperedges, S, node_map, methods):
 
 
     return scores
+
+from scipy.stats import gmean
+
+def compute_hyperedge_scores_steps(hyperedges, S_step, node_map, methods):
+    """
+    Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
+    
+    Parameters:
+    - hyperedges: List of hyperedges (each is a list of node IDs)
+    - S_step: np.ndarray of shape (K, n_nodes, n_features), each row is a probability distribution
+    - node_map: dict mapping node IDs to row indices in S
+    - methods: list of method names: ['js', 'generalized_js']
+    
+    Returns:
+    - scores: dict from method name to array of scores
+    """
+    scores_step = {}
+    for step in range(S_step.shape[0]):
+        scores = {}
+        S = S_step[step]  # Get the S matrix for this step
+        for method in methods:
+            method_scores = []
+
+            for edge_n, hyperedge in enumerate(hyperedges):
+                #nodes = [node_map[n] for n in hyperedge if n in node_map]
+                nodes = [node_map[n] for n in hyperedge]
+                if len(nodes) <= 1:
+                    method_scores.append(0.0)
+                    continue
+
+                if method == 'js':  # LRW-JS
+                    total_js = 0.0
+                    pair_count = 0
+                    for i, j in combinations(nodes, 2):
+                        Si = S[i]
+                        Sj = S[j]
+                        js = jensen_shannon_divergence(Si, Sj)
+                        total_js += js
+                        pair_count += 1
+                    avg_js = total_js / pair_count if pair_count > 0 else 0.0
+                    score = 1 - avg_js
+                    method_scores.append(score)
+
+                elif method == 'js_generalized':  # LRW-GJS
+                    t = len(nodes)
+                    distributions = S[nodes]
+                    gjs = generalized_js_divergence(distributions)
+                    score = 1 - gjs / np.log2(t)
+                    method_scores.append(score)
+                    if nodes == [0, 57, 211, 230] :
+                        print(f"Edge {edge_n} with nodes {nodes} has GJS score: {score}")
+
+
+                elif method == 'similarity':
+                    total_sim = []
+                    for i, j in combinations(nodes, 2):
+                        Sij = S[i][j]
+                        Sji = S[j][i]
+                        total_sim.append(Sij + Sji)
+                    
+                    n = len(nodes)
+                    if n > 1:
+                        score = gmean(np.array(total_sim))
+
+                    else:
+                        score = 0.0
+
+                    method_scores.append(score)
+            scores[method] = np.array(method_scores)
+        scores_step[str(step + 1)] = scores
+
+    return scores_step
+
+
+def compute_hyperedge_scores_steps(hyperedges, S_step, node_map, methods):
+    """
+    Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
+    
+    Parameters:
+    - hyperedges: List of hyperedges (each is a list of node IDs)
+    - S_step: np.ndarray of shape (K, n_nodes, n_features), each row is a probability distribution
+    - node_map: dict mapping node IDs to row indices in S
+    - methods: list of method names: ['js', 'generalized_js']
+    
+    Returns:
+    - scores: dict from method name to array of scores
+    """
+    scores_step = {}
+    for step in range(S_step.shape[0]):
+        scores = {}
+        S = S_step[step]  # Get the S matrix for this step
+        for method in methods:
+            method_scores = []
+
+            for edge_n, hyperedge in enumerate(hyperedges):
+                #nodes = [node_map[n] for n in hyperedge if n in node_map]
+                nodes = [node_map[n] for n in hyperedge]
+                if len(nodes) <= 1:
+                    method_scores.append(0.0)
+                    continue
+
+                if method == 'js':  # LRW-JS
+                    total_js = 0.0
+                    pair_count = 0
+                    for i, j in combinations(nodes, 2):
+                        Si = S[i]
+                        Sj = S[j]
+                        js = jensen_shannon_divergence(Si, Sj)
+                        total_js += js
+                        pair_count += 1
+                    avg_js = total_js / pair_count if pair_count > 0 else 0.0
+                    score = 1 - avg_js
+                    method_scores.append(score)
+
+                elif method == 'js_generalized':  # LRW-GJS
+                    t = len(nodes)
+                    distributions = S[nodes]
+                    gjs = generalized_js_divergence(distributions)
+                    score = 1 - gjs / np.log2(t)
+                    method_scores.append(score)
+                    if nodes == [0, 57, 211, 230] :
+                        print(f"Edge {edge_n} with nodes {nodes} has GJS score: {score}")
+
+
+                elif method == 'similarity':
+                    total_sim = []
+                    for i, j in combinations(nodes, 2):
+                        Sij = S[i][j]
+                        Sji = S[j][i]
+                        total_sim.append(Sij + Sji)
+                    
+                    n = len(nodes)
+                    if n > 1:
+                        score = gmean(np.array(total_sim))
+
+                    else:
+                        score = 0.0
+
+                    method_scores.append(score)
+            scores[method] = np.array(method_scores)
+        scores_step[str(step + 1)] = scores
+
+    return scores_step
+
+from typing import Dict, List, Iterable, Tuple, Any, Optional
+from collections import defaultdict
+
+def coverage_allnodes_before_K_steps(
+    EC: Iterable[Iterable[Any]],
+    paths_by_start: Dict[int, List[List[int]]],
+    node_map: Dict[Any, int],
+    methods: List[str],
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """
+    Compute coverage probability (visit all nodes before K steps) for each step length and method.
+
+    Returns:
+        scores_step: dict mapping step(str) -> dict[method -> np.ndarray of scores]
+    """
+    max_steps = max(len(path) for paths in paths_by_start.values() for path in paths) - 1
+
+    scores_step = {}
+    for step in range(1, max_steps + 1):
+        scores = {}
+        for method in methods:
+            method_scores = []
+
+            for edge in EC:
+                try:
+                    edge_idx_set = {node_map[u] for u in edge}
+                except KeyError:
+                    method_scores.append(0.0)
+                    continue
+
+                hits = 0
+                trials = 0
+
+                for u in edge:
+                    start_idx = node_map.get(u)
+                    if start_idx is None or start_idx not in paths_by_start:
+                        continue
+
+                    for path in paths_by_start[start_idx]:
+                        if not path:
+                            continue
+
+                        end_pos = min(len(path), step + 1)
+                        visited = set(path[:end_pos])
+
+                        trials += 1
+                        if edge_idx_set.issubset(visited):
+                            hits += 1
+
+                method_scores.append(hits / trials if trials > 0 else 0.0)
+
+            scores[method] = np.array(method_scores, dtype=float)
+        scores_step[str(step)] = scores
+
+    return scores_step
+
+def within_edge_coverage_before_exit_steps(
+    EC: Iterable[Iterable[Any]],
+    paths_by_start: Dict[int, List[List[int]]],
+    node_map: Dict[Any, int],
+    methods: List[str],
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """
+    Compute within-edge coverage before exit for each step length and method.
+
+    Returns:
+        scores_step: dict mapping step(str) -> dict[method -> np.ndarray of scores]
+    """
+    # Determine max possible steps from the longest path
+    max_steps = max(len(path) for paths in paths_by_start.values() for path in paths) - 1
+
+    scores_step = {}
+    for step in range(1, max_steps + 1):
+        scores = {}
+        for method in methods:
+            method_scores = []
+
+            for edge in EC:
+                try:
+                    edge_idx_set = {node_map[u] for u in edge}
+                except KeyError:
+                    method_scores.append(0.0)
+                    continue
+
+                hits = 0
+                trials = 0
+
+                for u in edge:
+                    start_idx = node_map.get(u)
+                    if start_idx is None or start_idx not in paths_by_start:
+                        continue
+
+                    for path in paths_by_start[start_idx]:
+                        if not path:
+                            continue
+
+                        visited = set()
+                        if path[0] in edge_idx_set:
+                            visited.add(path[0])
+
+                        max_end = min(len(path), step + 1)
+
+                        for t in range(1, max_end):
+                            v = path[t]
+                            if v in edge_idx_set:
+                                visited.add(v)
+                                if len(visited) == len(edge_idx_set):
+                                    hits += 1
+                                    trials += 1
+                                    break
+                            else:
+                                trials += 1
+                                break
+                        else:
+                            trials += 1
+                            if len(visited) == len(edge_idx_set):
+                                hits += 1
+
+                method_scores.append(hits / trials if trials > 0 else 0.0)
+
+            scores[method] = np.array(method_scores, dtype=float)
+        scores_step[str(step)] = scores
+
+    return scores_step
+
+
+
+def compute_hyperedge_scores_steps_old(hyperedges, S_step, node_map, methods):
+    """
+    Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
+    
+    Parameters:
+    - hyperedges: List of hyperedges (each is a list of node IDs)
+    - S_step: np.ndarray of shape (K, n_nodes, n_features), each row is a probability distribution
+    - node_map: dict mapping node IDs to row indices in S
+    - methods: list of method names: ['js', 'generalized_js']
+    
+    Returns:
+    - scores: dict from method name to array of scores
+    """
+    scores_step = {}
+    for step in range(S_step.shape[0]):
+        scores = {}
+        S = S_step[step]  # Get the S matrix for this step
+        for method in methods:
+            method_scores = []
+
+            for hyperedge in hyperedges:
+                #nodes = [node_map[n] for n in hyperedge if n in node_map]
+                nodes = [node_map[n] for n in hyperedge]
+                if len(nodes) <= 1:
+                    method_scores.append(0.0)
+                    continue
+
+                if method == 'js':  # LRW-JS
+                    total_js = 0.0
+                    pair_count = 0
+                    for i, j in combinations(nodes, 2):
+                        Si = S[i]
+                        Sj = S[j]
+                        js = jensen_shannon_divergence(Si, Sj)
+                        total_js += js
+                        pair_count += 1
+                    avg_js = total_js / pair_count if pair_count > 0 else 0.0
+                    score = 1 - avg_js
+                    method_scores.append(score)
+
+                elif method == 'js_generalized':  # LRW-GJS
+                    t = len(nodes)
+                    distributions = S[nodes]
+                    gjs = generalized_js_divergence(distributions)
+                    score = 1 - gjs / np.log2(t)
+                    method_scores.append(score)
+
+
+                elif method == 'similarity':
+                    total_sim = 0.0
+                    for i, j in combinations(nodes, 2):
+                        Sij = S[i][j]
+                        Sji = S[j][i]
+                        total_sim += (Sij + Sji)
+                    
+                    n = len(nodes)
+                    if n > 1:
+                        score = (2 / (n * (n - 1))) * total_sim
+                    else:
+                        score = 0.0
+
+                    method_scores.append(score)
+            scores[method] = np.array(method_scores)
+        scores_step[str(step + 1)] = scores
+
+    return scores_step
+
+def simulate_random_walks_markov(
+    P: np.ndarray,
+    K: int,
+    N: int,
+    *,
+    seed: None,
+    progress: bool = True,
+    desc: str = "Simulating V→V walks",
+):
+    """
+    Simulate N random walks of length K (K transitions, K+1 vertices) from *every* start vertex,
+    on a Markov chain with transition matrix P.
+
+    Parameters
+    ----------
+    P : (V, V) ndarray
+        Row-stochastic transition matrix (P[i, j] = Pr[i -> j]).
+        If a row has sum 0, it will be turned into an absorbing self-loop.
+    K : int
+        Number of steps (transitions) per walk.
+    N : int
+        Number of walks to start from each vertex.
+    seed : int | None
+        RNG seed.
+    progress : bool
+        If True, shows a tqdm progress bar over total walks.
+    desc : str
+        Progress bar description.
+
+    Returns
+    -------
+    paths_by_start : dict[int, list[list[int]]]
+        For each start vertex v0, a list of N paths; each path has length K+1 (including the start).
+    """
+    if P.ndim != 2 or P.shape[0] != P.shape[1]:
+        raise ValueError("P must be a square (V, V) array.")
+    V = P.shape[0]
+
+    # Optional tqdm import with graceful fallback
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(iterable=None, **kwargs):
+                return iterable if iterable is not None else None
+    else:
+        def _tqdm(iterable=None, **kwargs):
+            return iterable if iterable is not None else None
+
+    # Make a working copy as float
+    P = np.asarray(P, dtype=float)
+
+    # Fix numerical issues / dangling rows: if a row sums to 0 → make it an absorbing state
+    row_sums = P.sum(axis=1, keepdims=True)
+    dangling = (row_sums.squeeze() == 0.0)
+    if np.any(dangling):
+        P[dangling, :] = 0.0
+        P[dangling, np.where(dangling)[0]] = 1.0
+        row_sums = P.sum(axis=1, keepdims=True)
+
+    # Normalize rows to be stochastic (tolerant to small drift)
+    P = np.divide(P, row_sums, out=np.zeros_like(P), where=row_sums != 0)
+
+    # Precompute per-row categorical distributions (indices & probs) for faster sampling
+    neighbors = []
+    probs = []
+    for i in range(V):
+        nz = np.flatnonzero(P[i] > 0)
+        neighbors.append(nz if nz.size else np.array([i]))  # safety
+        if nz.size:
+            probs.append(P[i, nz] / P[i, nz].sum())
+        else:
+            probs.append(np.array([1.0]))
+
+    rng = np.random.default_rng(seed)
+
+    paths_by_start = defaultdict(list)
+    total_walks = V * N
+    pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
+
+    for v0 in range(V):
+        for _ in range(N):
+            path = [v0]
+            v = v0
+            for _step in range(K):
+                nxt = rng.choice(neighbors[v], p=probs[v])
+                v = int(nxt)
+                path.append(v)
+            paths_by_start[v0].append(path)
+            if pbar is not None:
+                pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
+
+    return paths_by_start
+
 def compute_hyperedge_lrw_scores(hyperedges, node_map, P, R, W, t_steps=3, type='hypergraph'):
     """
     Compute LRW similarity scores for a list of hyperedges using the hypergraph-native
@@ -1416,7 +1981,7 @@ def compute_hyperedge_scores_paral(hyperedges: List[List[int]],
 
 
 
-def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seed=42):
+def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None):
     """
     Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
     and retaining the rest in Eo, ensuring Eo is fully connected.
@@ -1425,18 +1990,18 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
         H (xgi.Hypergraph): Original hypergraph
         num_trials (int): Number of valid splits to return
         ratio (float): Proportion of hyperedges to remove for Em
-        seed (int): Random seed for reproducibility
+        seed (list): Random seeds list for reproducibility
 
     Returns:
         all_splits (list of tuples): List of (Eo_edges, Em_edges) where each edge list contains node sets
     """
 
-    random.seed(seed)  # Set the seed for reproducibility
 
     edge_ids = list(H.edges)
     all_splits = []
-    print('num trials', num_trials)
-    while len(all_splits) < num_trials:
+    for k in range(num_trials):
+        seed = seeds[k]
+        random.seed(seed)  # Set the seed for reproducibility
 
         # Sample Em edges by ID
         num_to_remove = int(len(edge_ids) * ratio)
@@ -1457,7 +2022,7 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
         # Remove Em, Eo edges containing isolated nodes
         Em = [e for e in Em if not any(node in isolated_nodes for node in e)]
         Eo = [e for e in Eo if not any(node in isolated_nodes for node in e)]
-
+        print('Em',Em)
 
         # Check that H_Em nodes are a subset of H_Eo nodes
         Heo = xgi.Hypergraph()
@@ -1472,7 +2037,20 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
                 "Nodes in Em are not a subset of nodes in Eo. "
                 "This is required for edge prediction."
             )
-        
+        Em = get_missing_edges(Em,Eo) 
+        # Sanity checks on Eo and Em 
+        checks = count_exact_subset_missing(Em,Eo)
+        print('checks', checks)
+        if checks['exact'] > 0:
+            raise ValueError(
+                "Em and Eo have exact matches, which is not allowed."
+            )
+        if checks['subset'] > 0:
+            raise ValueError(
+                "Em and Eo have subset matches, which is not allowed."
+            )
+
+               
         all_splits.append((Eo, Em))
 
 
@@ -1768,6 +2346,23 @@ def random_walk_P_from_hyperedges(hyperedges, edge_role_mapping, node_map, edge_
             print("Hypergraph Transition matrix P is row-stochastic. Each row sums to 1.")
     return P, R, W
 
+def compute_EDVW_Hyper_P(R,W,check_stochasticity=False):
+        #normalize W  
+    Wnorm =W/W.sum(axis=1)[:,None]
+    #normalize R
+    Rnorm = R / R.sum(axis=1)[:, None]
+    # Create probability transition matrix P
+    P = random_walk_P(Rnorm, Wnorm)
+
+
+    #Check if P is stochastic
+    if check_stochasticity:
+        stochastic = is_row_stochastic(P)
+        if not stochastic:
+            raise ValueError("Hypergraph Transition matrix P is not row-stochastic. Each row must sum to 1.")
+        else:
+            print("Hypergraph Transition matrix P is row-stochastic. Each row sums to 1.")
+    return P
 
 def random_walk_sanity_check(hyperedges, edge_role_mapping, node_map, edge_map, cfg):
     m = len(hyperedges)
@@ -2705,3 +3300,579 @@ def compute_R_W_EDVW_clique(R_h):
     DV_c = (W_c.sum(axis=1)).astype(R_h.dtype)  # each incident edge contributes 2 → 2*deg_clique(u)
 
     return R_c, W_c
+
+
+
+def evaluate_scores_per_step_dict(scores_by_step, method, Em, cfg, experiment_type, seed=None):
+    """
+    Evaluate AUC and Precision@L for each step for one model/method.
+    Returns list of dicts: [{"step": int, "method": str, "auc": float, "precision": float}, ...]
+    """
+    step_keys = sorted(scores_by_step.keys(), key=lambda s: int(s))
+    n_em = len(Em)
+    n_edges = len(scores_by_step[step_keys[0]][method])
+    n_ef = n_edges - n_em
+    if n_em <= 0 or n_ef <= 0:
+        raise ValueError("Empty Em or Ef in step evaluation.")
+
+    # Fixed sampling indices for fairness
+    sample_size = min(n_em, n_ef)
+    rng = np.random.default_rng()
+    em_indices = rng.choice(n_em, size=sample_size, replace=False)
+    ef_indices = rng.choice(n_ef, size=sample_size, replace=False)
+
+    num_auc_samples = cfg['experiments'][experiment_type]['params']['num_auc_samples']
+    L = cfg['experiments'][experiment_type]['params']['precision_candidates']
+
+    results = []
+    for k in step_keys:
+        vec = np.asarray(scores_by_step[k][method])
+        scores_em = vec[:n_em]
+        scores_ef = vec[n_em:]
+
+        sample_em = scores_em[em_indices]
+        sample_ef = scores_ef[ef_indices]
+
+        auc_val = compute_sampled_auc(sample_em, sample_ef, n=num_auc_samples)
+        precision_val = compute_precision_at_L(scores_em, scores_ef, L=L)
+
+        results.append({
+            "step": int(k),
+            "method": method,
+            "auc": float(auc_val),
+            "precision": float(precision_val)
+        })
+
+    return results
+
+
+def compute_sampled_auc(R1, R0, n=1000, seed=None):
+    """
+    Compute sampled AUC by performing n pairwise comparisons between scores from R1 and R0.
+    
+    R1: list or array of scores for true/missing edges
+    R0: list or array of scores for fake/non-existent edges
+    n: number of random comparisons
+    seed: optional random seed for reproducibility
+    """
+    if seed is not None:
+        np.random.seed(seed)
+
+    R1 = np.array(R1)
+    R0 = np.array(R0)
+
+    if n > len(R1) * len(R0):
+        n = len(R1) * len(R0)
+        print(f"Warning: n reduced to {n} due to insufficient pairs.")
+    
+    gt = 0  # R1 > R0
+    eq = 0  # R1 == R0
+
+    for _ in range(n):
+        s1 = np.random.choice(R1)
+        s0 = np.random.choice(R0)
+        if s1 > s0:
+            gt += 1
+        elif s1 == s0:
+            eq += 1
+
+    auc = (gt + 0.5 * eq) / n
+    return auc
+
+def compute_precision_at_L(scores_em_classic, scores_ef_classic, L=100):
+    """
+    Computes precision@L: the fraction of correctly ranked Em edges among top-L predictions.
+
+    Parameters:
+    -----------
+    scores_em_classic : list of float
+        Scores of true missing edges (Em)
+    scores_ef_classic : list of float
+        Scores of fake (negative) edges (Ef)
+    L : int
+        Number of top-ranked candidates to evaluate precision over
+
+    Returns:
+    --------
+    precision : float
+        Precision at L (correct Em edges in top L / L)
+    """
+    # Label edges: 1 for Em (true), 0 for Ef (fake)
+    all_scores = [(score, 1) for score in scores_em_classic] + [(score, 0) for score in scores_ef_classic]
+
+    # Sort all edges by score in descending order
+    all_scores_sorted = sorted(all_scores, key=lambda x: x[0], reverse=True)
+
+    # Take top L and count how many are true (Em)
+    top_L = all_scores_sorted[:L]
+    num_true_in_top_L = sum(label for _, label in top_L)
+
+    # Compute precision
+    precision = num_true_in_top_L / L
+    return precision
+
+def aggregate_supra_results_over_trials(trial_supras):
+    """
+    trial_supras: list of supra_results (one per trial), where each supra_results is:
+        { method: { model: [ {step, method, auc, precision}, ... ] } }
+
+    Returns:
+        agg_mean: same structure, but with per-step dicts containing mean/stats:
+            { method: { model: [ {step, method, auc_mean, auc_std, precision_mean, precision_std}, ... ] } }
+    """
+    # stats[method][model][step] -> {'auc': [..], 'precision': [..]}
+    stats = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: {'auc': [], 'precision': []})))
+    steps_seen = defaultdict(lambda: defaultdict(set))  # to preserve ordering
+
+    for supra in trial_supras:
+        for method, model_dict in supra.items():
+            for model, step_list in model_dict.items():
+                for rec in step_list:
+                    s = int(rec['step'])
+                    stats[method][model][s]['auc'].append(float(rec['auc']))
+                    stats[method][model][s]['precision'].append(float(rec['precision']))
+                    steps_seen[method][model].add(s)
+
+    # build mean/std structure mirroring input
+    agg_mean = {}
+    for method, model_dict in stats.items():
+        agg_mean[method] = {}
+        for model, step_map in model_dict.items():
+            # sort steps to keep order
+            ordered_steps = sorted(steps_seen[method][model])
+            out = []
+            for s in ordered_steps:
+                auc_arr = np.array(step_map[s]['auc'], dtype=float)
+                pre_arr = np.array(step_map[s]['precision'], dtype=float)
+                out.append({
+                    'step': s,
+                    'method': method,
+                    'auc_mean': float(np.mean(auc_arr)) if auc_arr.size else np.nan,
+                    'auc_std':  float(np.std(auc_arr))  if auc_arr.size else np.nan,
+                    'precision_mean': float(np.mean(pre_arr)) if pre_arr.size else np.nan,
+                    'precision_std':  float(np.std(pre_arr))  if pre_arr.size else np.nan,
+                })
+            agg_mean[method][model] = out
+    return agg_mean
+
+
+def amw_scores_from_P(P, edge_list, node_map, K, *, progress=True, desc="AMW (analytic)"):
+    """
+    Analytic AMW_K (visited-all) scores via inclusion–exclusion, with progress.
+
+    Event: starting from v in S, the walk has visited all nodes in S\{v} by time ≤ K
+           (revisits allowed). Uses:
+               p_K(v;T) = sum_{B ⊆ T} (-1)^{|B|} e_v^T Q_B^K 1,
+           where Q_B = P restricted to rows/cols outside B.
+
+    Parameters
+    ----------
+    P : (V,V) ndarray (row-stochastic)
+    edge_list : list[iterable[str]]
+        Each element S is an iterable of node labels (hyperedge candidates).
+    node_map : dict[label -> int]
+        Maps node labels in edge_list to row/col indices in P.
+    K : int
+        Horizon (>= 0).
+    progress : bool
+        Show a tqdm progress bar over total subset terms.
+    desc : str
+        Label for the progress bar.
+
+    Returns
+    -------
+    list[float]
+        AMW_K(S) for each S in edge_list (same order).
+    """
+    # Optional tqdm with graceful fallback
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(*args, **kwargs):
+                class _NoBar:
+                    def update(self, *a, **k): pass
+                    def close(self): pass
+                return _NoBar()
+    else:
+        def _tqdm(*args, **kwargs):
+            class _NoBar:
+                def update(self, *a, **k): pass
+                def close(self): pass
+            return _NoBar()
+
+    P = np.asarray(P, dtype=float)
+    V = P.shape[0]
+    if P.shape[0] != P.shape[1]:
+        raise ValueError("P must be square")
+    if K < 0:
+        raise ValueError("K must be >= 0")
+    if not isinstance(node_map, dict) or not node_map:
+        raise ValueError("node_map must be a non-empty dict {label -> idx}")
+
+    # Deduplicate labels inside each S (preserve order) and map to indices
+    sets_idx = []
+    for S in edge_list:
+        S_labels = list(dict.fromkeys(S))
+        if len(S_labels) == 0:
+            sets_idx.append([])
+            continue
+        try:
+            S_idx = [node_map[lbl] for lbl in S_labels]
+        except KeyError as e:
+            missing = [lbl for lbl in S_labels if lbl not in node_map]
+            raise KeyError(f"Labels not found in node_map: {missing}") from e
+        sets_idx.append(S_idx)
+
+    # Pre-compute total "subset terms" for progress bar:
+    # For each S with |S|>=2: |S| * 2^{|S|-1}.
+    total_terms = sum(len(S) * (1 << (len(S) - 1)) for S in sets_idx if len(S) >= 2)
+    pbar = _tqdm(total=total_terms, desc=desc)
+
+    # Cache for survival computations per B (frozenset of node indices)
+    # Each entry: (C_idx, r_B, pos_in_C) with r_B = (Q_B^K) @ 1_C
+    survival_cache = {}
+
+    def survival_vec_for_B(B_fro):
+        """Return (C_idx, r_B, pos_in_C) for kill set B (frozenset of indices)."""
+        entry = survival_cache.get(B_fro)
+        if entry is not None:
+            return entry
+
+        if not B_fro:
+            C_idx = np.arange(V, dtype=int)
+        else:
+            B_set = set(B_fro)
+            C_idx = np.fromiter((i for i in range(V) if i not in B_set), dtype=int)
+
+        # Submatrix Q_B and vector r_B = Q_B^K 1
+        Q = P[np.ix_(C_idx, C_idx)]
+        r = np.ones(C_idx.shape[0], dtype=float)
+        # Iterative multiplication is typically faster/more stable than matrix_power for this
+        for _ in range(K):
+            r = Q @ r
+
+        pos_in_C = {idx: j for j, idx in enumerate(C_idx)}
+        survival_cache[B_fro] = (C_idx, r, pos_in_C)
+        return C_idx, r, pos_in_C
+
+    def avoid_prob_K(v_idx, B_fro):
+        """Probability to avoid all nodes in B for K steps starting at v_idx."""
+        if v_idx in B_fro:
+            return 0.0
+        _, r_B, pos = survival_vec_for_B(B_fro)
+        j = pos.get(v_idx, None)
+        return 0.0 if j is None else float(r_B[j])
+
+    def visited_all_prob_for_S_from_v(S_idx, v_idx):
+        """
+        p_K(v; T=S\\{v}) via inclusion–exclusion; updates progress per subset term.
+        """
+        mset = [u for u in S_idx if u != v_idx]
+        m = len(mset)
+        if m == 0:
+            return 1.0
+
+        acc = 0.0
+        # Enumerate all subsets B of T using bit masks
+        for mask in range(1 << m):
+            if mask == 0:
+                B_fro = frozenset()
+                sign = 1
+            else:
+                B = [mset[i] for i in range(m) if (mask >> i) & 1]
+                B_fro = frozenset(B)
+                sign = -1 if (len(B) % 2 == 1) else 1
+            acc += sign * avoid_prob_K(v_idx, B_fro)
+            pbar.update(1)  # progress per subset term
+        # Numerical hygiene (clip tiny negatives / overshoots)
+        if acc < 0.0: acc = 0.0
+        if acc > 1.0: acc = 1.0
+        return acc
+
+    scores = []
+    try:
+        for S_idx in sets_idx:
+            if len(S_idx) == 0:
+                scores.append(0.0)
+                continue
+            if len(S_idx) == 1:
+                scores.append(1.0 if K >= 0 else 0.0)
+                continue
+            vals = [visited_all_prob_for_S_from_v(S_idx, v) for v in S_idx]
+            scores.append(float(np.mean(vals)))
+    finally:
+        # Make sure to close the bar even if an exception occurs
+        try:
+            pbar.close()
+        except Exception:
+            pass
+    scores_step = {}
+    for step in range(K):
+        scores = {}
+        for method in methods:
+            scores[method] = np.array(score)
+        scores_step[str(step + 1)] = scores
+    return scores
+
+
+def amw_scores_from_paths(paths_by_start, edge_list, node_map, K, *, progress=True, desc="AMW (paths)"):
+    """
+    Monte-Carlo AMW_K(S) from simulated paths.
+
+    Parameters
+    ----------
+    paths_by_start : dict
+        start -> list of paths. Each path is a sequence (list/tuple/np.array) of nodes.
+        Nodes can be labels or indices; labels will be mapped via node_map.
+        Paths should include the start at position 0. Only the prefix up to step K is used.
+    edge_list : list[iterable]
+        Each S is an iterable of node labels (candidate hyperedge).
+    node_map : dict[label -> int]
+        Maps node labels (used in edge_list and possibly in paths) to indices in P.
+    K : int
+        Horizon. We check whether all other members of S appear within the first K steps
+        (i.e., among the first K+1 nodes of the path, including the start at t=0).
+    progress : bool
+        Show a progress bar over all (S, start in S) pairs.
+    desc : str
+        Progress bar label.
+
+    Returns
+    -------
+    list[float]
+        AMW_K(S) for each S in edge_list (same order).
+    """
+    # progress bar (safe fallback)
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(*a, **k):
+                class _NoBar:
+                    def update(self, *x, **y): pass
+                    def close(self): pass
+                return _NoBar()
+    else:
+        def _tqdm(*a, **k):
+            class _NoBar:
+                def update(self, *x, **y): pass
+                def close(self): pass
+            return _NoBar()
+
+    if K < 0:
+        raise ValueError("K must be >= 0.")
+    if not isinstance(node_map, dict) or not node_map:
+        raise ValueError("node_map must be a non-empty dict {label -> idx}.")
+    if not isinstance(paths_by_start, dict) or not paths_by_start:
+        raise ValueError("paths_by_start must be a non-empty dict.")
+
+    # Normalize node mapping helpers
+    label_to_idx = dict(node_map)
+    idx_to_label = {idx: lbl for lbl, idx in label_to_idx.items()}
+
+    def to_idx(node):
+        if isinstance(node, (int, np.integer)):
+            return int(node)
+        try:
+            return label_to_idx[node]
+        except KeyError as e:
+            raise KeyError(f"Node label '{node}' not found in node_map.") from e
+
+    # Make sure we can fetch paths by either label or index for convenience
+    # Build a unified dict keyed by node index
+    paths_by_start_idx = {}
+    for k_start, plist in paths_by_start.items():
+        try:
+            v_idx = to_idx(k_start)  # works for both labels and ints
+        except KeyError:
+            # If key is an index not present in node_map, still allow it
+            if isinstance(k_start, (int, np.integer)):
+                v_idx = int(k_start)
+            else:
+                raise
+        # Convert all paths to index sequences and truncate to K+1
+        idx_paths = []
+        max_len = K + 1  # nodes at times 0..K
+        for p in plist:
+            if len(p) == 0:
+                continue
+            # map to indices
+            p_idx = [to_idx(x) for x in p]
+            # truncate
+            if len(p_idx) > max_len:
+                p_idx = p_idx[:max_len]
+            idx_paths.append(p_idx)
+        paths_by_start_idx[v_idx] = idx_paths
+
+    # Precompute visited sets per start for speed
+    visited_sets_by_start = {}
+    for v_idx, plist in paths_by_start_idx.items():
+        visited_sets_by_start[v_idx] = [set(p) for p in plist]
+
+    # Progress total = sum |S|
+    total = sum(len(set(S)) for S in edge_list)
+    pbar = _tqdm(total=total, desc=desc)
+
+    scores = []
+    try:
+        for S in edge_list:
+            # De-duplicate labels while preserving order
+            S_labels = list(dict.fromkeys(S))
+            if len(S_labels) == 0:
+                scores.append(0.0)
+                continue
+            # Map to indices
+            try:
+                S_idx = [to_idx(lbl) for lbl in S_labels]
+            except KeyError as e:
+                raise
+
+            if len(S_idx) == 1:
+                scores.append(1.0)  # visiting "all others" is vacuously true
+                pbar.update(1)
+                continue
+
+            # For each start in S: estimate probability from its paths
+            vals = []
+            for v_idx in S_idx:
+                # target set is S\{v}
+                target = set(S_idx)
+                target.discard(v_idx)
+
+                paths_sets = visited_sets_by_start.get(v_idx)
+                if not paths_sets:
+                    raise ValueError(f"No paths provided for start node index {v_idx} "
+                                     f"(label '{idx_to_label.get(v_idx, v_idx)}').")
+
+                hits = sum(1 for vs in paths_sets if target.issubset(vs))
+                vals.append(hits / len(paths_sets))
+                pbar.update(1)
+
+            scores.append(float(np.mean(vals)))
+    finally:
+        try:
+            pbar.close()
+        except Exception:
+            pass
+
+    return scores
+
+
+def count_zeros_per_K(arr):
+    """
+    Count the number of zero elements for each K in a (K+1, V, V) array.
+
+    Parameters
+    ----------
+    arr : np.ndarray
+        A 3D NumPy array with shape (K+1, V, V).
+
+    Returns
+    -------
+    zeros_per_K : np.ndarray
+        1D array of length K+1, where each element is the count of zeros for that K.
+    """
+    if arr.ndim != 3:
+        raise ValueError("Input array must have shape (K+1, V, V).")
+
+    # Boolean mask for zeros
+    zero_mask = (arr == 0)
+    
+    # Count along the V × V dimensions for each K
+    zeros_per_K = zero_mask.sum(axis=(1, 2))
+
+    return zeros_per_K
+
+def count_exact_subset_missing(Em, Eo):
+    """
+    Count how many Em edges are:
+      - exact matches in Eo
+      - proper subsets of some Eo edge
+      - missing (neither exact nor subset)
+    """
+    Em_sets = [set(e) for e in Em]
+    Eo_sets = [set(e) for e in Eo]
+
+    # Exact matches
+    eo_index_by_fset = {frozenset(s): j for j, s in enumerate(Eo_sets)}
+    exact_count = 0
+    for s in Em_sets:
+        if frozenset(s) in eo_index_by_fset:
+            exact_count += 1
+
+    # Inverted index for subset search
+    inv = defaultdict(set)
+    for j, s in enumerate(Eo_sets):
+        for v in s:
+            inv[v].add(j)
+
+    subset_count = 0
+    matched_indices = set()
+    for i, s in enumerate(Em_sets):
+        if frozenset(s) in eo_index_by_fset:
+            matched_indices.add(i)
+            continue
+        if not s:
+            continue
+        cand = None
+        for v in s:
+            cand = inv[v] if cand is None else cand & inv[v]
+            if not cand:
+                break
+        if cand and any(s.issubset(Eo_sets[j]) for j in cand):
+            subset_count += 1
+            matched_indices.add(i)
+
+    missing_count = len(Em_sets) - len(matched_indices)
+
+    return {
+        "exact": exact_count,
+        "subset": subset_count,
+        "missing": missing_count
+    }
+
+def get_missing_edges(Em, Eo):
+    """
+    Return the list of Em edges that are neither exact matches
+    nor subsets of any edge in Eo.
+    Output format matches the input (list of sets).
+    """
+    Em_sets = [set(e) for e in Em]
+    Eo_sets = [set(e) for e in Eo]
+
+    # Exact matches lookup
+    eo_index_by_fset = {frozenset(s): j for j, s in enumerate(Eo_sets)}
+
+    # Inverted index for subset search
+    inv = defaultdict(set)
+    for j, s in enumerate(Eo_sets):
+        for v in s:
+            inv[v].add(j)
+
+    missing_edges = []
+    for i, s in enumerate(Em_sets):
+        # Exact match
+        if frozenset(s) in eo_index_by_fset:
+            continue
+        # Subset check
+        if s:
+            cand = None
+            for v in s:
+                cand = inv[v] if cand is None else cand & inv[v]
+                if not cand:
+                    break
+            if cand and any(s.issubset(Eo_sets[j]) for j in cand):
+                continue
+        # If neither exact nor subset
+        missing_edges.append(s)
+
+    return missing_edges
+
+
+def edge_key(edge, *, ordered=False):
+    if isinstance(edge, set):
+        return frozenset(edge) if not ordered else tuple(sorted(edge))
+    if isinstance(edge, (list, tuple)):
+        return tuple(edge) if ordered else frozenset(edge)
+    return edge

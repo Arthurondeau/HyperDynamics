@@ -43,9 +43,9 @@ def main(cfg: DictConfig):
 
         plot_auc_difference_phase_portrait_parallel_by_size(
         H, edge_role_mapping, edge_ID_mapping, cfg,
-        k_range=cfg['experiments'][experiment_type]['params']['k_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
+        k_range=cfg['experiments'][experiment_type]['params']['K_max_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
         num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'],
-        size_bins=intervals, N_walks = cfg['experiments'][experiment_type]['params']['N_walks'],
+        size_bins=intervals, N_walks = cfg['experiments'][experiment_type]['params']['N_walks'], seed=cfg['experiments'][experiment_type]['params']['seed'],
     )
     else:
         raise ValueError(f"Experiment type '{experiment_type}' is not recognized or not implemented.")
