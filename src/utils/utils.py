@@ -15,6 +15,8 @@ import scipy.sparse as sp
 from typing import Union, Tuple
 from tqdm import tqdm
 from src.utils.MC_utils import is_row_stochastic
+from collections import Counter, defaultdict
+import itertools
 
 def EDVW_vertex_weights(H: xgi.Hypergraph, R_type: str) -> np.ndarray:
     """
@@ -1981,7 +1983,7 @@ def compute_hyperedge_scores_paral(hyperedges: List[List[int]],
 
 
 
-def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None):
+def generate_connected_Em_Eo_split_from_H_old_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None):
     """
     Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
     and retaining the rest in Eo, ensuring Eo is fully connected.
@@ -2010,9 +2012,10 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
         # Create Eo as a copy of H and remove Em
         H_Eo = H.copy()
         H_Eo.remove_edges_from(Em_ids)
-
+        
         Em = [H.edges.members(e) for e in Em_ids]
         Eo = [H.edges.members(e) for e in H_Eo.edges]
+        E = Em + Eo # all edges
         # Check if Eo has isolated nodes : 
         isolated_nodes = H_Eo.nodes.isolates()
         print(f"Trial: {len(all_splits) + 1}, isolated nodes in Eo: {len(isolated_nodes)}")
@@ -2022,7 +2025,8 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
         # Remove Em, Eo edges containing isolated nodes
         Em = [e for e in Em if not any(node in isolated_nodes for node in e)]
         Eo = [e for e in Eo if not any(node in isolated_nodes for node in e)]
-        print('Em',Em)
+        print("largest Eo edge size:", max(len(e) for e in Eo) if Eo else 0)
+        print("largest Em edge size:", max(len(e) for e in Em) if Em else 0)
 
         # Check that H_Em nodes are a subset of H_Eo nodes
         Heo = xgi.Hypergraph()
@@ -2053,6 +2057,101 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
                
         all_splits.append((Eo, Em))
 
+
+    return all_splits, isolated_nodes
+def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None):
+    """
+    Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
+    and retaining the rest in Eo, ensuring Eo is fully connected.
+
+    Args:
+        H (xgi.Hypergraph): Original hypergraph
+        num_trials (int): Number of valid splits to return
+        ratio (float): Proportion of hyperedges to remove for Em
+        seed (list): Random seeds list for reproducibility
+
+    Returns:
+        all_splits (list of tuples): List of (Eo_edges, Em_edges) where each edge list contains node sets
+    """
+
+    edge_ids = list(H.edges)
+    all_splits = []
+    for k in range(num_trials):
+        seed = seeds[k]
+        random.seed(seed)  # Set the seed for reproducibility
+
+        # Sample Em edges by ID
+        num_to_remove = int(len(edge_ids) * ratio)
+        Em_ids = set(random.sample(edge_ids, num_to_remove))
+
+        # Create Eo as a copy of H and remove Em
+        H_Eo = H.copy()
+        H_Eo.remove_edges_from(Em_ids)
+        
+        Em = [H.edges.members(e) for e in Em_ids]
+        Eo = [H.edges.members(e) for e in H_Eo.edges]
+        E = Em + Eo  # all edges
+
+        # --- NEW: check duplicates in E (order-invariant by member set) ---
+        from collections import Counter
+        def _fmt(fs):
+            # stable, order-invariant preview for mixed node types
+            try:
+                return tuple(sorted(fs))
+            except TypeError:
+                return tuple(sorted(fs, key=repr))
+
+        edge_counter = Counter(frozenset(e) for e in E)
+        dup_keys = [fs for fs, c in edge_counter.items() if c > 1]
+        if dup_keys:
+            examples = [_fmt(fs) for fs in dup_keys[:5]]
+            raise ValueError(
+                f"Duplicate hyperedges detected in union E = Em ∪ Eo "
+                f"(by member set, ignoring order). "
+                f"Count of duplicate member-sets: {len(dup_keys)}. "
+                f"Examples: {examples}"
+            )
+        # -------------------------------------------------------------------
+
+        # Check if Eo has isolated nodes : 
+        isolated_nodes = H_Eo.nodes.isolates()
+        print(f"Trial: {len(all_splits) + 1}, isolated nodes in Eo: {len(isolated_nodes)}")
+
+        #Check that Eo has the same number of nodes as original hypergraph
+        Eo_nodes = len(set(node for hedge in Eo for node in hedge))
+        # Remove Em, Eo edges containing isolated nodes
+        Em = [e for e in Em if not any(node in isolated_nodes for node in e)]
+        Eo = [e for e in Eo if not any(node in isolated_nodes for node in e)]
+        print("largest Eo edge size:", max(len(e) for e in Eo) if Eo else 0)
+        print("largest Em edge size:", max(len(e) for e in Em) if Em else 0)
+
+        # Check that H_Em nodes are a subset of H_Eo nodes
+        Heo = xgi.Hypergraph()
+        Heo.add_edges_from(Eo)
+        Hem = xgi.Hypergraph()
+        Hem.add_edges_from(Em)
+        # sanity check nodes of Hem is subset of nodes of Heo
+        set_Heo = set(Heo.nodes)
+        set_Hem = set(Hem.nodes)
+        if not set_Hem.issubset(set_Heo):
+            raise ValueError(
+                "Nodes in Em are not a subset of nodes in Eo. "
+                "This is required for edge prediction."
+            )
+        Em = get_missing_edges(Em,Eo) 
+        # Sanity checks on Eo and Em 
+        checks = count_exact_subset_missing(Em,Eo)
+        print('checks', checks)
+        if checks['exact'] > 0:
+            raise ValueError(
+                "Em and Eo have exact matches, which is not allowed."
+            )
+        if checks['subset'] > 0:
+            raise ValueError(
+                "Em and Eo have subset matches, which is not allowed."
+            )
+
+        all_splits.append((Eo, Em))
 
     return all_splits, isolated_nodes
 
@@ -3026,6 +3125,113 @@ def compare_rows(A, B, tol=1e-8):
         "close_matches": close_matches,
     }
     
+def compute_R_W_EDVW_robust(hyperedges, edge_role_mapping, node_map, edge_map, cfg, normalized=True):
+    import numpy as np
+
+    m = len(hyperedges)
+    n = len(node_map)
+
+    R = np.zeros((m, n), dtype=float)
+    W = np.zeros((n, m), dtype=float)
+
+    ds = cfg.networks.dataset_name
+    W_type = cfg.networks.EDVW_params.W_type
+
+    def set_W(idx_node, idx_edge, size_hint):
+        if W_type == 'random_uniform':
+            # If you ever use this, pass a seeded RNG from cfg for determinism
+            W[idx_node, idx_edge] = np.random.uniform(0, 1)
+        elif W_type == 'uniform':
+            W[idx_node, idx_edge] = 1.0
+        elif W_type == 'size_ratio':
+            W[idx_node, idx_edge] = float(size_hint)
+        else:
+            raise ValueError(f"Unknown W_type: {W_type}")
+
+    if ds in ['senate-bills', 'senate-committees']:
+        for i, hyperedge in enumerate(hyperedges):
+            roles = edge_role_mapping.get(frozenset(hyperedge), {})
+            party_map = {
+                node: roles[node][0]
+                for node in hyperedge
+                if node in roles and roles[node][0] in {'Democrat', 'Republican'}
+            }
+
+            dem = sum(p == 'Democrat' for p in party_map.values())
+            rep = sum(p == 'Republican' for p in party_map.values())
+            total = dem + rep
+            size_hint = len(party_map) if party_map else 0
+
+            if total == 0:
+                continue
+
+            if dem == total or rep == total:
+                for node in party_map:
+                    j = node_map[node]
+                    R[i, j] = 1.0
+                    set_W(j, i, size_hint)
+            else:
+                ratio = (dem - rep) / total
+                for node, party in party_map.items():
+                    j = node_map[node]
+                    sign = +1 if party == 'Democrat' else -1
+                    R[i, j] = 1.0 + sign * ratio
+                    set_W(j, i, size_hint)
+
+    elif ds in ['US_Cables_Clean_Ind']:
+        for i, hyperedge in enumerate(hyperedges):
+            roles = edge_role_mapping.get(frozenset(hyperedge), {})
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = roles.get(entity)
+                j = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[i, j] = 1.5
+                elif direction == ['From']:
+                    R[i, j] = 2.0
+                elif direction == ['To']:
+                    R[i, j] = 1.0
+                set_W(j, i, len(hyperedge))
+
+        # per-node normalization (their IND variant)
+        for j in range(n):
+            nz = R[:, j] != 0
+            cnt = np.count_nonzero(nz)
+            if cnt:
+                R[nz, j] = 1.0 / cnt
+
+    elif ds in ['US_Cables_Clean', 'US_Cables_UNCLASSIFIED', 'email-eu', 'email-enron']:
+        for i, hyperedge in enumerate(hyperedges):
+            roles = edge_role_mapping.get(frozenset(hyperedge), {})
+            for entity in hyperedge:
+                if entity not in node_map:
+                    continue
+                direction = roles.get(entity)
+                j = node_map[entity]
+                if direction == ['From', 'To']:
+                    R[i, j] = 1.5
+                elif direction == ['From']:
+                    R[i, j] = 2.0
+                elif direction == ['To']:
+                    R[i, j] = 1.0
+                set_W(j, i, len(hyperedge))
+
+    else:
+        raise ValueError(f"Unknown dataset_name: {ds}")
+
+    if normalized:
+        # row-normalize R (per-edge) and row-normalize W (per-node)
+        R_sum = R.sum(axis=1, keepdims=True)
+        R_sum[R_sum == 0] = 1.0
+        R = R / R_sum
+
+        W_sum = W.sum(axis=1, keepdims=True)
+        W_sum[W_sum == 0] = 1.0
+        W = W / W_sum
+
+    return R, W
+
 
 
 def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, normalized=True):
@@ -3116,11 +3322,11 @@ def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, nor
                 direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
                 idx = node_map[entity]
                 if direction == ['From', 'To']:
-                    R[edge_idx, idx] = 1.5 + np.random.uniform(0, 1) # 1.5
+                    R[edge_idx, idx] = 1.5 
                 elif direction == ['From']:
-                    R[edge_idx, idx] = 2 + np.random.uniform(0, 1) # 2 
+                    R[edge_idx, idx] = 2  # 2 
                 elif direction == ['To']:
-                    R[edge_idx, idx] = 1 + np.random.uniform(0, 1) # 1 
+                    R[edge_idx, idx] = 1 # 1 
                 if cfg.networks.EDVW_params.W_type == 'random_uniform':
                     W[idx,edge_idx] = np.random.uniform(0, 1)
                 elif cfg.networks.EDVW_params.W_type == 'uniform':
@@ -3455,6 +3661,68 @@ def aggregate_supra_results_over_trials(trial_supras):
             agg_mean[method][model] = out
     return agg_mean
 
+def aggregate_supra_results_per_fold(trial_supras):
+    """
+    Returns
+    -------
+    fold_agg : dict
+      {
+        <fold_idx>: {
+          <method>: {
+            <model>: {
+              'ratio_mean': float,          # mean over trials within this fold
+              'ratio_std': float,           # std over trials within this fold
+              'num_trials': int,
+              'total_correct': int,
+              'total_missing': int,
+              'micro_ratio': float,         # total_correct / total_missing within fold
+              'ratios': list[float],        # raw per-trial ratios
+            }
+          }
+        }
+      }
+    """
+    fold_agg = {}
+
+    for fold_idx, supra in enumerate(trial_supras):
+        fold_agg[fold_idx] = {}
+        if not isinstance(supra, dict):
+            continue
+
+        for method, model_dict in supra.items():
+            if not isinstance(model_dict, dict):
+                continue
+            fold_agg[fold_idx].setdefault(method, {})
+
+            for model, trials in model_dict.items():
+                if not isinstance(trials, (list, tuple)):
+                    continue
+
+                ratios, tot_c, tot_m = [], 0, 0
+                for tr in trials:
+                    r  = tr.get('ratio', tr.get('correct_ratio', 0.0))
+                    tc = tr.get('total_correct', tr.get('correct_count', 0))
+                    tm = tr.get('total_missing', len(tr.get('target_missing', ())))
+                    try: r = float(r)
+                    except Exception: r = 0.0
+                    try: tc = int(tc)
+                    except Exception: tc = 0
+                    try: tm = int(tm)
+                    except Exception: tm = 0
+                    ratios.append(r); tot_c += tc; tot_m += tm
+
+                n = len(ratios)
+                fold_agg[fold_idx][method][model] = {
+                    'ratio_mean': float(np.mean(ratios)) if n else 0.0,
+                    'ratio_std':  float(np.std(ratios, ddof=0)) if n else 0.0,
+                    'num_trials': n,
+                    'total_correct': tot_c,
+                    'total_missing': tot_m,
+                    'micro_ratio': float(tot_c / tot_m) if tot_m > 0 else 0.0,
+                    'ratios': ratios,
+                }
+
+    return fold_agg
 
 def amw_scores_from_P(P, edge_list, node_map, K, *, progress=True, desc="AMW (analytic)"):
     """

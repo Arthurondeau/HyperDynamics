@@ -21,16 +21,16 @@ from src.utils.utils import (
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
-from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution
+from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
 import scipy.sparse as sp
 from collections import Counter
 import matplotlib.pyplot as plt
+import os
 
-
-def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10):
+def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds = list):
     """
     Check if the hypergraph random walk can be reduced to a random walk on an undirected graph.
     This function generates Em and Eo sets from the hypergraph, check if the random walk on the hypergraph is reversible for each Eo set.
@@ -49,15 +49,15 @@ def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     experiment_type = cfg.experiments.experiment_type
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'])
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'], seeds=seeds)
     
     # Compute the time reversibility check for all splits 
     results_list = []
     with ProcessPoolExecutor() as executor:
         futures = [
             executor.submit(
-                single_trial_check, Eo_raw,edge_role_mapping, edge_ID_mapping, cfg)
-            for Eo_raw, Em in splits
+                single_trial_check, Eo_raw,edge_role_mapping, edge_ID_mapping, cfg, trial)
+            for trial, (Eo_raw, Em) in enumerate(splits)
         ]
 
         for future in as_completed(futures):
@@ -76,7 +76,7 @@ def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict
 
 
 
-def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
+def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
     """Check the reversibility of the MC for each trial (set of Eo)
 
     Args:
@@ -139,34 +139,13 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
         
         R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
         
-        vertex_paths_by_start_hyperwalk = defaultdict(list)
-        edge_paths_by_start_hyperwalk = defaultdict(list)
         # Parameters
         K = cfg['experiments'][experiment_type]['params']['walk_length']
         N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
 
-        with ProcessPoolExecutor() as executor:
-            futures = [
-                executor.submit(
-                    simulate_random_walks_hyperwalk, W, R, node_map,
-                    K=K, N=1, seed=None,  # different seeds per worker
-                )
-                for i in range(N_walks)
-            ]
-            for future in as_completed(futures):
-                try:
-                    paths_vertex, paths_edge = future.result()
-                except Exception as e:
-                    print(f"[WARN] A trial failed: {e}")
-                    continue
+        P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
 
-                for k, paths in paths_vertex.items():
-                    vertex_paths_by_start_hyperwalk[k].extend(paths)
-                for k, paths in paths_edge.items():
-                    edge_paths_by_start_hyperwalk[k].extend(paths)        
-        P_steps = step_distributions_from_paths(vertex_paths_by_start_hyperwalk, V, cfg['experiments'][experiment_type]['params']['walk_length'])
-        P_hyper = P_steps[0]
-        
+        P_hyper = P_steps_hyper[0]
     if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
         P = P_hyper
     else:

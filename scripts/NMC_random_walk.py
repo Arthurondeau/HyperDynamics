@@ -45,7 +45,8 @@ def main(cfg: DictConfig):
         H, edge_role_mapping, edge_ID_mapping, cfg,
         k_range=cfg['experiments'][experiment_type]['params']['K_max_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
         num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], lam=cfg['experiments'][experiment_type]['params']['lambda'],
-        size_bins=intervals, N_walks = cfg['experiments'][experiment_type]['params']['N_walks'], seed=cfg['experiments'][experiment_type]['params']['seed'],
+        size_bins=intervals, N_walks = cfg['experiments'][experiment_type]['params']['N_walks'],seeds=cfg['experiments'][experiment_type]['params']['trials_seeds'],
+        ratio_split=cfg['experiments'][experiment_type]['params']['ratio_split'],
     )
     else:
         raise ValueError(f"Experiment type '{experiment_type}' is not recognized or not implemented.")

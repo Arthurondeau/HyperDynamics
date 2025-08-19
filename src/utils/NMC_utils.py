@@ -2,6 +2,8 @@ import numpy as np
 from collections import defaultdict
 import random
 import matplotlib.pyplot as plt
+import multiprocessing as mp
+from tqdm.auto import tqdm
 
 def simulate_random_walks_hyperwalk(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
@@ -108,11 +110,7 @@ def simulate_random_walks_hyperwalk(
                 current_vertex = int(w)
                 path.append(current_vertex)
                 edge_path.append(current_edge)
-                """
-                keep_edge = (rng.random() < 0.5)
-                if not keep_edge:
-                    current_edge = None
-                """
+
                 # Choose to stay in current edge with probability proportional to the number of vertices in the edge minus 2
                 p_keep = (len(vertices_in_edge[current_edge]) - 2) / len(vertices_in_edge[current_edge])
                 keep_edge = rng.random() < p_keep
@@ -463,3 +461,190 @@ def plot_zero_evolution(tensor):
     plt.title('Evolution of Zero Counts over Steps')
     plt.grid(True)
     plt.show()
+
+
+
+
+
+import numpy as np
+import multiprocessing as mp
+from tqdm.auto import tqdm
+
+# ------- helpers (unchanged) -------
+def _build_weighted_cdfs_from_rows(M):
+    rows, _ = M.shape
+    idxs, cdfs = [], []
+    for r in range(rows):
+        pos = np.flatnonzero(M[r, :] > 0)
+        if pos.size == 0:
+            idxs.append(np.empty(0, dtype=np.int32))
+            cdfs.append(np.empty(0, dtype=np.float64))
+            continue
+        w = M[r, pos].astype(np.float64)
+        s = w.sum()
+        probs = (np.ones_like(w)/w.size) if s <= 0 else (w / s)
+        cdf = np.cumsum(probs)
+        cdf[-1] = 1.0
+        idxs.append(pos.astype(np.int32))
+        cdfs.append(cdf)
+    return idxs, cdfs
+
+def _draw_from_cdf(rng, idx_row, cdf_row):
+    u = rng.random()
+    j = np.searchsorted(cdf_row, u, side="left")
+    if j >= cdf_row.size:
+        j = cdf_row.size - 1
+    return int(idx_row[j])
+
+# ------- worker now allocates (K, B, V) uint32 -------
+def _worker_sim_counts_slice_no_start(W, R, K, N_per_start, v0_range, seed, progress_q, report_every_walks=64):
+    rng = np.random.default_rng(seed)
+    V, E = W.shape[0], W.shape[1]
+    assert R.shape == (E, V)
+    v_start, v_end = v0_range
+    B = v_end - v_start
+
+    v2e_idxs, v2e_cdfs = _build_weighted_cdfs_from_rows(W)
+    e2v_idxs, e2v_cdfs = _build_weighted_cdfs_from_rows(R)
+
+    edge_sizes = np.array([e2v_idxs[e].size for e in range(E)], dtype=np.int32)
+    p_keep = np.where(edge_sizes > 0, (edge_sizes - 2) / edge_sizes, 0.0)
+    p_keep = np.clip(p_keep, 0.0, 1.0).astype(np.float64)
+
+    # << ONLY my slice >>
+    counts_slice = np.zeros((K, B, V), dtype=np.uint32)
+
+    steps_since_report = 0
+    for local_v, v0 in enumerate(range(v_start, v_end)):
+        for _ in range(N_per_start):
+            current_vertex = v0
+            current_edge = None
+            keep_edge = False
+
+            for t_idx in range(K):  # t = 1..K
+                # choose/keep edge
+                if (not keep_edge) or (current_edge is None):
+                    idxs = v2e_idxs[current_vertex]
+                    if idxs.size:
+                        current_edge = _draw_from_cdf(rng, idxs, v2e_cdfs[current_vertex])
+
+                # move
+                if (current_edge is None) or (e2v_idxs[current_edge].size == 0):
+                    w = current_vertex
+                else:
+                    w = _draw_from_cdf(rng, e2v_idxs[current_edge], e2v_cdfs[current_edge])
+
+                current_vertex = w
+                counts_slice[t_idx, local_v, current_vertex] += 1
+
+                # sticky
+                if current_edge is None:
+                    keep_edge = False
+                else:
+                    keep_edge = (rng.random() < p_keep[current_edge])
+                    if not keep_edge:
+                        current_edge = None
+
+            steps_since_report += K
+            if steps_since_report >= report_every_walks * K:
+                try:
+                    progress_q.put(steps_since_report, block=False)
+                except Exception:
+                    pass
+                steps_since_report = 0
+
+    if steps_since_report:
+        try:
+            progress_q.put(steps_since_report, block=False)
+        except Exception:
+            pass
+    # sentinel
+    try:
+        progress_q.put(None, block=False)
+    except Exception:
+        pass
+
+    return (v_start, v_end), counts_slice
+
+def _worker_entrypoint(W, R, K, N_per_start, v0_range, seed, progress_q, report_every_walks, send_conn):
+    try:
+        meta, block = _worker_sim_counts_slice_no_start(
+            W, R, K, N_per_start, v0_range, seed, progress_q, report_every_walks
+        )
+        send_conn.send((meta, block))
+    finally:
+        send_conn.close()
+
+def aggregate_P_steps_no_start_with_progress(
+    W, R, K, N_walks, max_workers=None, base_seed=12345, report_every_walks=64
+):
+    V = W.shape[0]
+    if max_workers is None:
+        max_workers = max(1, mp.cpu_count() or 1)
+
+    # split vertices into at most max_workers chunks
+    workers = min(max_workers, V)
+    chunk_sizes = [V // workers] * workers
+    for i in range(V % workers):
+        chunk_sizes[i] += 1
+    v_ranges, s = [], 0
+    for c in chunk_sizes:
+        if c > 0:
+            v_ranges.append((s, s + c))
+            s += c
+
+    ctx = mp.get_context("spawn")
+    progress_q = ctx.Queue(maxsize=len(v_ranges) * 4)
+
+    procs, recvs = [], []
+    for i, (a, b) in enumerate(v_ranges):
+        seed = None if base_seed is None else base_seed + 9973 * i
+        recv, send = ctx.Pipe(duplex=False)
+        p = ctx.Process(
+            target=_worker_entrypoint,
+            args=(W, R, K, N_walks, (a, b), seed, progress_q, report_every_walks, send),
+        )
+        p.daemon = True
+        p.start()
+        procs.append(p)
+        recvs.append(recv)
+
+    # progress loop
+    total_steps = V * N_walks * K
+    finished = 0
+    with tqdm(total=total_steps, unit="step", smoothing=0.1) as pbar:
+        while finished < len(v_ranges):
+            try:
+                msg = progress_q.get(timeout=1.0)
+            except Exception:
+                # also check dead workers to avoid hanging on crash
+                for p in procs:
+                    if not p.is_alive() and p.exitcode not in (0, None):
+                        # a worker crashed: break out to collect what we can
+                        finished = len(v_ranges)
+                        break
+                continue
+            if msg is None:
+                finished += 1
+            else:
+                pbar.update(msg)
+
+    # assemble counts
+    total_counts = np.zeros((K, V, V), dtype=np.uint64)  # safe accumulator
+    for recv in recvs:
+        try:
+            (a, b), block = recv.recv()  # block is (K, B, V) uint32
+            total_counts[:, a:b, :] += block.astype(np.uint64, copy=False)
+        except EOFError:
+            # worker crashed; skip
+            pass
+
+    for p in procs:
+        p.join()
+
+    # normalize to probabilities
+    P_steps = total_counts.astype(np.float64)
+    row_sums = P_steps.sum(axis=2, keepdims=True)
+    row_sums[row_sums == 0] = 1.0
+    P_steps /= row_sums
+    return P_steps

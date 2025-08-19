@@ -33,7 +33,7 @@ def main(cfg: DictConfig):
         # Sets parameters
     experiment_type = cfg.experiments.experiment_type
     
-    if experiment_type == 'Non_MC_RW_edge_prediction_intervals':
+    if experiment_type == 'prediction_interactions_intervals':
     
         intervals = []
         for low, high in cfg['experiments'][experiment_type]['params']['hyperedges_intervals']:

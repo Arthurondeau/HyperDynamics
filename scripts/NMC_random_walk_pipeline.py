@@ -743,7 +743,7 @@ def single_trial_auc(Eo, Em, edge_role_mapping, edge_ID_mapping, cfg, lam=1, K=1
     return auc_classic, auc_pairwise, precision_classic, precision_pairwise
 
 
-def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks = 1000, size_range=(2, 5), seed=42):
+def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks = 1000, size_range=(2, 5), trial= 0, seed=42):
     import xgi
     from src.utils.utils import (
         compute_hyperedge_scores,
@@ -867,8 +867,11 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
         P_steps_hyper = step_distributions_from_paths(paths_by_start, V, K)
         zeros_steps = count_zeros_per_K(P_steps_hyper)
         #Scores matrices
-        print('Computing hyperwalk scores...')
-        S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method = similarity_method)
+        # Load P_steps_hyper
+        #P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+        ### SCORES OF HYPERWALK ###       
+        S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method)
+
         Se_steps_EDVW_hyperwalk = compute_hyperedge_scores_steps(Ec, S_steps_hyperwalk, node_map, methods=scoring_methods)
         #Se_steps_EDVW_hyperwalk_true = compute_hyperedge_scores_steps(Em, S_steps_hyperwalk, node_map, methods=scoring_methods)
         #Se_steps_EDVW_hyperwalk_fake = compute_hyperedge_scores_steps(Ef, S_steps_hyperwalk, node_map, methods=scoring_methods)
@@ -927,14 +930,14 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
 def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, edge_ID_mapping, cfg,
                                                         k_range=20, k_step=2,
                                                         num_trials=1, lam=1,
-                                                        size_bins=[(2, 2), (3, 5), (6, 9), (10, float('inf'))], N_walks=1000, seed=42):
+                                                        size_bins=[(2, 2), (3, 5), (6, 9), (10, float('inf'))], N_walks=1000, seeds=42, ratio_split=0.2):
     import matplotlib.pyplot as plt
     import numpy as np
     from collections import defaultdict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     ### Generate Eo and Em splits for each trial ###
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=0.1,seed=seed)
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds)
 
     results_by_bin = defaultdict(list)
     all_results = []
@@ -949,17 +952,19 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
         # (Optional but recommended) derive per-bin seeds for determinism
         # from numpy.random import SeedSequence
         # bin_seed = int(SeedSequence(seed).spawn(len(size_bins))[bin_idx].entropy)
-        bin_seed = seed  # keep your seed if you prefer
+        bin_seed = 42  # keep your seed if you prefer
 
         with ProcessPoolExecutor() as executor:
             futures = [
                 executor.submit(
                     single_trial_NMC_pred, Eo, Em,
                     edge_role_mapping, cfg, lam, k_range, N_walks,
-                    size_range,           # << pass the bin
-                    seed=bin_seed         # << seed per bin/trial if desired
+                    size_range,
+                    trial,           # << pass the bin
+                    seed=bin_seed,
+                            # << seed per bin/trial if desired
                 )
-                for Eo, Em in splits
+                for trial, (Eo, Em) in enumerate(splits)
             ]
             for future in as_completed(futures):
                 try:

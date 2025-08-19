@@ -27,7 +27,7 @@ def main(cfg: DictConfig):
 
 
     check_MC_hypergraph_reversibility(
-    H, edge_role_mapping, edge_ID_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],
+    H, edge_role_mapping, edge_ID_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],seeds = cfg['experiments'][experiment_type]['params']['trials_seeds']
     )
     
 if __name__ == "__main__":

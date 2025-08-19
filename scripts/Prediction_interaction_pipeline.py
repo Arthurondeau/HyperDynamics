@@ -1082,6 +1082,3 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
     print(f"\nSaved detailed results to {csv_path}")
 
     return results_by_bin
-
-
-

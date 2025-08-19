@@ -16,7 +16,7 @@ def main(cfg: DictConfig):
     # 1. Load or generate hypergraph from dataset
     H, R, W, edge_role_mapping, node_map, edge_ID_mapping = generate_hypergraph(cfg)
     print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
-
+    print(H.nodes)
     # Print number of components of the hypergraph
     components = list(xgi.connected_components(H))
     print(f"Number of components in the hypergraph: {len(components)}")

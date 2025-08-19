@@ -21,7 +21,7 @@ from src.utils.utils import (
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
-from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution
+from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -68,7 +68,8 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
     base_dir.mkdir(parents=True, exist_ok=True)
 
     # --- helper: save one matrix ---
-    def _save_trial_matrix(trial_idx, mat, base_dir: Path):
+    def _save_trial_matrix(trial_idx, result, base_dir: Path):
+        mat, Eo_raw, R, W, edge_role_mapping, node_map, edge_map = result
         if not isinstance(mat, np.ndarray):
             raise TypeError(f"Trial {trial_idx}: expected np.ndarray, got {type(mat)}")
 
@@ -76,7 +77,32 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
         trial_dir.mkdir(parents=True, exist_ok=True)
 
         out_path = trial_dir / "matrix.npy"
+        Eo_path = trial_dir / "Eo.npy"
+        R_path = trial_dir / "R.npy"
+        W_path = trial_dir / "W.npy"
+        edge_role_mapping_path = trial_dir / "edge_role_mapping.npy"
+        node_map_path = trial_dir / "node_map.npy"
+        edge_map_path = trial_dir / "edge_map.npy"
+
+        out_path_parameters = trial_dir / "parameters.txt"
+        # Save parameters
+        with open(out_path_parameters, 'w') as f:
+            f.write(f"Experiment type: {experiment_type}\n")
+            f.write(f"Trial index: {trial_idx}\n")
+            f.write(f"Matrix shape: {mat.shape}\n")
+            f.write(f"Matrix dtype: {mat.dtype}\n")
+            f.write("N_walks: {}\n".format(cfg['experiments'][experiment_type]['params']['N_walks']))
+            f.write("K: {}\n".format(cfg['experiments'][experiment_type]['params']['walk_length']))
+            f.write("Base seed: {}\n".format(cfg['experiments'][experiment_type]['params']['base_seed']))
+            f.write("trial seed: {}\n".format(cfg['experiments'][experiment_type]['params']['trials_seeds']))
+            f.write("ratio split: {}\n".format(cfg['experiments'][experiment_type]['params']['ratio_split']))
         np.save(out_path, mat)
+        np.save(Eo_path,Eo_raw)
+        np.save(R_path,R)
+        np.save(W_path,W)
+        np.save(edge_role_mapping_path,edge_role_mapping)
+        np.save(edge_map_path,edge_map)
+        np.save(node_map_path,node_map)
         # If disk is tight and CPU is spare, use compressed:
         # np.savez_compressed(trial_dir / "matrix.npz", matrix=mat)
 
@@ -154,6 +180,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
             f"Hypergraph Eo is not connected. Number of components: {len(components)}"
         )
     all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+        
     duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
     if duplicates:
         raise ValueError(
@@ -164,9 +191,24 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     
+    """ DEPRECATED
     ### Build the edge map and node map #### 
     edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
+    """
+    def stable_key_edge(x):
+        # stable sorting across mixed types
+        return (len(x), tuple(sorted(map(str, x))))
+
+    edges_sorted = sorted(all_edges, key=stable_key_edge)
+    edge_map = {frozenset(edge): i for i, edge in enumerate(edges_sorted)}
+
+    def stable_key_node(x):
+        # Sorts consistently across runs and types
+        return (type(x).__name__, str(x))
+
+    nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
+    node_map = {node: i for i, node in enumerate(nodes_sorted)}
 
     if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
         # EDVW Hypergraph
@@ -179,25 +221,41 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
         print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
     else : 
         V = len(node_map)
-
         # HyperWalk
         
         R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
-        
-        vertex_paths_by_start_hyperwalk = defaultdict(list)
-        edge_paths_by_start_hyperwalk = defaultdict(list)
         # Parameters
         K = cfg['experiments'][experiment_type]['params']['walk_length']
         N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
+        # Keep lists of paths per start node
+        vertex_paths_by_start_hyperwalk = defaultdict(list)
+        edge_paths_by_start_hyperwalk   = defaultdict(list)
 
-        with ProcessPoolExecutor() as executor:
+        # Use ≤ CPU-count workers, give each worker many walks
+        max_workers  = max(1, os.cpu_count() or 1)
+        n_workers    = min(max_workers, N_walks)
+
+        # Distribute N_walks across workers as evenly as possible
+        per_worker = [N_walks // n_workers] * n_workers
+        for i in range(N_walks % n_workers):
+            per_worker[i] += 1
+        per_worker = [n for n in per_worker if n > 0]
+
+        base_seed = 42  # set None if you don't care about reproducibility
+
+        with ProcessPoolExecutor(max_workers=n_workers) as executor:
             futures = [
                 executor.submit(
-                    simulate_random_walks_hyperwalk, W, R, node_map,
-                    K=K, N=1, seed=None,  # different seeds per worker
+                    simulate_random_walks_hyperwalk,
+                    W, R, node_map,
+                    K=K,
+                    N=n_i,                         # << many walks per worker
+                    seed=(None if base_seed is None else base_seed + 9973*i),
+                    # progress should be False inside simulate to avoid TQDM contention
                 )
-                for i in range(N_walks)
+                for i, n_i in enumerate(per_worker)
             ]
+
             for future in as_completed(futures):
                 try:
                     paths_vertex, paths_edge = future.result()
@@ -205,12 +263,17 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
                     print(f"[WARN] A trial failed: {e}")
                     continue
 
+                # Merge results
                 for k, paths in paths_vertex.items():
                     vertex_paths_by_start_hyperwalk[k].extend(paths)
                 for k, paths in paths_edge.items():
-                    edge_paths_by_start_hyperwalk[k].extend(paths)        
-        P_steps = step_distributions_from_paths(vertex_paths_by_start_hyperwalk, V, cfg['experiments'][experiment_type]['params']['walk_length'])
-        P_hyper = P_steps
+                    edge_paths_by_start_hyperwalk[k].extend(paths)
+
+        P_hyper = step_distributions_from_paths(
+            vertex_paths_by_start_hyperwalk,
+            V,
+            cfg['experiments'][experiment_type]['params']['walk_length']
+        )
         
     if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
         P = P_hyper
@@ -220,7 +283,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     # save the matrix P 
 
 
-    return P
+    return P, Eo_raw, R, W, edge_role_mapping, node_map, edge_map
 
 #######
 #UTILS#

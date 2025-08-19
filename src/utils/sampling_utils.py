@@ -416,3 +416,92 @@ def mean_correct_ratio_from_Ems(hyperwalk_guesses, edge_key, Em):
                 total += g["correct_ratio"]
                 count += 1
     return total / count if count else 0.0
+
+def correct_ratios_from_Ems(hyperwalk_guesses, edge_key, Em):
+    """
+    Extract list of correct_ratio values for guesses in hyperwalk_guesses
+    corresponding to edges in Em.
+
+    Parameters
+    ----------
+    hyperwalk_guesses : dict
+        Mapping from edge_key -> list of guess dicts.
+    edge_key : callable
+        Function that takes an edge (iterable) and ordered=False,
+        and returns the key used in hyperwalk_guesses.
+    Em : list
+        List of edges (iterables) for which we want to extract correct ratios.
+
+    Returns
+    -------
+    list of float
+        List of correct_ratio values across given Em edges.
+    """
+    ratios = []
+    for e in Em:
+        key = edge_key(e, ordered=False)
+        guesses = hyperwalk_guesses.get(key, [])
+
+        for g in guesses:
+            if "correct_ratio" in g:
+                ratios.append(g["correct_ratio"])                    
+    return ratios
+
+def all_correct_ratios_from_Ems(hyperwalk_guesses, edge_key, Em):
+    """
+    Method 1 (micro-averaging):
+      Treat each missing-node prediction as one binary trial.
+      Return overall accuracy = total_correct / total_missing across all edges/trials.
+
+    Parameters
+    ----------
+    hyperwalk_guesses : dict
+        Mapping from edge_key -> list of trial dicts (each 'g' has the fields you showed).
+    edge_key : callable
+        Function that takes an edge (iterable) and ordered=False,
+        and returns the key used in hyperwalk_guesses.
+    Em : list
+        List of edges (iterables) to evaluate.
+
+    Returns
+    -------
+    acc_micro : float
+        Micro-averaged accuracy over all missing nodes across all trials.
+    totals : dict
+        {
+          'total_correct': int,
+          'total_missing': int,
+          'num_trials_used': int,   # number of g dicts considered
+          'num_edges_with_trials': int
+        }
+    """
+    total_correct = 0
+    total_missing = 0
+    num_trials_used = 0
+    edges_with_trials = 0
+
+    for e in Em:
+        key = edge_key(e, ordered=False)
+        guesses = hyperwalk_guesses.get(key, [])
+        if guesses:
+            edges_with_trials += 1
+
+        for g in guesses:
+            # Each g corresponds to one trial outcome for this edge
+            correct_count = int(g.get("correct_count", 0))
+            target_missing = g.get("target_missing", ())
+            denom = len(target_missing)
+
+            # Accumulate counts (micro-averaging)
+            total_correct += correct_count
+            total_missing += denom
+            num_trials_used += 1
+
+    acc_micro = (total_correct / total_missing) if total_missing > 0 else 0.0
+    totals = {
+        'total_correct': total_correct,
+        'total_missing': total_missing,
+        'num_trials_used': num_trials_used,
+        'num_edges_with_trials': edges_with_trials
+    }
+    return acc_micro, totals
