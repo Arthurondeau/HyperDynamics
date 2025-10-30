@@ -16,6 +16,7 @@ from src.utils.utils import (
     compute_clique_P,
     compute_R_W_EDVW,
     compute_R_W_EDVW_clique,
+    compute_EDVW_Hyper_P,
     build_pairwise_role_mapping_with_edge_list,
 )
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -49,7 +50,7 @@ def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     experiment_type = cfg.experiments.experiment_type
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'], seeds=seeds)
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'], seeds=seeds, cfg=cfg)
     
     # Compute the time reversibility check for all splits 
     results_list = []
@@ -92,22 +93,18 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
     Returns:
         _type_: _description_
     """
-    import xgi
-    experiment_type = cfg.experiments.experiment_type
-
-    # Check that the subset Eo_raw is connected
-    
+    experiment_type = cfg['experiments']['experiment_type']        
+    ##### Sanity checks ##### 
     Heo = xgi.Hypergraph()
     Heo.add_edges_from(Eo_raw)
 
-    ##### Sanity checks ##### 
-
-    # Print number of components of the hypergraph
+    # Check connectivity of Eo
     components = list(xgi.connected_components(Heo))
     if len(components) > 1:
         raise ValueError(
             f"Hypergraph Eo is not connected. Number of components: {len(components)}"
         )
+    
     all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
     duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
     if duplicates:
@@ -119,13 +116,30 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     
+    """
     ### Build the edge map and node map #### 
     edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
     node_map = {node: i for i, node in enumerate(Heo.nodes)}
+    """
+    def stable_key_edge(x):
+        # stable sorting across mixed types
+        return (len(x), tuple(sorted(map(str, x))))
 
+    edges_sorted = sorted(all_edges, key=stable_key_edge)
+    edge_map = {frozenset(edge): i for i, edge in enumerate(edges_sorted)}
+
+    def stable_key_node(x):
+        # Sorts consistently across runs and types
+        return (type(x).__name__, str(x))
+
+    nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
+    node_map = {node: i for i, node in enumerate(nodes_sorted)}
+    print('node map', node_map,'for trial', trial)
     if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
+        R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
+
         # EDVW Hypergraph
-        P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)
+        P_hyper = compute_EDVW_Hyper_P(R,W)
 
         # Clique Graph 
         P_clique = compute_clique_P(R,W)
@@ -139,10 +153,19 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
         
         R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
         
-        # Parameters
-        K = cfg['experiments'][experiment_type]['params']['walk_length']
-        N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
+        # load previous R, W 
+        dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
+        W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
+        R1 = np.load(R1_path)
+        W1 = np.load(W1_path)
 
+        
+        # Check if R1 and W1 equal R and W (ensure consistency of loaded P)
+        if not (np.array_equal(R1, R) and np.array_equal(W1, W)):
+            # shape of 
+            raise ValueError("Loaded matrices (R1, W1) do not match expected (R, W).")
+        
         P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
 
         P_hyper = P_steps_hyper[0]
@@ -168,13 +191,6 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
         raise ValueError("Transition matrix P contains NaNs or Infs.")
     
 
-    """
-    P = np.array([
-        [0.6, 0.3, 0.1],
-        [0.5, 0.4, 0.1],
-        [0.25, 0.15, 0.6]
-    ])
-    """
     tol = cfg['experiments'][experiment_type]['params']['tol']
     detailed_tol = cfg['experiments'][experiment_type]['params']['detailed_balance_tol']
 
@@ -182,7 +198,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
     is_irreducible, info = check_irreducible(P)
     if not is_irreducible:
         raise ValueError(
-            f"Transition matrix P is not irreducible. Info: {info}"
+            f"Transition matrix P for trial {trial} is not irreducible. Info: {info}"
         )
     
     # Check if P has self-loops
@@ -193,7 +209,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
             "This is required for the random walk to be aperiodic."
         )
     if self_loop and is_irreducible:
-        print("Transition matrix P is irreducible and aperiodic. Stationary distribution exists and it is unique. Proceeding with reversibility check.")
+        print("Transition matrix P is irreducible and aperiodic for trial:", trial,". Stationary distribution exists and it is unique. Proceeding with reversibility check.")
 
     # Compute Stationary Distribution
     pi, Pn = compute_stationary_distribution(P, tol=tol)

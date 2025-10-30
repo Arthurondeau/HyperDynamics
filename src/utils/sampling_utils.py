@@ -136,7 +136,7 @@ def plot_avg_gap_per_step(
         hyperwalk_gaps.append(_avg_gap_at_step(Se_steps_EDVW_hyperwalk_true, Se_steps_EDVW_hyperwalk_fake, step, method))
 
     gaps = {
-        "steps": step_keys,
+        "steps": list(step_keys),
         "clique": clique_gaps,
         "hyper": hyper_gaps,
         "hyperwalk": hyperwalk_gaps,

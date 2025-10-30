@@ -776,8 +776,19 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
     
 
     ### Build the edge map and node map #### 
-    edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
-    node_map = {node: i for i, node in enumerate(Heo.nodes)}
+    def stable_key_edge(x):
+            # stable sorting across mixed types
+            return (len(x), tuple(sorted(map(str, x))))
+
+    edges_sorted = sorted(all_edges, key=stable_key_edge)
+    edge_map = {frozenset(edge): i for i, edge in enumerate(edges_sorted)}
+
+    def stable_key_node(x):
+        # Sorts consistently across runs and types
+        return (type(x).__name__, str(x))
+
+    nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
+    node_map = {node: i for i, node in enumerate(nodes_sorted)}
 
 
     ### Generate Ef (negative samples) ###
@@ -815,17 +826,7 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
     print('first 5 missing edges', Em[:5])
     ### Candidate pool for scoring ###
     Ec = Em + Ef
-    # Print distribution of size of hyperedges
-    def plot_hyperedge_size_histogram(Ec, bins='auto'):
-        sizes = [len(e) for e in Ec]
-        plt.figure()
-        plt.hist(sizes, bins=bins)
-        plt.xlabel("Hyperedge size")
-        plt.ylabel("Count")
-        plt.title("Distribution of Hyperedge Sizes")
-        plt.show()
-    plot_hyperedge_size_histogram(Ec, bins='auto')
-
+    
     # Filter Ef and Em by size range
     Em = [e for e in Em if size_range[0] <= len(e) <= size_range[1]]
     Ef = [e for e in Ef if size_range[0] <= len(e) <= size_range[1]]
@@ -835,46 +836,27 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
     similarity_method = cfg.experiments[experiment_type]['similarity_method']
     try:
         
-        ### HYPERWALK ###
         R, W  = compute_R_W_EDVW(Eo, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
-        paths_by_start = defaultdict(list)
-        edge_paths_by_start = defaultdict(list)
-        with ProcessPoolExecutor() as executor:
-            futures = [
-                executor.submit(
-                    simulate_random_walks_hyperwalk, W, R, node_map,
-                    K=K, N=1, seed=None,  # different seeds per worker
-                )
-                for i in range(N_walks)
-            ]
-            for future in as_completed(futures):
-                try:
-                    paths_vertex, paths_edge = future.result()
-                except Exception as e:
-                    print(f"[WARN] A trial failed: {e}")
-                    continue
-                """
-                for k, paths in result.items():
-                    # result[k] is a list of paths; extend to avoid nested lists
-                    paths_by_start[k].extend(paths)
-                """
-                for k, paths in paths_vertex.items():
-                    paths_by_start[k].extend(paths)
-                for k, paths in paths_edge.items():
-                    edge_paths_by_start[k].extend(paths)
-        ### SCORES OF HYPERWALK ###       
-        V = len(node_map)
-        P_steps_hyper = step_distributions_from_paths(paths_by_start, V, K)
-        zeros_steps = count_zeros_per_K(P_steps_hyper)
-        #Scores matrices
-        # Load P_steps_hyper
-        #P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
-        ### SCORES OF HYPERWALK ###       
-        S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method)
+        # load previous R, W 
+        dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
+        W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
+        R1 = np.load(R1_path)
+        W1 = np.load(W1_path)
 
+        
+        # Check if R1 and W1 equal R and W (ensure consistency of loaded P)
+        if not (np.array_equal(R1, R) and np.array_equal(W1, W)):
+            raise ValueError("Loaded matrices (R1, W1) do not match expected (R, W).")
+        
+        # Load P_steps_hyper
+        P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+        ### SCORES OF HYPERWALK ###       
+        S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method, K_range=K)
+        print('sahpe of scores steps hyperwalk', S_steps_hyperwalk.shape)
         Se_steps_EDVW_hyperwalk = compute_hyperedge_scores_steps(Ec, S_steps_hyperwalk, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_hyperwalk_true = compute_hyperedge_scores_steps(Em, S_steps_hyperwalk, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_hyperwalk_fake = compute_hyperedge_scores_steps(Ef, S_steps_hyperwalk, node_map, methods=scoring_methods)
+        Se_steps_EDVW_hyperwalk_true = compute_hyperedge_scores_steps(Em, S_steps_hyperwalk, node_map, methods=scoring_methods)
+        Se_steps_EDVW_hyperwalk_fake = compute_hyperedge_scores_steps(Ef, S_steps_hyperwalk, node_map, methods=scoring_methods)
         #step_keys = sorted(Se_steps_EDVW_hyperwalk_true.keys(), key=lambda s: int(s))
 
         ### EDVW HYPERGRAPH ###
@@ -885,8 +867,8 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
         print('Computing EDVW hypergraph scores...')
         S_steps_EDVW_hyper, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
         Se_steps_EDVW_hyper = compute_hyperedge_scores_steps(Ec, S_steps_EDVW_hyper, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_hyper_true = compute_hyperedge_scores_steps(Em, S_steps_EDVW_hyper, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_hyper_fake = compute_hyperedge_scores_steps(Ef, S_steps_EDVW_hyper, node_map, methods=scoring_methods)
+        Se_steps_EDVW_hyper_true = compute_hyperedge_scores_steps(Em, S_steps_EDVW_hyper, node_map, methods=scoring_methods)
+        Se_steps_EDVW_hyper_fake = compute_hyperedge_scores_steps(Ef, S_steps_EDVW_hyper, node_map, methods=scoring_methods)
 
         ### EDVW CLIQUE GRAPH ###
         print('Computing EDVW clique transition matrix...')
@@ -896,11 +878,11 @@ def single_trial_NMC_pred(Eo, Em, edge_role_mapping, cfg, lam=1, K=10, N_walks =
         print('Computing EDVW clique scores...')
         S_steps_EDVW_clique, _ = steps_score_walk_matrix(P_EDVW_clique, K=K, method=similarity_method)
         Se_steps_EDVW_clique = compute_hyperedge_scores_steps(Ec, S_steps_EDVW_clique, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_clique_true = compute_hyperedge_scores_steps(Em, S_steps_EDVW_clique, node_map, methods=scoring_methods)
-        #Se_steps_EDVW_clique_fake = compute_hyperedge_scores_steps(Ef, S_steps_EDVW_clique, node_map, methods=scoring_methods)
+        Se_steps_EDVW_clique_true = compute_hyperedge_scores_steps(Em, S_steps_EDVW_clique, node_map, methods=scoring_methods)
+        Se_steps_EDVW_clique_fake = compute_hyperedge_scores_steps(Ef, S_steps_EDVW_clique, node_map, methods=scoring_methods)
 
-
-       #plot_avg_gap_per_step(Se_steps_EDVW_clique_true,Se_steps_EDVW_clique_fake, Se_steps_EDVW_hyper_true, Se_steps_EDVW_hyper_fake, Se_steps_EDVW_hyperwalk_true, Se_steps_EDVW_hyperwalk_fake, method='js_generalized')
+    
+        #plot_avg_gap_per_step(Se_steps_EDVW_clique_true,Se_steps_EDVW_clique_fake, Se_steps_EDVW_hyper_true, Se_steps_EDVW_hyper_fake, Se_steps_EDVW_hyperwalk_true, Se_steps_EDVW_hyperwalk_fake, method='js_generalized')
 
     except Exception as e:
         print(f"Error during scoring: {e}")
@@ -937,7 +919,7 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     ### Generate Eo and Em splits for each trial ###
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds)
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds,cfg=cfg)
 
     results_by_bin = defaultdict(list)
     all_results = []
@@ -980,47 +962,55 @@ def plot_auc_difference_phase_portrait_parallel_by_size(H, edge_role_mapping, ed
 
         negative_samp_method = cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']
 
-        for method, models in agg.items():
-            for model_name, step_records in models.items():
-                for rec in step_records:
-                    step_k = rec['step']
-                    auc_mean = rec['auc_mean']
-                    pre_mean = rec['precision_mean']
-                    print('Step:', step_k, 'Method:', method, 'Model:', model_name,
-                        'AUC:', auc_mean, 'Precision:', pre_mean)
+        agg = aggregate_supra_results_over_trials(trial_supras)
+        for fold_idx, methods in agg.items():
+            for method, models in methods.items():
+                for model_name, step_records in models.items():
+                    for rec in step_records:
+                        step_k = rec['step']
+                        n_samples = rec['n_samples']
+                        auc_mean = rec['auc_mean']
+                        pre_mean = rec['precision_mean']
 
-                    results_by_bin[label].append({
-                        'K': step_k,
-                        'step': step_k,
-                        'method': method,
-                        'model': model_name,
-                        'auc_mean': auc_mean,
-                        'auc_std': rec['auc_std'],
-                        'precision_mean': pre_mean,
-                        'precision_std': rec['precision_std'],
-                    })
+                        print('Step:', step_k, 'Method:', method, 'Model:', model_name,
+                            'AUC:', auc_mean, 'Precision:', pre_mean)
 
-                    all_results.append({
-                        'experiment_type': cfg['experiments']['experiment_type'],
-                        'dataset_name': cfg['networks']['dataset_name'],
-                        'negative_sampling_method': negative_samp_method,
-                        'params_negative_sampling': cfg['experiments'][cfg['experiments']['experiment_type']][negative_samp_method]['param'],
-                        'Number_of_trials': num_trials,
-                        'lambda': lam,
-                        'k_step': k_step,
-                        'k_range': str(k_range),
-                        'size_bin': label,
-                        'K': step_k,
-                        'score_methods': cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods'],
-                        'similarity_method': cfg['experiments'][cfg['experiments']['experiment_type']]['similarity_method'],
-                        'model': model_name,
-                        'method': method,
-                        'step': step_k,
-                        'AUC_mean': auc_mean,
-                        'AUC_std': rec['auc_std'],
-                        'Precision_mean': pre_mean,
-                        'Precision_std': rec['precision_std'],
-                    })
+                        results_by_bin[label].append({
+                            'fold': fold_idx,
+                            'K': step_k,
+                            'step': step_k,
+                            'n_samples': n_samples,
+                            'method': method,
+                            'model': model_name,
+                            'auc_mean': auc_mean,
+                            'auc_std': rec['auc_std'],
+                            'precision_mean': pre_mean,
+                            'precision_std': rec['precision_std'],
+                        })
+
+                        all_results.append({
+                            'experiment_type': cfg['experiments']['experiment_type'],
+                            'dataset_name': cfg['networks']['dataset_name'],
+                            'negative_sampling_method': negative_samp_method,
+                            'params_negative_sampling': cfg['experiments'][cfg['experiments']['experiment_type']][negative_samp_method]['param'],
+                            'Number_of_trials': num_trials,
+                            'lambda': lam,
+                            'k_step': k_step,
+                            'k_range': str(k_range),
+                            'size_bin': label,
+                            'fold': fold_idx,
+                            'n_samples': n_samples,
+                            'K': step_k,
+                            'score_methods': cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods'],
+                            'similarity_method': cfg['experiments'][cfg['experiments']['experiment_type']]['similarity_method'],
+                            'model': model_name,
+                            'method': method,
+                            'step': step_k,
+                            'AUC_mean': auc_mean,
+                            'AUC_std': rec['auc_std'],
+                            'Precision_mean': pre_mean,
+                            'Precision_std': rec['precision_std'],
+                        })
 
     # ---- save CSV ----
     experiment_type = cfg['experiments']['experiment_type']

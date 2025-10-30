@@ -34,7 +34,7 @@ def filter_cables_by_year(cables, year_range_str):
 
 def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> xgi.Hypergraph:
 
-    if dataset_name == 'US_Cables' or dataset_name == 'WORLDREP' or dataset_name == 'US_Cables_Unclassified' or dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind':
+    if dataset_name == 'US_Cables' or dataset_name == 'WORLDREP' or dataset_name == 'US_Cables_Unclassified' or dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind' or dataset_name == 'US_Cables_Clean_Country' or dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City_test' or dataset_name == 'US_Cables_Clean_Country_Ind' or dataset_name == 'US_Cables_Clean_City_Ind':
         csv_files = [f for f in os.listdir(path_folder) if f.endswith('.csv')]
         if len(csv_files) != 1:
             raise ValueError("The folder must contain exactly one CSV file.")
@@ -372,7 +372,6 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                             matched_entity = None
 
                             e = raw_e.strip()
-
                             # Step 1: Known sets
                             if direction == 'From':
                                 if e in all_countries_from or e in all_us_offices_from:
@@ -552,7 +551,6 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 # Filter out rows with 'Current Classification' not in the allowed values
                 dataframe = dataframe[dataframe['Current Classification'].isin(['UNCLASSIFIED', 'UNCLASSIFIED,FOR OFFICIAL USE ONLY'])]
             for _, cable in dataframe.iterrows():
-
                 date_str = cable.get('Date')  # assumes date field is under 'date'
                 year = extract_year_from_cable_date(date_str)
                 start_year, end_year = parse_year_range(timespan)
@@ -572,15 +570,13 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                             matched_entity = None
 
                             e = raw_e.strip()
-                            print('e',e)
                             # Step 1: Known sets
                             if direction == 'From':
-                                if e in all_countries_from or e in all_us_offices_from:
-                                    print('country matched',e)
+                                if e in all_us_offices_from:
                                     matched_entity = e
                                     matched = True
                             else:
-                                if e in all_countries_to or e in all_us_offices_to:
+                                if e in all_us_offices_to:
                                     matched_entity = e
                                     matched = True
                             if matched:
@@ -594,11 +590,11 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                                 continue
 
                             # Step 2: Variation mappings
-                            if e in variation_to_city_from:
-                                matched_entity = variation_to_city_from[e]
+                            if e in variation_to_country_from:
+                                matched_entity = variation_to_country_from[e]
                                 matched = True
-                            elif e in variation_to_city_to:
-                                matched_entity = variation_to_city_to[e]
+                            elif e in variation_to_country_to:
+                                matched_entity = variation_to_country_to[e]
                                 matched = True
                             elif e in variation_to_us_office:
                                 matched_entity = variation_to_us_office[e]
@@ -616,12 +612,12 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
                             # Step 3: Partial match fallback using in-string matching
                             if direction == 'From':
-                                matches = [city for city in all_cities_from if city in e]
+                                matches = [country for country in all_countries_from if country in e]
                             else:
-                                matches = [city for city in all_cities_to if city in e]
-                            matched_city = min(matches, key=len) if matches else None
-                            if matched_city:
-                                matched_entity = matched_city
+                                matches = [country for country in all_countries_to if country in e]
+                            matched_country = min(matches, key=len) if matches else None
+                            if matched_country:
+                                matched_entity = matched_country
                                 matched = True
 
                                 
@@ -716,6 +712,206 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             else:
                 print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
                 return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+
+    elif dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City_Ind' or dataset_name == 'US_Cables_Clean_City_test':
+            (
+                variation_to_country_from,
+                variation_to_city_from,
+                variation_to_country_to,
+                variation_to_city_to,
+                variation_to_us_office,
+                all_countries_from,
+                all_cities_from,
+                all_countries_to,
+                all_cities_to,
+                all_us_offices_from,
+                all_us_offices_to,
+            ) = (
+                result := mapping_variations_clean()
+            ).values()
+            # Add this sorting block:
+            all_countries_from = sorted(all_countries_from)
+            all_countries_to = sorted(all_countries_to)
+            all_cities_from = sorted(all_cities_from)
+            all_cities_to = sorted(all_cities_to)
+            all_us_offices_from = sorted(all_us_offices_from)
+            all_us_offices_to = sorted(all_us_offices_to)
+            # List of dictionaries, each representing a cable
+            cables_with_entities = []
+            cables_with_ID = {}
+            counter_group_irregularities = 0
+            irregularities = []
+
+            timespan = cfg['networks'][dataset_name]['timespan']
+            print('timespan', timespan)
+
+            if dataset_name == 'US_Cables_Unclassified':
+                # Filter out rows with 'Current Classification' not in the allowed values
+                dataframe = dataframe[dataframe['Current Classification'].isin(['UNCLASSIFIED', 'UNCLASSIFIED,FOR OFFICIAL USE ONLY'])]
+            for _, cable in dataframe.iterrows():
+
+                date_str = cable.get('Date')  # assumes date field is under 'date'
+                year = extract_year_from_cable_date(date_str)
+                start_year, end_year = parse_year_range(timespan)
+
+                if year is not None and start_year <= year <= end_year:
+                    # Dictionary for this cable where keys are entities and values are directions
+                    cable_entities_dict = {}
+                    combined_entities = []  # Keep for backward compatibility with hypergraph creation
+                    canonical_id = cable.get('Canonical ID', 'UNKNOWN_ID')
+                    date = cable.get('Date', 'UNKNOWN_DATE')
+                    for direction in ['From', 'To']:
+                        raw_value = str(cable.get(direction, ''))
+                        raw_entities = [e.strip() for e in raw_value.split('|') if e.strip()]
+                        
+                        for raw_e in raw_entities:
+                            matched = False
+                            matched_entity = None
+
+                            e = raw_e.strip()
+                            # Step 1: Known sets
+                            if direction == 'From':
+                                if e in all_us_offices_from:
+                                    matched_entity = e
+                                    matched = True
+                            else:
+                                if e in all_us_offices_to:
+                                    matched_entity = e
+                                    matched = True
+                            if matched:
+                                # NEW: Store entity with its direction
+                                if matched_entity in cable_entities_dict:
+                                    if direction not in cable_entities_dict[matched_entity]:
+                                        cable_entities_dict[matched_entity].append(direction)
+                                else:
+                                    cable_entities_dict[matched_entity] = [direction]
+                                combined_entities.append(matched_entity)
+                                continue
+
+                            # Step 2: Variation mappings
+                            if e in variation_to_city_from:
+                                matched_entity = variation_to_city_from[e]
+                                matched = True
+                            elif e in variation_to_city_to:
+                                matched_entity = variation_to_city_to[e]
+                                matched = True
+                            elif e in variation_to_us_office:
+                                matched_entity = variation_to_us_office[e]
+                                matched = True
+
+                            if matched:
+                                # NEW: Store entity with its direction
+                                if matched_entity in cable_entities_dict:
+                                    if direction not in cable_entities_dict[matched_entity]:
+                                        cable_entities_dict[matched_entity].append(direction)
+                                else:
+                                    cable_entities_dict[matched_entity] = [direction]
+                                combined_entities.append(matched_entity)
+                                continue
+
+                            # Step 3: Partial match fallback using in-string matching
+                            if direction == 'From':
+                                matches = [city for city in all_cities_from if city in e]
+                            else:
+                                matches = [city for city in all_cities_to if city in e]
+                            matched_city = min(matches, key=len) if matches else None
+                            if matched_city:
+                                matched_entity = matched_city
+                                matched = True
+
+                                
+                            if matched:
+                                # NEW: Store entity with its direction
+                                if matched_entity in cable_entities_dict:
+                                    if direction not in cable_entities_dict[matched_entity]:
+                                        cable_entities_dict[matched_entity].append(direction)
+                                else:
+                                    cable_entities_dict[matched_entity] = [direction]
+                                combined_entities.append(matched_entity)
+                                continue
+
+                            # Step 5: Final warning only if nothing matched
+                            if not matched and raw_e != '-- N/A or Blank --':
+                                irregularities.append(raw_e)
+
+                    # Add this cable's entity dictionary to the list
+                    if len(cable_entities_dict) > 1: # Only add if there are multiple entities
+                        cables_with_entities.append(cable_entities_dict)
+                        cables_with_ID[canonical_id] = cable_entities_dict
+            print(f"Total cables processed: {len(cables_with_entities)}")
+            print(f"Total cables IDs processed: {len(cables_with_ID)}")
+            # Create combined_entities for hypergraph (backward compatibility)
+            edge_role_mapping = {}
+            cable_country_entities = []
+            edge_ID_mapping = {}
+
+            seen_hyperedges = set()
+            for ID, cable_dict in cables_with_ID.items():
+                entity_list = deduplicate_preserve_order(sorted(cable_dict.keys()))
+                edge_key = frozenset(entity_list)
+                if edge_key in seen_hyperedges:
+                    continue  # skip duplicates
+                if len(entity_list) < 2:
+                    print(f"Skipping cable with ID {ID} due to insufficient entities: {entity_list}")
+                    continue
+                seen_hyperedges.add(edge_key)
+                edge_role_mapping[edge_key] = cable_dict
+                cable_country_entities.append(entity_list)
+                edge_ID_mapping[edge_key] = ID
+
+            # Create embassy/consulate-level hypergraph
+            H = xgi.Hypergraph()
+            H.add_edges_from(cable_country_entities)
+
+            print(f"US Cables High-level Hypergraph created with {len(cable_country_entities)} hyperedges.")
+            print(f"Number of nodes in country hypergraph: {len(H.nodes)}")
+            print(f"Found {len(irregularities)} irregularities in entity matching.")
+            print(f"Unique irregularities count: {len(set(irregularities))}")
+            print("Unique irregularities:", pd.DataFrame(irregularities).value_counts())
+            print("Number of irregularities in group destinations", counter_group_irregularities)
+
+            # Print example of the new structure
+            print("\nExample of cables_with_entities structure:")
+            for i, cable_dict in enumerate(cables_with_entities[:3]):  # Show first 3 original cables
+                print(f"Cable {i}: {cable_dict}")
+
+            # Compute Transition Matrix for Random Walk on EDVW Hypergraph
+            m = len(cable_country_entities)  # Number of unique hyperedges
+            n = len(H.nodes)  # Number of nodes
+
+            if cfg.networks.EDVW_params.W_type == 'uniform':
+                W = np.ones([n, m])
+            else:
+                W = np.zeros([n, m])
+
+            if cfg.networks.EDVW_params.EDVW:
+                R = np.zeros([m, n])
+                node_map = {node: i for i, node in enumerate(H.nodes)}
+
+                for i, entity_list in enumerate(cable_country_entities):
+                    edge_key = frozenset(entity_list)
+                    cable_dict = edge_role_mapping[edge_key]
+
+                    for entity, directions in cable_dict.items():
+                        if entity in node_map:
+                            node_index = node_map[entity]
+                            if dataset_name != 'US_Cables_Clean_City_Ind':
+                                if 'To' in directions:
+                                    R[i, node_index] = 2
+                                else:
+                                    R[i, node_index] = 1
+                            else:
+                                R[i, node_index] = 1
+                print(f"Number of edges in the hypergraph: {len(H.edges)}")
+                print(f"Number of nodes in the hypergraph: {len(H.nodes)}")
+                print('Shape of R:', R.shape)
+                print('Shape of W:', W.shape)
+
+                return H, R, W, edge_role_mapping, node_map, edge_ID_mapping
+            else:
+                print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
+                return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+            
     elif dataset_name == 'email-enron':
 
         # File paths

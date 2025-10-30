@@ -414,6 +414,7 @@ def step_distributions_from_paths(paths_by_start, V, K):
 def score_steps_matrixes_NMC_RW(
     P_steps: np.ndarray,
     method : str,
+    K_range: int,
 ) -> np.ndarray:
     """
     Compute score matrix
@@ -430,14 +431,15 @@ def score_steps_matrixes_NMC_RW(
         One score per hyperedge.
     """
 
-    K_range = P_steps.shape[0]  # maximal number of steps (K in P_steps)
-    S_k = np.zeros(P_steps.shape, dtype=float)
+    if K_range is None:
+        K_range = P_steps.shape[0]  # maximal number of steps (K in P_steps)
+    V = P_steps.shape[1]
+    S_k = np.zeros((K_range,V,V), dtype=float)
 
     for K in range(1, K_range + 1):
         if np.any(np.isnan(P_steps[K - 1, :, :])):
             raise ValueError(f"NaN values found in P_steps at step {K}. Ensure the random walk simulation is valid.")
         # Compute the score matrix S
-        S = np.zeros(P_steps.shape[0], dtype=float)
         if method == 'sum':
             S_k[K-1,:,:] = (np.sum(P_steps[0:K, :, :], axis=0))/K  # sum over t=1..K
         elif method == 'no_sum':

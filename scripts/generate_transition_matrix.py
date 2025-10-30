@@ -16,16 +16,15 @@ def main(cfg: DictConfig):
     # 1. Load or generate hypergraph from dataset
     H, R, W, edge_role_mapping, node_map, edge_ID_mapping = generate_hypergraph(cfg)
     print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
-    print(H.nodes)
     # Print number of components of the hypergraph
     components = list(xgi.connected_components(H))
     print(f"Number of components in the hypergraph: {len(components)}")
     
-    # 2. Run Check of MC hypergraph reversibility
+    # 2. Run Chsoueck of MC hypergraph reversibility
     
     experiment_type = cfg.experiments.experiment_type
 
-
+    
     compute_transition_matrix(
     H, edge_role_mapping, edge_ID_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],seeds = cfg['experiments'][experiment_type]['params']['trials_seeds'],
     )

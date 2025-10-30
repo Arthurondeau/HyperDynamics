@@ -562,15 +562,18 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     trial_guess = cfg['experiments'][experiment_type]['params']['guess_trials']
     alpha = cfg['experiments'][experiment_type]['params']['alpha']
     n_passes = cfg['experiments'][experiment_type]['params']['n_passes']
-
+    guess_trials_seeds = cfg['experiments'][experiment_type]['params']['guess_trials_seeds']
     print("Computing Scores for Hyperwalk")
+    
+    
     ### HYPERWALK ###
     V = len(node_map)
 
     R, W  = compute_R_W_EDVW(Eo, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
     # load previous R, W 
-    R1_path = '/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean/trial_00' + str(trial) + '/R.npy'
-    W1_path = '/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean/trial_00' + str(trial) + '/W.npy'
+    dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
+    W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
     R1 = np.load(R1_path)
     W1 = np.load(W1_path)
 
@@ -581,8 +584,9 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     
     # Load P_steps_hyper
     P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+    print('P_steps_hyper shape', P_steps_hyper.shape)
     ### SCORES OF HYPERWALK ###       
-    S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method)
+    S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method,K_range=K)
 
     print("Guessing neighbors for Hyperwalk")
     ### GUESS NEIGHBORS FOR HYPERWALK ###
@@ -601,17 +605,19 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
             trial=trial_guess,        # e.g., run 3 trials per edge
             alpha=alpha,
             n_passes=n_passes,
-            seed=seed,
+            seed=guess_trials_seeds,
         )
         # Store list of trials for this edge
         hyperwalk_guesses[key] = trials
     # --------------------------------------------------------------------------------------- #
     # Compute mean correct ratio for hyperwalk guesses
+    hyperwalk_global_summary = ratios_correct_over_theoretical(hyperwalk_guesses, Eo)
+    print('HYPERWALK SUMMARY', hyperwalk_global_summary)
 
     trials_results_hyperwalk = per_trial_correct_from_Ems(hyperwalk_guesses, edge_key, Em)
     
     print('trials_results_hyperwalk',trials_results_hyperwalk)
-
+    
     # --------------------------------------------------------------------------------------- #
     ### EDVW HYPERGRAPH WALK ###
     print("Computing Scores for EDVW hypergraph Walk")
@@ -631,10 +637,13 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
             trial=trial_guess,        # e.g., run 3 trials per edge
             alpha=alpha,
             n_passes=n_passes,
-            seed=seed,
+            seed=guess_trials_seeds,
         )
         # Store list of trials for this edge
         EDVW_hypergraph_guesses[key] = trials
+
+    EDVW_hypergraph_global_summary = ratios_correct_over_theoretical(EDVW_hypergraph_guesses, Eo)
+    print('EDVW HYPERGRAPH SUMMARY', EDVW_hypergraph_global_summary)
 
     trials_results_edvw_hypergraph = per_trial_correct_from_Ems(EDVW_hypergraph_guesses, edge_key, Em)
     
@@ -656,10 +665,14 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
             trial=trial_guess,        # e.g., run 3 trials per edge
             alpha=alpha,
             n_passes=n_passes,
-            seed=seed,
+            seed=guess_trials_seeds,
         )
         # Store list of trials for this edge
         EDVW_clique_guesses[key] = trials
+
+
+    EDVW_clique_global_summary = ratios_correct_over_theoretical(EDVW_clique_guesses, Eo)
+    print('EDVW CLIQUE SUMMARY', EDVW_clique_global_summary)
     trials_results_edvw_clique = per_trial_correct_from_Ems(EDVW_clique_guesses, edge_key, Em)
     
     print('trials_results_edvw_clique',trials_results_edvw_clique)
@@ -667,30 +680,33 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     print("Computing scores for Random Guesser")
     random_guesses = {}
     for em in tqdm(Em, desc="Guessing neighbors", unit="edge"):
-        key = edge_key(em, ordered=False)  # hashable key (frozenset)
-        trials = guess_neighbors_random(
+        key = edge_key(em, ordered=False)
+
+        # Option A: keep duplicate count, but store only trials
+        trials_out, _dupes = guess_neighbors_random(
             em,
             Vpool=list(node_map.keys()),
-            trial=trial_guess,        # e.g., run 3 trials per edge
+            trial=trial_guess,
             alpha=alpha,
-            seed=seed,
+            seed=guess_trials_seeds,
+            report_duplicates=True,   # default; explicit for clarity
         )
-        # Store list of trials for this edge
-        random_guesses[key] = trials
+        random_guesses[key] = trials_out
+    random_global_summary = ratios_correct_over_theoretical(random_guesses, Eo)
 
     trials_results_random = per_trial_correct_from_Ems(random_guesses, edge_key, Em)
     print('mean_ratrials_results_randomtio_random',trials_results_random) 
-
+    
 
     try:
         supra_results = {}
 
         for method in scoring_methods:
             supra_results[method] = {
-                "hyperwalk": trials_results_hyperwalk,
-                "EDVW_hyper": trials_results_edvw_hypergraph,
-                "EDVW_clique": trials_results_edvw_clique,
-                "random": trials_results_random,
+                "hyperwalk": hyperwalk_global_summary,
+                "EDVW_hyper": EDVW_hypergraph_global_summary,
+                "EDVW_clique": EDVW_clique_global_summary,
+                "random": random_global_summary,
             }
 
     except Exception as e:
@@ -817,9 +833,9 @@ def guess_neighbors_refine_all_trials(
 
     for trial_idx in range(trial):
         # preserved subset
+        
         preserved_list = rng.sample(Em_list, num_preserve)
         target_missing = [x for x in Em_list if x not in preserved_list]
-
         # initial greedy
         guessed = greedy_fill(
             preserved=preserved_list,
@@ -1090,93 +1106,84 @@ def guess_neighbors(Em, S_steps, Vpool, node_map, trial, alpha=0.5, seed=42, rep
         return trials_out, num_preserved_duplicates
     return trials_out
 
-
-def guess_neighbors_random(Em, Vpool, trial, alpha=0.5, seed=42):
+def guess_neighbors_random(Em, Vpool, trial, alpha=0.5, seed=42, report_duplicates=True):
     """
-    Random guessing baseline for edge completion.
-
-    Args
-    ----
-    Em : iterable
-        The true (missing) hyperedge's nodes.
-    Vpool : iterable
-        Candidate node pool to guess from (can include nodes from Em).
-    trial : int
-        Number of independent trials to run.
-    alpha : float in (0,1]
-        Fraction of |Em| to preserve (floor(alpha * |Em|)).
-    seed : int
-        Random seed for reproducibility.
-
-    Returns
-    -------
-    List[dict] (one per trial):
-        {
-          'preserved': tuple,
-          'guessed': list,
-          'completed': tuple,            # preserved + guessed
-          'target_missing': tuple,       # ground-truth nodes to recover
-          'correct': tuple,              # guessed ∩ target_missing
-          'correct_count': int,
-          'correct_ratio': float         # correct_count / len(target_missing)
-        }
+    As before, but also tracks how many times the same preserved set occurred across trials.
+    If report_duplicates=True, returns (trials_out, num_preserved_duplicates).
+    Otherwise returns trials_out (backward-compatible).
     """
+    import random
     rng = random.Random(seed)
 
-    Em_list = list(Em)
-    V_pool = list(set(Vpool))  # dedupe
+    # Normalize inputs
+    Em_list = list(Em)                 # true edge nodes
+    V_pool  = sorted(set(Vpool))       # deterministic order for tie-breaking
 
     m = len(Em_list)
     if m == 0:
-        return []
+        return [] if not report_duplicates else ([], 0)
+
+
 
     num_preserve = max(1, int(alpha * m))
-    num_missing = m - num_preserve
+    num_missing  = m - num_preserve
+    if num_missing <= 0:
+        raise ValueError("alpha is too high; no nodes left to guess.")
 
-    out = []
+    trials_out = []
+    preserved_counter = Counter()
+
     for _ in range(trial):
-        if num_missing <= 0:
-            preserved = tuple(Em_list[:num_preserve])
-            out.append({
-                'preserved': preserved,
-                'guessed':   [],
-                'completed': preserved,
-                'target_missing': tuple(),
-                'correct':   tuple(),
-                'correct_count': 0,
-                'correct_ratio': 1.0
-            })
-            continue
-
-        # Randomly choose which true nodes to preserve
+        # Choose which nodes from Em to preserve
         preserved_list = rng.sample(Em_list, num_preserve)
-        preserved_set = set(preserved_list)
-        target_missing = [x for x in Em_list if x not in preserved_set]
+        # Count duplicates using a canonical (order-independent) key
+        preserved_key = tuple(sorted(preserved_list))
+        preserved_counter[preserved_key] += 1
 
-        # Randomly guess the remaining from the pool, avoiding duplicates
-        candidates = [v for v in V_pool if v not in preserved_set]
-        k = min(num_missing, len(candidates))
-        guessed = rng.sample(candidates, k=k) if k > 0 else []
+        target_missing = [x for x in Em_list if x not in preserved_list]
+        guessed = []
+        used = set(preserved_list)
 
-        completed = tuple(preserved_list + guessed)
+        # Greedy selection of the remaining nodes
+        for k in range(num_missing):
+            # Pick a random node from the pool, avoiding duplicates
+            best_j = random.choice([j for j in V_pool if j not in used])
 
-        # Evaluate
+            if best_j is None:
+                remaining = [x for x in V_pool if x not in used]
+                if not remaining:
+                    break
+                best_j = remaining[0]
+
+            guessed.append(best_j)
+            used.add(best_j)
+
+        final_nodes = tuple(list(preserved_list) + guessed)
+
         correct = tuple(g for g in guessed if g in target_missing)
         correct_count = len(correct)
         denom = len(target_missing)
         correct_ratio = (correct_count / denom) if denom > 0 else 1.0
 
-        out.append({
-            'preserved': tuple(preserved_list),
+        trials_out.append({
+            'preserved': tuple(preserved_list),      # keep original (order as sampled)
             'guessed':   list(guessed),
-            'completed': completed,
+            'completed': final_nodes,
+            'score':     None,                # no score for random
             'target_missing': tuple(target_missing),
             'correct':   correct,
             'correct_count': int(correct_count),
             'correct_ratio': float(correct_ratio),
         })
 
-    return out
+    # Number of duplicate occurrences = sum over (count - 1) for preserved sets seen >1 time
+    num_preserved_duplicates = sum(c - 1 for c in preserved_counter.values() if c > 1)
+
+    if report_duplicates:
+        return trials_out, num_preserved_duplicates
+    return trials_out
+
+
 
 def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
                                                         k_range=20, k_step=2,
@@ -1189,7 +1196,7 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     ### Generate Eo and Em splits for each trial ###
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds)
+    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds,cfg=cfg)
 
     results_by_bin = defaultdict(list)
     all_results = []
@@ -1234,20 +1241,23 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
         negative_samp_method = cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']
 
 
+
         for fold_idx, methods in agg.items():
-            print('fold_idx',fold_idx)
             for method, models in methods.items():
                 for model_name, rec in models.items():
+                    flat = _flatten_entry(rec)
+
+                    # results_by_bin (compact)
                     results_by_bin[label].append({
                         'K': -1,
                         'method': method,
                         'model': model_name,
-                        'ratios_mean': rec['ratio_mean'],
-                        'ratios_std': rec['ratio_std'],
                         'fold': fold_idx,
                         'level': 'per_fold',
+                        **flat,
                     })
 
+                    # all_results (detailed with metadata)
                     all_results.append({
                         'experiment_type': cfg['experiments']['experiment_type'],
                         'dataset_name': cfg['networks']['dataset_name'],
@@ -1261,17 +1271,13 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
                         'size_bin': label,
                         'K': -1,
                         'split_seeds': seeds,
-                        'split_ratio':ratio_split,
+                        'split_ratio': ratio_split,
                         'score_methods': cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods'],
                         'model': model_name,
                         'method': method,
                         'fold': fold_idx,
-                        'ratios_mean': rec['ratio_mean'],
-                        'ratios_std': rec['ratio_std'],
-                        'fold_total_correct': rec['total_correct'],
-                        'fold_total_missing': rec['total_missing'],
-                        'fold_micro_ratio': rec['micro_ratio'],
                         'level': 'per_fold',
+                        **flat,
                     })
     # ---- save CSV ----
     experiment_type = cfg['experiments']['experiment_type']
@@ -1298,5 +1304,643 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
 
     return results_by_bin
 
+
+from itertools import combinations
+from itertools import combinations as it_combinations
+
+from math import comb
+from statistics import median
+from typing import Dict, Any, Iterable, Tuple
+from math import comb
+
+
+
+
+def ratios_correct_over_theoretical(
+    hyperwalk_guesses,
+    Eo,
+    max_exact_combinations=10_000,  # K: per-trial cap of existing alternatives to count
+):
+    """
+    Aggregate correctness and split results into:
+      - novel: trials where (P ∪ C) is NOT a subset of any eo in Eo
+      - seen:  trials where (P ∪ C) IS a subset of at least one eo in Eo
+        For seen trials, count up to K alternative edges that ACTUALLY EXIST in Eo
+        and have the form P ∪ others with |others|=|C|, excluding the self edge.
+        Among those alternatives, split into:
+          - with_overlap: (others ∩ C) ≠ ∅
+          - no_overlap : (others ∩ C) = ∅
+    """
+    # Normalize Eo into convenient structures
+    Eo_sets = [set(e) for e in Eo]
+    print('Eo_sets',Eo_sets)
+    # Global accumulators
+    overall_correct = 0
+    overall_theomax = 0
+    overall_trials  = 0
+
+    buckets = {
+        'novel':        {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen':         {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_unique':  {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_crowded': {
+            'correct': 0, 'theomax': 0, 'n': 0,
+            # existing (≤ K) alternative statistics
+            'alt_sum_sampled_K': 0,
+            'alt_sum_nooverlap_K': 0,
+            'alt_sum_overlap_K': 0,
+            'n_crowded_sampled_K': 0,
+        },
+    }
+
+    for trials in hyperwalk_guesses.values():
+        for tr in trials:
+            P = set(tr.get('preserved', ()))
+            C = set(tr.get('correct', ()))
+            T = set(tr.get('target_missing', ()))
+
+            combined = P | C
+            k = len(C)
+
+            theo = len(T)
+            corr = len(C)
+
+            # Update overall tallies
+            overall_correct += corr
+            overall_theomax += theo
+            overall_trials  += 1
+
+            # Seen vs novel — by (P ∪ C) ⊆ eo
+            is_seen = any(combined.issubset(eo) for eo in Eo_sets)
+
+            if is_seen:
+                # Always contribute to 'seen'
+                buckets['seen']['correct'] += corr
+                buckets['seen']['theomax'] += theo
+                buckets['seen']['n']       += 1
+
+                # If k == 0, there can be no alternatives beyond itself
+                if k == 0:
+                    buckets['seen_unique']['correct'] += corr
+                    buckets['seen_unique']['theomax'] += theo
+                    buckets['seen_unique']['n']       += 1
+                    continue
+
+                # EXISTING alternatives in Eo:
+                # any edge e ∈ Eo such that P ⊆ e and |e| == |P| + k,
+                # excluding the self edge (if present).
+                target_size = len(P) + k
+                combined_fs = frozenset(combined)
+
+                alt_total_K = 0
+                alt_nooverlap_K = 0
+                alt_overlap_K = 0
+
+                for e in Eo_sets:
+                    if alt_total_K >= max_exact_combinations:
+                        break
+                    if len(e) != target_size:
+                        continue
+                    if not P.issubset(e):
+                        continue
+                    if frozenset(e) == combined_fs:
+                        continue  # exclude the self edge
+
+                    # 'others' are exactly the k nodes beyond P in that edge
+                    others = e - P  # size k by construction
+
+                    # Categorize by overlap against guessed C (P is inherent)
+                    if others & C:
+                        alt_overlap_K += 1
+                    else:
+                        alt_nooverlap_K += 1
+
+                    alt_total_K += 1
+
+                if alt_total_K > 0:
+                    sc = buckets['seen_crowded']
+                    sc['correct']  += corr
+                    sc['theomax']  += theo
+                    sc['n']        += 1
+
+                    sc['alt_sum_sampled_K']   += alt_total_K
+                    sc['alt_sum_nooverlap_K'] += alt_nooverlap_K
+                    sc['alt_sum_overlap_K']   += alt_overlap_K
+                    sc['n_crowded_sampled_K'] += 1
+                else:
+                    su = buckets['seen_unique']
+                    su['correct']   += corr
+                    su['theomax']   += theo
+                    su['n']         += 1
+
+            else:
+                print('combined novel',combined)
+
+                # Novel bucket
+                nv = buckets['novel']
+                nv['correct'] += corr
+                nv['theomax'] += theo
+                nv['n']       += 1
+
+    # --------------------------
+    # Consistency checks
+    # --------------------------
+    # seen ≡ seen_unique + seen_crowded (for counts, theomax, n)
+    seen_corr_check = buckets['seen_unique']['correct'] + buckets['seen_crowded']['correct']
+    seen_theo_check = buckets['seen_unique']['theomax'] + buckets['seen_crowded']['theomax']
+    seen_n_check    = buckets['seen_unique']['n']       + buckets['seen_crowded']['n']
+    if (seen_corr_check != buckets['seen']['correct'] or
+        seen_theo_check != buckets['seen']['theomax'] or
+        seen_n_check    != buckets['seen']['n']):
+        raise ValueError(
+            "[consistency] seen != seen_unique + seen_crowded:\n"
+            f"  seen.correct={buckets['seen']['correct']} vs {seen_corr_check}\n"
+            f"  seen.theomax={buckets['seen']['theomax']} vs {seen_theo_check}\n"
+            f"  seen.n={buckets['seen']['n']} vs {seen_n_check}"
+        )
+
+    # overall ≡ seen + novel (for counts, theomax, n)
+    tot_corr_check = buckets['seen']['correct'] + buckets['novel']['correct']
+    tot_theo_check = buckets['seen']['theomax'] + buckets['novel']['theomax']
+    tot_n_check    = buckets['seen']['n']       + buckets['novel']['n']
+    if (overall_correct != tot_corr_check or
+        overall_theomax != tot_theo_check or
+        overall_trials  != tot_n_check):
+        raise ValueError(
+            "[consistency] overall != seen + novel:\n"
+            f"  overall.correct={overall_correct} vs {tot_corr_check}\n"
+            f"  overall.theomax={overall_theomax} vs {tot_theo_check}\n"
+            f"  overall.n_trials={overall_trials} vs {tot_n_check}"
+        )
+
+    # --------------------------
+    # Pack result
+    # --------------------------
+    def pack(correct, theo, n, extra=None):
+        out = {
+            'correct': int(correct),
+            'theoretical_max': int(theo),
+            'ratio': (correct / theo) if theo else 0.0,
+            'n_trials': int(n),
+        }
+        if extra: out.update(extra)
+        return out
+
+    sc = buckets['seen_crowded']
+    crowded_extra = {
+        'avg_alternatives_sampled_K':
+            (sc['alt_sum_sampled_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alternatives_sampled_K': int(sc['alt_sum_sampled_K']),
+
+        'avg_alt_nooverlap_K':
+            (sc['alt_sum_nooverlap_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alt_nooverlap_K': int(sc['alt_sum_nooverlap_K']),
+
+        'avg_alt_overlap_K':
+            (sc['alt_sum_overlap_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alt_overlap_K': int(sc['alt_sum_overlap_K']),
+
+        'n_crowded_sampled_K': int(sc['n_crowded_sampled_K']),
+    }
+
+    return {
+        'overall': pack(overall_correct, overall_theomax, overall_trials),
+        'by_seen': {
+            'novel': pack(buckets['novel']['correct'], buckets['novel']['theomax'], buckets['novel']['n']),
+            'seen':  pack(buckets['seen']['correct'],  buckets['seen']['theomax'],  buckets['seen']['n']),
+            'seen_unique':  pack(buckets['seen_unique']['correct'], buckets['seen_unique']['theomax'], buckets['seen_unique']['n']),
+            'seen_crowded': pack(sc['correct'], sc['theomax'], sc['n'], extra=crowded_extra),
+        }
+    }
+
+def ratios_correct_over_theoretical_old(
+    hyperwalk_guesses,
+    Eo,
+    max_exact_combinations=10_000,  # K: per-trial cap of unique alternatives to collect
+):
+    """
+    Alternative counting with per-trial cap K (no full enumeration).
+    For each trial (P=preserved, C=correct, k=|C|):
+
+      - seen:        (P ∪ C) ⊆ some Eo edge?
+      - alternatives: for every eo with P ⊆ eo, form A_eo = { P ∪ combo | combo ⊂ (eo\P), |combo|=k }
+                      iterate across pools and collect up to K DISTINCT alternatives (deduplicated).
+                      exclude the exact trial set (P ∪ C).
+
+      - Among the collected alternatives, record:
+          * alt_no_overlap_K: count with (combo ∩ C) = ∅
+          * alt_with_overlap_K: count with (combo ∩ C) ≠ ∅
+        (Overlap is measured **against C** only; overlap with P is inherent.)
+
+      - crowded iff seen and (#collected alternatives) > 0
+
+    Returns
+    -------
+    dict with the usual overall/by_seen structure plus, in 'seen_crowded':
+      - avg_alternatives_sampled_K, sum_alternatives_sampled_K
+      - avg_alt_nooverlap_K,      sum_alt_nooverlap_K
+      - avg_alt_overlap_K,        sum_alt_overlap_K
+      - n_crowded_sampled_K
+    """
+    Eo_sets = [set(e) for e in Eo]
+
+    # Global accumulators
+    overall_correct = 0
+    overall_theomax = 0
+    overall_trials  = 0
+
+    buckets = {
+        'novel':        {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen':         {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_unique':  {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_crowded': {
+            'correct': 0, 'theomax': 0, 'n': 0,
+            # sampled (≤ K) alternative statistics
+            'alt_sum_sampled_K': 0,
+            'alt_sum_nooverlap_K': 0,
+            'alt_sum_overlap_K': 0,
+            'n_crowded_sampled_K': 0,
+        },
+    }
+
+    for trials in hyperwalk_guesses.values():
+        for tr in trials:
+            P = set(tr.get('preserved', ()))
+            C = set(tr.get('correct', ()))
+            T = set(tr.get('target_missing', ()))
+            combined = P | C
+            k = len(C)
+
+            theo = len(T)
+            corr = len(C)
+
+            # Seen vs novel
+            is_seen = any(combined.issubset(eo) for eo in Eo_sets)
+
+            # Sample up to K distinct alternatives only for seen & k>0
+            alt_total_K = 0
+            alt_nooverlap_K = 0
+            alt_overlap_K = 0
+
+            if is_seen and k > 0:
+                candidate_eos = [eo for eo in Eo_sets if P.issubset(eo)]
+                pools = [eo - P for eo in candidate_eos]
+
+                collected = set()                  # distinct alternatives (frozensets)
+                combined_fs = frozenset(combined)  # to skip the self set
+
+                # Deterministic order for reproducibility
+                pools_sorted = [tuple(sorted(pool)) for pool in pools]
+
+                # Iterate until we gather K distinct alternatives (excluding the self)
+                for pool_tuple in pools_sorted:
+                    if alt_total_K >= max_exact_combinations:
+                        break
+                    n = len(pool_tuple)
+                    if n < k:
+                        continue
+
+                    for combo in it_combinations(pool_tuple, k):
+                        if alt_total_K >= max_exact_combinations:
+                            break
+                        alt_fs = frozenset(P.union(combo))
+                        if alt_fs == combined_fs:
+                            continue  # exclude the trial itself
+                        if alt_fs in collected:
+                            continue  # de-duplicate across pools
+
+                        # categorize overlap w.r.t. guessed nodes C (ignore P)
+                        combo_set = set(combo)
+                        has_overlap = bool(combo_set & C)
+
+                        collected.add(alt_fs)
+                        alt_total_K += 1
+                        if has_overlap:
+                            alt_overlap_K += 1
+                        else:
+                            alt_nooverlap_K += 1
+
+                        if alt_total_K >= max_exact_combinations:
+                            break
+
+            # Update overall
+            overall_correct += corr
+            overall_theomax += theo
+            overall_trials  += 1
+
+            # Buckets
+            if is_seen:
+                buckets['seen']['correct']   += corr
+                buckets['seen']['theomax']   += theo
+                buckets['seen']['n']         += 1
+
+                if alt_total_K > 0:
+                    sc = buckets['seen_crowded']
+                    sc['correct']  += corr
+                    sc['theomax']  += theo
+                    sc['n']        += 1
+
+                    sc['alt_sum_sampled_K']   += alt_total_K
+                    sc['alt_sum_nooverlap_K'] += alt_nooverlap_K
+                    sc['alt_sum_overlap_K']   += alt_overlap_K
+                    sc['n_crowded_sampled_K'] += 1
+                else:
+                    if k > 0:  # exclude cases with no correct guess
+                        buckets['seen_unique']['correct'] += corr
+                        buckets['seen_unique']['theomax'] += theo
+                        buckets['seen_unique']['n']       += 1
+            else:
+                buckets['novel']['correct'] += corr
+                buckets['novel']['theomax'] += theo
+                buckets['novel']['n']       += 1
+
+    def pack(correct, theo, n, extra=None):
+        out = {
+            'correct': int(correct),
+            'theoretical_max': int(theo),
+            'ratio': (correct / theo) if theo else 0.0,
+            'n_trials': int(n),
+        }
+        if extra: out.update(extra)
+        return out
+
+    sc = buckets['seen_crowded']
+    crowded_extra = {
+        'avg_alternatives_sampled_K':
+            (sc['alt_sum_sampled_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alternatives_sampled_K': int(sc['alt_sum_sampled_K']),
+
+        'avg_alt_nooverlap_K':
+            (sc['alt_sum_nooverlap_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alt_nooverlap_K': int(sc['alt_sum_nooverlap_K']),
+
+        'avg_alt_overlap_K':
+            (sc['alt_sum_overlap_K'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alt_overlap_K': int(sc['alt_sum_overlap_K']),
+
+        'n_crowded_sampled_K': int(sc['n_crowded_sampled_K']),
+    }
+
+    return {
+        'overall': pack(overall_correct, overall_theomax, overall_trials),
+        'by_seen': {
+            'novel': pack(buckets['novel']['correct'], buckets['novel']['theomax'], buckets['novel']['n']),
+            'seen':  pack(buckets['seen']['correct'],  buckets['seen']['theomax'],  buckets['seen']['n']),
+            'seen_unique':  pack(buckets['seen_unique']['correct'], buckets['seen_unique']['theomax'], buckets['seen_unique']['n']),
+            'seen_crowded': pack(sc['correct'], sc['theomax'], sc['n'], extra=crowded_extra),
+        }
+    }
+
+def ratios_correct_over_theoretical_old(
+    hyperwalk_guesses,
+    Eo,
+    max_exact_combinations=10000,  # set to an int to hard-stop if enumeration would exceed this
+):
+    """
+    EXACT alternative counting (no bounds, no estimates).
+
+    For each trial (P=preserved, C=correct, k=|C|):
+      - seen: (P ∪ C) ⊆ some Eo edge?
+      - exact alternatives:
+          seen_sets = ⋃_{eo: P⊆eo} { P ∪ combo | combo ⊂ (eo \ P), |combo| = k }
+          alt_exact = |seen_sets| - 1{(P∪C) ∈ seen_sets}
+      - crowded iff seen and alt_exact > 0
+
+    If max_exact_combinations is not None and the *total* number of combinations
+    to enumerate for a trial exceeds it, a ValueError is raised (to prevent blowups).
+
+    Returns
+    -------
+    dict
+      {
+        'overall': {'correct', 'theoretical_max', 'ratio', 'n_trials'},
+        'by_seen': {
+          'novel': {...},
+          'seen':  {...},
+          'seen_unique':  {...},
+          'seen_crowded': {
+             'correct','theoretical_max','ratio','n_trials',
+             'avg_alternatives_exact': float,
+             'sum_alternatives_exact': int,
+             'n_crowded_exact': int
+          }
+        }
+      }
+    """
+    Eo_sets = [set(e) for e in Eo]
+
+    # Global accumulators
+    overall_correct = 0
+    overall_theomax = 0
+    overall_trials  = 0
+
+    buckets = {
+        'novel':        {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen':         {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_unique':  {'correct': 0, 'theomax': 0, 'n': 0},
+        'seen_crowded': {'correct': 0, 'theomax': 0, 'n': 0, 'alt_sum_exact': 0},
+    }
+
+    for trials in hyperwalk_guesses.values():
+        for tr in trials:
+            P = set(tr.get('preserved', ()))
+            C = set(tr.get('correct', ()))
+            T = set(tr.get('target_missing', ()))
+            combined = P | C
+            k = len(C)
+
+            theo = len(T)
+            corr = len(C)
+
+            # Seen vs novel
+            is_seen = any(combined.issubset(eo) for eo in Eo_sets)
+
+            # Exact alternatives
+            alt_exact = 0
+            if k > 0:
+                candidate_eos = [eo for eo in Eo_sets if P.issubset(eo)]
+                pools = [eo - P for eo in candidate_eos]
+
+
+                combination_counter = 0
+                # enumerate & deduplicate
+                seen_sets = set()
+                for pool in pools:
+                    if combination_counter <= max_exact_combinations:
+                        n = len(pool)
+                        if n >= k:
+                            pool_tuple = tuple(pool)
+                            for combo in it_combinations(pool_tuple, k):
+                                seen_sets.add(frozenset(P.union(combo)))
+                                combination_counter += 1
+
+                # exclude the trial's own set
+                if frozenset(combined) in seen_sets:
+                    alt_exact = len(seen_sets) - 1
+                else:
+                    alt_exact = len(seen_sets)
+            # else k == 0 → no alternatives after excluding itself
+
+            # Update overall
+            overall_correct += corr
+            overall_theomax += theo
+            overall_trials  += 1
+
+            # Buckets
+            if is_seen:
+                buckets['seen']['correct']   += corr
+                buckets['seen']['theomax']   += theo
+                buckets['seen']['n']         += 1
+
+                if alt_exact > 0:
+                    buckets['seen_crowded']['correct']      += corr
+                    buckets['seen_crowded']['theomax']      += theo
+                    buckets['seen_crowded']['n']            += 1
+                    buckets['seen_crowded']['alt_sum_exact'] += alt_exact
+                else:
+                    if k>0: # Exlude the case where there are no correct guess
+                        buckets['seen_unique']['correct'] += corr
+                        buckets['seen_unique']['theomax'] += theo
+                        buckets['seen_unique']['n']       += 1
+            else:
+                buckets['novel']['correct'] += corr
+                buckets['novel']['theomax'] += theo
+                buckets['novel']['n']       += 1
+
+    def pack(correct, theo, n, extra=None):
+        out = {
+            'correct': int(correct),
+            'theoretical_max': int(theo),
+            'ratio': (correct / theo) if theo else 0.0,
+            'n_trials': int(n),
+        }
+        if extra: out.update(extra)
+        return out
+
+    sc = buckets['seen_crowded']
+    crowded_extra = {
+        'avg_alternatives_exact': (sc['alt_sum_exact'] / sc['n']) if sc['n'] > 0 else 0.0,
+        'sum_alternatives_exact': int(sc['alt_sum_exact']),
+        'n_crowded_exact': int(sc['n']),
+    }
+
+    return {
+        'overall': pack(overall_correct, overall_theomax, overall_trials),
+        'by_seen': {
+            'novel': pack(buckets['novel']['correct'], buckets['novel']['theomax'], buckets['novel']['n']),
+            'seen':  pack(buckets['seen']['correct'],  buckets['seen']['theomax'],  buckets['seen']['n']),
+            'seen_unique':  pack(buckets['seen_unique']['correct'], buckets['seen_unique']['theomax'], buckets['seen_unique']['n']),
+            'seen_crowded': pack(sc['correct'], sc['theomax'], sc['n'], extra=crowded_extra),
+        }
+    }
+
+
+
+def _flatten_entry(rec):
+    """Return a flat dict with key metrics from merged summary (incl. exact + K-sampled alts)."""
+    over = rec.get('overall', {}) or {}
+    by   = rec.get('by_seen', {}) or {}
+    sc   = by.get('seen_crowded', {}) or {}
+
+    # Sums for K-sampled alternatives
+    sum_sampled_K = int(sc.get('sum_alternatives_sampled_K', 0))
+    sum_no_K      = int(sc.get('sum_alt_nooverlap_K', 0))
+    sum_ov_K      = int(sc.get('sum_alt_overlap_K', 0))
+
+    # Shares among K-sampled (derived)
+    share_no_K = (sum_no_K / sum_sampled_K) if sum_sampled_K else 0.0
+    share_ov_K = (sum_ov_K / sum_sampled_K) if sum_sampled_K else 0.0
+
+    flat = {
+        # ===== overall =====
+        'overall_ratio': over.get('ratio', 0.0),
+        'overall_correct': int(over.get('correct', 0)),
+        'overall_theoretical_max': int(over.get('theoretical_max', 0)),
+        'overall_n_trials': int(over.get('n_trials', rec.get('num_trials', 0))),
+
+        # ===== by_seen: novel =====
+        'novel_ratio': by.get('novel', {}).get('ratio', 0.0),
+        'novel_correct': int(by.get('novel', {}).get('correct', 0)),
+        'novel_theoretical_max': int(by.get('novel', {}).get('theoretical_max', 0)),
+        'novel_n_trials': int(by.get('novel', {}).get('n_trials', 0)),
+
+        # ===== by_seen: seen (all seen) =====
+        'seen_ratio': by.get('seen', {}).get('ratio', 0.0),
+        'seen_correct': int(by.get('seen', {}).get('correct', 0)),
+        'seen_theoretical_max': int(by.get('seen', {}).get('theoretical_max', 0)),
+        'seen_n_trials': int(by.get('seen', {}).get('n_trials', 0)),
+
+        # ===== by_seen: seen_unique =====
+        'seen_unique_ratio': by.get('seen_unique', {}).get('ratio', 0.0),
+        'seen_unique_correct': int(by.get('seen_unique', {}).get('correct', 0)),
+        'seen_unique_theoretical_max': int(by.get('seen_unique', {}).get('theoretical_max', 0)),
+        'seen_unique_n_trials': int(by.get('seen_unique', {}).get('n_trials', 0)),
+
+        # ===== by_seen: seen_crowded =====
+        'seen_crowded_ratio': sc.get('ratio', 0.0),
+        'seen_crowded_correct': int(sc.get('correct', 0)),
+        'seen_crowded_theoretical_max': int(sc.get('theoretical_max', 0)),
+        'seen_crowded_n_trials': int(sc.get('n_trials', 0)),
+
+        # --- exact alternatives (if present) ---
+        'seen_crowded_avg_alternatives_exact': sc.get('avg_alternatives_exact', 0.0),
+        'seen_crowded_sum_alternatives_exact': int(sc.get('sum_alternatives_exact', 0)),
+        'seen_crowded_n_crowded_exact': int(sc.get('n_crowded_exact', 0)),
+
+        # --- K-sampled alternatives (new) ---
+        'seen_crowded_avg_alternatives_sampled_K': sc.get('avg_alternatives_sampled_K', 0.0),
+        'seen_crowded_sum_alternatives_sampled_K': sum_sampled_K,
+        'seen_crowded_avg_alt_nooverlap_K': sc.get('avg_alt_nooverlap_K', 0.0),
+        'seen_crowded_sum_alt_nooverlap_K': sum_no_K,
+        'seen_crowded_avg_alt_overlap_K': sc.get('avg_alt_overlap_K', 0.0),
+        'seen_crowded_sum_alt_overlap_K': sum_ov_K,
+        'seen_crowded_n_crowded_sampled_K': int(sc.get('n_crowded_sampled_K', 0)),
+
+        # --- Derived shares among sampled K (new) ---
+        'seen_crowded_share_alt_nooverlap_K': share_no_K,
+        'seen_crowded_share_alt_overlap_K':   share_ov_K,
+    }
+    return flat
+
+def _flatten_entry_old(rec):
+    """Return a flat dict with key metrics from merged summary (incl. exact alts)."""
+    over = rec['overall']
+    by   = rec['by_seen']
+    sc   = by.get('seen_crowded', {}) or {}
+
+    flat = {
+        # overall
+        'overall_ratio': over.get('ratio', 0.0),
+        'overall_correct': over.get('correct', 0),
+        'overall_theoretical_max': over.get('theoretical_max', 0),
+        'overall_n_trials': over.get('n_trials', rec.get('num_trials', 0)),
+
+        # by_seen buckets (ratios + counts)
+        'novel_ratio': by.get('novel', {}).get('ratio', 0.0),
+        'novel_correct': by.get('novel', {}).get('correct', 0),
+        'novel_theoretical_max': by.get('novel', {}).get('theoretical_max', 0),
+        'novel_n_trials': by.get('novel', {}).get('n_trials', 0),
+
+        'seen_ratio': by.get('seen', {}).get('ratio', 0.0),
+        'seen_correct': by.get('seen', {}).get('correct', 0),
+        'seen_theoretical_max': by.get('seen', {}).get('theoretical_max', 0),
+        'seen_n_trials': by.get('seen', {}).get('n_trials', 0),
+
+        'seen_unique_ratio': by.get('seen_unique', {}).get('ratio', 0.0),
+        'seen_unique_correct': by.get('seen_unique', {}).get('correct', 0),
+        'seen_unique_theoretical_max': by.get('seen_unique', {}).get('theoretical_max', 0),
+        'seen_unique_n_trials': by.get('seen_unique', {}).get('n_trials', 0),
+
+        'seen_crowded_ratio': sc.get('ratio', 0.0),
+        'seen_crowded_correct': sc.get('correct', 0),
+        'seen_crowded_theoretical_max': sc.get('theoretical_max', 0),
+        'seen_crowded_n_trials': sc.get('n_trials', 0),
+
+        # exact alternatives (crowded only)
+        'seen_crowded_avg_alternatives_exact': sc.get('avg_alternatives_exact', 0.0),
+        'seen_crowded_sum_alternatives_exact': sc.get('sum_alternatives_exact', 0),
+        'seen_crowded_n_crowded_exact': sc.get('n_crowded_exact', 0),
+    }
+    return flat
 
 

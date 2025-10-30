@@ -968,6 +968,7 @@ def generalized_js_divergence(distributions, weights=None, base=2.0, eps=1e-12, 
         row_sums = P.sum(axis=1, keepdims=True)
         bad = (row_sums <= eps).squeeze()
         if np.any(bad):
+            print(f'warning: {np.sum(bad)} / {t} all-zero or invalid distributions replaced by uniform')
             P[bad] = 1.0 / K
             row_sums = P.sum(axis=1, keepdims=True)
         P = P / row_sums
@@ -1006,6 +1007,7 @@ def generalized_js_divergence(distributions, weights=None, base=2.0, eps=1e-12, 
         return float(np.clip(gjs, 0.0, max_js))
 
     except Exception:
+        print('warning: exception in generalized_js_divergence()')
         # Anything unexpected -> very low score, not an error
         return float(on_error_return)
 
@@ -2059,7 +2061,7 @@ def generate_connected_Em_Eo_split_from_H_old_old(H: xgi.Hypergraph, num_trials=
 
 
     return all_splits, isolated_nodes
-def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None):
+def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None, cfg=None):
     """
     Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
     and retaining the rest in Eo, ensuring Eo is fully connected.
@@ -2073,10 +2075,34 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
     Returns:
         all_splits (list of tuples): List of (Eo_edges, Em_edges) where each edge list contains node sets
     """
+    dataset = cfg['networks']['dataset_name']
 
-    edge_ids = list(H.edges)
     all_splits = []
     for k in range(num_trials):
+        print('k trial',k)
+        H_trial = H.copy()
+
+        #H_trial.remove_node(283, strong=True) #For fold 0 remove the node 283 and all edges containing it.          
+        
+        if dataset == 'email-eu':
+            if k == 9:
+                H_trial.remove_node(774,strong=True) #For fold 9 remove the node 789 and all edges containing it.
+            if k == 0: 
+                H_trial.remove_node(679, strong=True) #For fold 0 remove the node 635 and all edges containing it.
+            if k==1:
+                H_trial.remove_node(993, strong=True) #For fold 1, remove the node 993 and all edges containing it.
+        
+        elif dataset == 'senate-bills':
+            if k == 0:
+                H_trial.remove_node(66, strong=True) #For fold 0 remove the node 66 and all edges containing it.
+            if k in [1,2,3,4,9]:
+                H_trial.remove_node(283, strong=True) #For fold 0 remove the node 283 and all edges containing it.          
+                
+
+        
+        print(f"Loaded hypergraph with {len(H_trial.nodes)} nodes and {len(H_trial.edges)} hyperedges.")
+
+        edge_ids = list(H_trial.edges)
         seed = seeds[k]
         random.seed(seed)  # Set the seed for reproducibility
 
@@ -2084,13 +2110,15 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
         num_to_remove = int(len(edge_ids) * ratio)
         Em_ids = set(random.sample(edge_ids, num_to_remove))
 
+
         # Create Eo as a copy of H and remove Em
-        H_Eo = H.copy()
+        H_Eo = H_trial.copy()
         H_Eo.remove_edges_from(Em_ids)
         
         Em = [H.edges.members(e) for e in Em_ids]
         Eo = [H.edges.members(e) for e in H_Eo.edges]
         E = Em + Eo  # all edges
+        
 
         # --- NEW: check duplicates in E (order-invariant by member set) ---
         from collections import Counter
@@ -3273,10 +3301,11 @@ def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, nor
             else:
                 # Mixed-party: apply signed relative ratio
                 ratio = (dem_count - rep_count) / total
+                ratio_sign = np.sign(ratio)
                 for node, party in party_map.items():
                     idx = node_map.get(node)
-                    sign = +1 if party == 'Democrat' else -1
-                    R[edge_idx, idx] = 1 + sign * ratio
+                    sign_party = +1 if party == 'Democrat' else -1
+                    R[edge_idx, idx] = 1 + sign_party * ratio_sign * (1-np.abs(ratio))
                     if cfg.networks.EDVW_params.W_type == 'random_uniform':
                         W[idx,edge_idx] = np.random.uniform(0, 1)
                     elif cfg.networks.EDVW_params.W_type == 'uniform':
@@ -3313,7 +3342,7 @@ def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, nor
             if len(nonzero_rows) > 0:
                 R[nonzero_rows, node_idx] = 1 / len(nonzero_rows)
 
-    elif cfg.networks.dataset_name in ['US_Cables_Clean','US_Cables_UNCLASSIFIED','email-eu','email-enron']:
+    elif cfg.networks.dataset_name in ['US_Cables_Clean','US_Cables_Clean_Country','US_Cables_Clean_City','US_Cables_Clean_City_test','US_Cables_Clean_City_Ind','US_Cables_UNCLASSIFIED','email-eu','email-enron']:
         for i, hyperedge in enumerate(hyperedges):
             edge_idx = edge_map.get(frozenset(hyperedge), {})
             for entity in hyperedge:
@@ -3321,12 +3350,15 @@ def compute_R_W_EDVW(hyperedges, edge_role_mapping, node_map, edge_map, cfg, nor
                     continue
                 direction = edge_role_mapping[frozenset(hyperedge)].get(entity)
                 idx = node_map[entity]
-                if direction == ['From', 'To']:
-                    R[edge_idx, idx] = 1.5 
-                elif direction == ['From']:
-                    R[edge_idx, idx] = 2  # 2 
-                elif direction == ['To']:
-                    R[edge_idx, idx] = 1 # 1 
+                if cfg.networks.dataset_name != 'US_Cables_Clean_City_Ind':
+                    if direction == ['From', 'To']:
+                        R[edge_idx, idx] = 1.5 
+                    elif direction == ['From']:
+                        R[edge_idx, idx] = 2  # 2 
+                    elif direction == ['To']:
+                        R[edge_idx, idx] = 1 # 1 
+                else:
+                    R[edge_idx, idx] = 1
                 if cfg.networks.EDVW_params.W_type == 'random_uniform':
                     W[idx,edge_idx] = np.random.uniform(0, 1)
                 elif cfg.networks.EDVW_params.W_type == 'uniform':
@@ -3539,12 +3571,13 @@ def evaluate_scores_per_step_dict(scores_by_step, method, Em, cfg, experiment_ty
         sample_em = scores_em[em_indices]
         sample_ef = scores_ef[ef_indices]
 
-        auc_val = compute_sampled_auc(sample_em, sample_ef, n=num_auc_samples)
+        auc_val, n_samples = compute_sampled_auc(sample_em, sample_ef, n=num_auc_samples)
         precision_val = compute_precision_at_L(scores_em, scores_ef, L=L)
 
         results.append({
             "step": int(k),
             "method": method,
+            "n_samples": n_samples,
             "auc": float(auc_val),
             "precision": float(precision_val)
         })
@@ -3583,7 +3616,7 @@ def compute_sampled_auc(R1, R0, n=1000, seed=None):
             eq += 1
 
     auc = (gt + 0.5 * eq) / n
-    return auc
+    return auc, n
 
 def compute_precision_at_L(scores_em_classic, scores_ef_classic, L=100):
     """
@@ -3617,7 +3650,152 @@ def compute_precision_at_L(scores_em_classic, scores_ef_classic, L=100):
     precision = num_true_in_top_L / L
     return precision
 
+
+def aggregate_supra_results_over_trials_task_intruder(trial_supras):
+    """
+    Aggregate supra_results over multiple trials (folds).
+
+    Parameters
+    ----------
+    trial_supras : list of dict
+        Each element corresponds to a fold's supra_results dictionary.
+        Example structure (per fold):
+        {
+          'js_generalized': {
+              'steps': [...],
+              'clique': [...],
+              'hyper': [...],
+              'hyperwalk': [...]
+          }
+        }
+
+    Returns
+    -------
+    agg : dict
+        Per-fold scalar gaps, keyed by fold index:
+            {
+              fold_idx: {
+                'clique':    [ {'step': k, 'gap': val}, ... ],
+                'hyper':     [ {'step': k, 'gap': val}, ... ],
+                'hyperwalk': [ {'step': k, 'gap': val}, ... ],
+              },
+              ...
+            }
+    """
+    agg = {}
+
+    for fold_idx, supra_result in enumerate(trial_supras):
+        fold_data = {}
+        js_data = supra_result.get("js_generalized", {})
+        steps = js_data.get("steps", [])
+
+        for method in ["clique", "hyper", "hyperwalk"]:
+            values = js_data.get(method, [])
+            fold_data[method] = [
+                {"step": step, "gap": val}
+                for step, val in zip(steps, values)
+            ]
+
+        agg[fold_idx] = fold_data
+
+    return agg
+
+
 def aggregate_supra_results_over_trials(trial_supras):
+    """
+    Build *per-fold* summaries (one entry per element of `trial_supras`).
+
+    Parameters
+    ----------
+    trial_supras : list of dict
+        One item per fold (or trial). Each item has the structure:
+            { method: { model: [ {step, method, auc, precision}, ... ] } }
+
+    Returns
+    -------
+    agg_mean : dict
+        Per-fold stats, keyed by fold index:
+            {
+              fold_idx: {
+                method: {
+                  model: [
+                    { 'step': int,
+                      'method': str,
+                      'auc_mean': float,
+                      'auc_std': float,
+                      'precision_mean': float,
+                      'precision_std': float
+                    },
+                    ...
+                  ]
+                }, ...
+              }, ...
+            }
+        Notes:
+        - Steps are kept in ascending order per (fold, method, model).
+        - We compute mean/std over all records in the *same* fold for a given (step, method, model).
+    """
+    # stats_by_fold[fold][method][model][step] -> {'auc': [...], 'precision': [...]}
+    stats_by_fold = defaultdict(
+        lambda: defaultdict(
+            lambda: defaultdict(
+                lambda: defaultdict(lambda: {'auc': [], 'precision': [], 'n_samples': []})
+            )
+        )
+    )
+    steps_seen = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
+
+    # Fill accumulators fold-by-fold
+    for fold_idx, supra in enumerate(trial_supras):
+        if not isinstance(supra, dict):
+            continue
+        for method, model_dict in supra.items():
+            if not isinstance(model_dict, dict):
+                continue
+            for model, step_list in model_dict.items():
+                if not isinstance(step_list, (list, tuple)):
+                    continue
+                for rec in step_list:
+                    # Be robust to missing fields
+                    try:
+                        s = int(rec['step'])
+                        n_samples = int(rec['n_samples'])
+                        auc = float(rec.get('auc', np.nan))
+                        pre = float(rec.get('precision', np.nan))
+                    except Exception:
+                        continue
+                    # Accumulate
+                    stats_by_fold[fold_idx][method][model][s]['auc'].append(auc)
+                    stats_by_fold[fold_idx][method][model][s]['precision'].append(pre)
+                    stats_by_fold[fold_idx][method][model][s]['n_samples'].append(n_samples)
+                    steps_seen[fold_idx][method][model].add(s)
+
+
+    # Build output mirroring the requested per-fold structure
+    agg_mean = {}
+    for fold_idx, methods in stats_by_fold.items():
+        agg_mean[fold_idx] = {}
+        for method, model_map in methods.items():
+            agg_mean[fold_idx][method] = {}
+            for model, step_map in model_map.items():
+                ordered_steps = sorted(steps_seen[fold_idx][method][model])
+                out = []
+                for s in ordered_steps:
+                    auc_arr = np.array(step_map[s]['auc'], dtype=float)
+                    pre_arr = np.array(step_map[s]['precision'], dtype=float)
+                    out.append({
+                        'step': s,
+                        'method': method,
+                        'n_samples': n_samples,
+                        'auc_mean': float(np.nanmean(auc_arr)) if auc_arr.size else np.nan,
+                        'auc_std':  float(np.nanstd(auc_arr))  if auc_arr.size else np.nan,
+                        'precision_mean': float(np.nanmean(pre_arr)) if pre_arr.size else np.nan,
+                        'precision_std':  float(np.nanstd(pre_arr))  if pre_arr.size else np.nan,
+                    })
+                agg_mean[fold_idx][method][model] = out
+    return agg_mean
+
+def aggregate_supra_results_over_trials_old(trial_supras):
     """
     trial_supras: list of supra_results (one per trial), where each supra_results is:
         { method: { model: [ {step, method, auc, precision}, ... ] } }
@@ -3661,7 +3839,7 @@ def aggregate_supra_results_over_trials(trial_supras):
             agg_mean[method][model] = out
     return agg_mean
 
-def aggregate_supra_results_per_fold(trial_supras):
+def aggregate_supra_results_per_fold_old(trial_supras):
     """
     Returns
     -------
@@ -3721,6 +3899,253 @@ def aggregate_supra_results_per_fold(trial_supras):
                     'micro_ratio': float(tot_c / tot_m) if tot_m > 0 else 0.0,
                     'ratios': ratios,
                 }
+
+    return fold_agg
+def _merge_bucket(b1, b2, *, is_seen_crowded: bool = False):
+    """Sum counts and recompute ratio; optionally carry exact-alternative stats."""
+    if not b1: 
+        return dict(b2) if b2 else {}
+    if not b2: 
+        return dict(b1)
+
+    out = {
+        'correct': int(b1.get('correct', 0) + b2.get('correct', 0)),
+        'theoretical_max': int(b1.get('theoretical_max', 0) + b2.get('theoretical_max', 0)),
+        'n_trials': int(b1.get('n_trials', 0) + b2.get('n_trials', 0)),
+    }
+    theo = out['theoretical_max']
+    out['ratio'] = (out['correct'] / theo) if theo else 0.0
+
+    if is_seen_crowded:
+        # carry exact alternatives stats if present
+        sum_alt = int(b1.get('sum_alternatives_exact', 0)) + int(b2.get('sum_alternatives_exact', 0))
+        n_crowd = int(b1.get('n_crowded_exact', 0)) + int(b2.get('n_crowded_exact', 0))
+        out['sum_alternatives_exact'] = sum_alt
+        out['n_crowded_exact'] = n_crowd
+        out['avg_alternatives_exact'] = (sum_alt / n_crowd) if n_crowd > 0 else 0.0
+
+    return out
+
+
+def _merge_summary_dicts(s1, s2):
+    """
+    Merge two summary dicts:
+      {
+        'overall': {...},
+        'by_seen': {
+            'novel': {...}, 'seen': {...},
+            'seen_unique': {...}, 'seen_crowded': {...}
+        }
+      }
+    """
+    if not s1:
+        return dict(s2) if s2 else {}
+    if not s2:
+        return dict(s1)
+
+    out = {'overall': {}, 'by_seen': {}}
+    out['overall'] = _merge_bucket(s1.get('overall', {}), s2.get('overall', {}))
+
+    by1, by2 = s1.get('by_seen', {}), s2.get('by_seen', {})
+    for key in ('novel', 'seen', 'seen_unique'):
+        out['by_seen'][key] = _merge_bucket(by1.get(key, {}), by2.get(key, {}))
+    # special handling for seen_crowded to keep exact-alt metrics
+    out['by_seen']['seen_crowded'] = _merge_bucket(
+        by1.get('seen_crowded', {}), by2.get('seen_crowded', {}), is_seen_crowded=True
+    )
+
+    return out
+def aggregate_supra_results_per_fold(trial_supras):
+    """
+    Reduce trial-level supra_results into per-fold summaries with:
+      - overall:   correct, theoretical_max, ratio
+      - by_seen:   per-bucket correct, theoretical_max only
+      - seen_crowded: keep all 'sum_*' and 'n_crowded_*' fields and recompute avg_* over
+                      the number of seen_crowded trials (internal counter).
+    """
+    def _ensure_model_slot(store, method, model):
+        if method not in store:
+            store[method] = {}
+        if model not in store[method]:
+            store[method][model] = {
+                'overall': {'correct': 0, 'theoretical_max': 0, 'ratio': 0.0},
+                'by_seen': {
+                    'novel':       {'correct': 0, 'theoretical_max': 0},
+                    'seen':        {'correct': 0, 'theoretical_max': 0},
+                    'seen_unique': {'correct': 0, 'theoretical_max': 0},
+                    'seen_crowded':{
+                        'correct': 0, 'theoretical_max': 0,
+                        # sums that may be present; we create on demand below
+                        # 'sum_alternatives_sampled_K': 0,
+                        # 'sum_alt_nooverlap_K': 0,
+                        # 'sum_alt_overlap_K': 0,
+                        # 'sum_alternatives_exact': 0,
+                        # 'sum_alternatives_lb': 0,
+                        # 'sum_alternatives_ub': 0,
+                        # 'sum_alternatives_est': 0,
+                        # counts like 'n_crowded_sampled_K': 0,
+                    },
+                },
+                # internal counter to compute avg_* for seen_crowded
+                '_sc_n_trials': 0,
+            }
+        return store[method][model]
+
+    def _add_counts(dst_bucket, src_bucket):
+        """Sum only 'correct' and 'theoretical_max' from a bucket dict if present."""
+        if not src_bucket:
+            return
+        dst_bucket['correct']         += int(src_bucket.get('correct', 0))
+        dst_bucket['theoretical_max'] += int(src_bucket.get('theoretical_max', 0))
+
+    def _merge_seen_crowded(dst_sc, src_sc, model_slot):
+        """Merge seen_crowded bucket: counts + crowded extras."""
+        if not src_sc:
+            return
+        # core counts
+        _add_counts(dst_sc, src_sc)
+
+        # seen_crowded trial count for averaging (internal only)
+        model_slot['_sc_n_trials'] += int(src_sc.get('n_trials', 0))
+
+        # bring over all 'sum_*' and 'n_crowded_*' fields by summation
+        for k, v in src_sc.items():
+            if k.startswith('sum_') or k.startswith('n_crowded'):
+                if isinstance(v, (int, float)):
+                    dst_sc[k] = dst_sc.get(k, 0) + v
+
+        # (Ignore any incoming avg_*; we'll recompute at the end.)
+
+    fold_agg = {}
+
+    # ---- Merge loop ----
+    for fold_idx, supra in enumerate(trial_supras):
+        if fold_idx not in fold_agg:
+            fold_agg[fold_idx] = {}
+        if not isinstance(supra, dict):
+            continue
+
+        for method, models in supra.items():
+            if not isinstance(models, dict):
+                continue
+            for model_name, summary in models.items():
+                if not isinstance(summary, dict):
+                    continue
+
+                slot = _ensure_model_slot(fold_agg[fold_idx], method, model_name)
+
+                # overall
+                overall_src = summary.get('overall', {}) or {}
+                slot['overall']['correct']         += int(overall_src.get('correct', 0))
+                slot['overall']['theoretical_max'] += int(overall_src.get('theoretical_max', 0))
+                # ratio will be recomputed later
+
+                # by_seen buckets
+                by = summary.get('by_seen', {}) or {}
+
+                _add_counts(slot['by_seen']['novel'],       by.get('novel', {}))
+                _add_counts(slot['by_seen']['seen'],        by.get('seen', {}))
+                _add_counts(slot['by_seen']['seen_unique'], by.get('seen_unique', {}))
+
+                _merge_seen_crowded(slot['by_seen']['seen_crowded'], by.get('seen_crowded', {}), slot)
+
+    # ---- Finalize: recompute ratios & averages, drop internals ----
+    for fold_idx, methods in fold_agg.items():
+        for method, models in methods.items():
+            for model_name, slot in models.items():
+                # overall ratio
+                denom = slot['overall']['theoretical_max']
+                slot['overall']['ratio'] = (slot['overall']['correct'] / denom) if denom else 0.0
+
+                # seen_crowded averages from sums / number of seen_crowded trials
+                sc = slot['by_seen']['seen_crowded']
+                n_sc = slot.get('_sc_n_trials', 0)
+
+                # recompute any avg_* that corresponds to an existing sum_*
+                def _avg(sum_key, avg_key):
+                    if sum_key in sc:
+                        sc[avg_key] = (sc[sum_key] / n_sc) if n_sc > 0 else 0.0
+
+                _avg('sum_alternatives_sampled_K', 'avg_alternatives_sampled_K')
+                _avg('sum_alt_nooverlap_K',       'avg_alt_nooverlap_K')
+                _avg('sum_alt_overlap_K',         'avg_alt_overlap_K')
+                _avg('sum_alternatives_exact',    'avg_alternatives_exact')
+                _avg('sum_alternatives_lb',       'avg_alternatives_lb')
+                _avg('sum_alternatives_ub',       'avg_alternatives_ub')
+                _avg('sum_alternatives_est',      'avg_alternatives_est')
+
+                # remove internal counter from output
+                slot.pop('_sc_n_trials', None)
+
+    return fold_agg
+
+def aggregate_supra_results_per_fold_old(trial_supras):
+    """
+    Aggregates trial-level supra_results into per-fold summaries.
+
+    Input (per trial): supra_results = {
+        <method>: {
+            'hyperwalk'   : <summary dict>,
+            'EDVW_hyper'  : <summary dict>,
+            'EDVW_clique' : <summary dict>,
+            'random'      : <summary dict>,
+        }, ...
+    }
+
+    Output:
+      {
+        <fold_idx>: {
+          <method>: {
+            <model>: {
+              'overall': {...},              # merged counts/ratio
+              'by_seen': {                   # merged counts/ratios
+                  'novel': {...},
+                  'seen': {...},
+                  'seen_unique': {...},
+                  'seen_crowded': {...},     # incl. exact alternatives if provided
+              },
+              'num_trials': int              # number of trial entries merged
+            }
+          }
+        }
+      }
+    """
+    fold_agg = {}
+
+    for fold_idx, supra in enumerate(trial_supras):
+        fold_agg[fold_idx] = {}
+        if not isinstance(supra, dict):
+            continue
+
+        for method, models in supra.items():
+            if not isinstance(models, dict):
+                continue
+            fold_agg[fold_idx].setdefault(method, {})
+
+            for model_name, summary in models.items():
+                if not isinstance(summary, dict):
+                    continue
+                acc = fold_agg[fold_idx][method].get(model_name)
+                if acc is None:
+                    # initialize
+                    fold_agg[fold_idx][method][model_name] = {
+                        'overall': summary.get('overall', {}),
+                        'by_seen': {
+                            'novel': summary.get('by_seen', {}).get('novel', {}),
+                            'seen': summary.get('by_seen', {}).get('seen', {}),
+                            'seen_unique': summary.get('by_seen', {}).get('seen_unique', {}),
+                            'seen_crowded': summary.get('by_seen', {}).get('seen_crowded', {}),
+                        },
+                        'num_trials': 1
+                    }
+                else:
+                    merged = _merge_summary_dicts(
+                        {'overall': acc['overall'], 'by_seen': acc['by_seen']},
+                        summary
+                    )
+                    acc['overall'] = merged['overall']
+                    acc['by_seen'] = merged['by_seen']
+                    acc['num_trials'] += 1
 
     return fold_agg
 

@@ -393,7 +393,7 @@ def has_self_loop(P, tol=1e-10):
     --------
     bool : True if any P[i, i] > tol, False otherwise
     """
-    return np.any(np.diag(P) > tol)
+    return np.all(np.diag(P) > tol) # Error in original code: np.any
 
 
 
