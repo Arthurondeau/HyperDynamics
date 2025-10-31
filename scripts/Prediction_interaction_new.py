@@ -30,10 +30,13 @@ def main(cfg: DictConfig):
     if experiment_type == 'prediction_interactions_intervals':
     
         intervals = []
-        for low, high in cfg['experiments'][experiment_type]['params']['hyperedges_intervals']:
-            if isinstance(high, str) and high.lower() == 'inf':
-                high = float('inf')
-            intervals.append((low, high))
+        if cfg['experiments'][experiment_type]['params']['hyperedges_intervals'] is not None:
+            for low, high in cfg['experiments'][experiment_type]['params']['hyperedges_intervals']:
+                if isinstance(high, str) and high.lower() == 'inf':
+                    high = float('inf')
+                intervals.append((low, high))
+        else :
+            intervals = None
 
         run_hyperedge_prediction(
         H, edge_role_mapping, edge_ID_mapping, cfg,

@@ -1201,6 +1201,12 @@ def run_hyperedge_prediction(H, edge_role_mapping, edge_ID_mapping, cfg,
     results_by_bin = defaultdict(list)
     all_results = []
 
+
+    if size_bins is None or len(size_bins) == 0:
+        all_sizes_edges = [len(H.edges.members(e)) for e in H.edges]
+        size_bins = [(size,size) for size in np.unique(all_sizes_edges).tolist()]
+
+    
     for bin_idx, size_range in enumerate(size_bins):
         label = f"{int(size_range[0])}–{int(size_range[1])}" if size_range[1] != float('inf') else f"{int(size_range[0])}–∞"
         print(f"\n### Size bin: {label}")
