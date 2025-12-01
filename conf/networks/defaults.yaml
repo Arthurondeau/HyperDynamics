@@ -1,5 +1,5 @@
-network_name: US_Cables_Clean_Country  #Type of hypergraph to instantiate
-dataset_name: US_Cables_Clean_Country #Name of the dataset to be used choose among the list [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City,  US_Cables_Clean_City_Ind, US_Cables_Clean_Ind US_Cables_Unclassified, WORLDREP, email-eu, email-enron,email-enron-core,co-authors-mag,email-eu,coauth-DBLP,email-enron,senate-bills,senate-committees]]
+network_name: email-eu #Type of hypergraph to instantiate
+dataset_name: email-eu  #Name of the dataset to be used choose among the list [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City,  US_Cables_Clean_City_Ind, US_Cables_Clean_Ind US_Cables_Unclassified, WORLDREP, email-eu, email-enron,email-enron-core,co-authors-mag,email-eu,coauth-DBLP,email-enron,senate-bills,senate-committees]]
 
 input_dir: ${hydra:runtime.cwd}/datasets/${networks.dataset_name} #Input directory for the generated hypergraph
 output_dir: ${hydra:runtime.cwd}/networks/${networks.dataset_name} #Output directory for the generated hypergraph
@@ -18,13 +18,13 @@ US_Cables_Clean:
 US_Cables_Clean_Ind:
   timespan: 2000-2012 #Time span of the dataset
 US_Cables_Clean_Country:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2006-2008 #Time span of the dataset
 US_Cables_Clean_City:
   timespan: 2000-2012 #Time span of the dataset
 US_Cables_Clean_City_test:
   timespan: 2005-2006 #Time span of the dataset
 US_Cables_Clean_City_Ind:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2006-2008 #Time span of the dataset
 RandomHyperGraph:
   _target_: src.utils.networks_dict.RandomHyperGraph
   n: 5  # Int, Number of nodes

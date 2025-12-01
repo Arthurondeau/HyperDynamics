@@ -9,68 +9,107 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 from scipy.sparse import isspmatrix_csr
 import os 
+import numpy as np
+import scipy.sparse as sp
+from numpy.linalg import norm
+from scipy.linalg import eig
 
-def compute_stationary_distribution(P, tol=1e-12,check_multiplicity=True):
-    """
-    Compute the stationary distribution of a transition matrix P.
-    This gives the limit of P^n as n approaches infinity.
-    
-    Parameters:
-    P: transition matrix (square, stochastic)
-    tol: tolerance for eigenvalue comparison
-    
-    Returns:
-    stationary: the stationary distribution (1D array)
-    limit_matrix: the limit matrix P^∞ (2D array with all rows = stationary)
-    """
+def is_row_stochastic(P, atol=1e-10):
+    P = np.asarray(P, dtype=float)
+    if (P < -atol).any():
+        return False
+    rowsum = P.sum(axis=1)
+    return np.allclose(rowsum, 1.0, atol=atol)
 
-    # Check if P is a sparse matrix and convert to dense if needed
+def compute_stationary_distribution(
+    P,
+    *,
+    method: str = "power",        # "power" (default) or "eig"
+    tol: float = 1e-10,
+    max_iter: int = 10000,
+    return_limit_matrix: bool = False,
+    assume_ergodic: bool = True, # set True only if you know irreducible & aperiodic
+    check_multiplicity: bool = True
+):
+    """
+    Compute a stationary distribution π for a row-stochastic transition matrix P.
+    If method="power": returns the limit of π_{k+1}=π_k P (when it exists).
+    If method="eig":   uses the left eigenvector for eigenvalue 1.
+
+    Returns
+    -------
+    pi : (n,) ndarray  stationary distribution (π >= 0, sum π = 1)
+    P_inf : (n,n) ndarray or None
+        If return_limit_matrix=True and assume_ergodic=True, returns a matrix
+        with all rows equal to π. Otherwise returns None.
+    """
+    # Make dense ndarray
     if sp.issparse(P):
-        P = P.todense()
+        P = P.toarray()
+    P = np.asarray(P, dtype=float)
 
-    # Ensure it's a NumPy array of floats
-    P = np.array(P, dtype=np.float64)
-
-    # Optional: safety checks
+    # Basic checks
     if not np.all(np.isfinite(P)):
         raise ValueError("Transition matrix P contains NaNs or Infs.")
-    
-    # Check if P is row stochastic
-    stochastic = is_row_stochastic(P)
-    if not stochastic:
-        raise ValueError("Transition matrix P is not row-stochastic. Each row must sum to 1.")
-    
+    if not is_row_stochastic(P, tol=tol):
+        raise ValueError("P must be row-stochastic (rows must sum to 1 and be nonnegative).")
+
     n = P.shape[0]
 
-    # Ensure P is square and stochastic
-    if not np.allclose(P.sum(axis=1), 1.0, atol=tol):
-        raise ValueError("P must be row-stochastic (rows must sum to 1)")
+    if method == "power":
+        # Power iteration on the left: π_{k+1} = π_k P
+        pi = np.full(n, 1.0 / n)
+        for _ in range(max_iter):
+            pi_next = pi @ P
+            if norm(pi_next - pi, 1) <= tol:
+                pi = pi_next
+                break
+            pi = pi_next
+        else:
+            raise RuntimeError("Power method did not converge; chain may be periodic or tolerance too tight.")
 
-    # Compute left eigenvectors (transpose P)
-    eigenvals, eigenvecs = eig(P.T)
+        # Clean numerical noise
+        pi = np.clip(pi, 0.0, None)
+        s = pi.sum()
+        if s <= 0:
+            raise RuntimeError("Computed stationary vector sums to zero.")
+        pi /= s
 
-    # Find all eigenvalues ≈ 1
-    close_to_one = np.abs(eigenvals - 1.0) < tol
-    num_close = np.sum(close_to_one)
+        P_inf = np.tile(pi, (n, 1)) if (return_limit_matrix and assume_ergodic) else None
+        return pi, P_inf
 
-    if num_close == 0:
-        raise ValueError("No eigenvalue close to 1 found. Stationary distribution undefined.")
-    elif check_multiplicity and num_close > 1:
-        raise ValueError(f"Multiple eigenvalues ≈ 1 found ({num_close}). Stationary distribution may not be unique.")
+    elif method == "eig":
+        # Left eigenvector for eigenvalue 1
+        vals, vecs = eig(P.T)  # columns of vecs are right eigenvectors of P^T
+        # eigenvalues close to 1
+        close = np.isclose(vals, 1.0, atol=tol)
+        num_close = int(close.sum())
+        if num_close == 0:
+            raise RuntimeError("No eigenvalue sufficiently close to 1 found.")
+        if check_multiplicity and num_close > 1:
+            raise RuntimeError(f"Multiple eigenvalues near 1 ({num_close}); stationary distribution may not be unique.")
 
-    # Use the eigenvector corresponding to eigenvalue ≈ 1
-    idx = np.argmin(np.abs(eigenvals - 1.0))
-    stationary = np.real(eigenvecs[:, idx])
+        idx = np.argmin(np.abs(vals - 1.0))
+        v = vecs[:, idx]
+        # remove complex phase; take real part if imag is tiny
+        if np.max(np.abs(v.imag)) > 1e-8:
+            raise RuntimeError("Eigenvector for λ=1 has significant imaginary part.")
+        pi = v.real
+        # fix sign/scale, clip tiny negatives, renormalize
+        min_pi = pi.min()
+        if min_pi < 0:
+            # treat small negative noise as zero
+            pi = np.where(pi < 0, 0.0, pi)
+        s = pi.sum()
+        if s <= 0:
+            raise RuntimeError("Eigenvector for λ=1 does not yield a valid probability vector.")
+        pi /= s
 
-    # Normalize to get a probability distribution
-    stationary = np.abs(stationary)
-    stationary /= np.sum(stationary)
+        P_inf = np.tile(pi, (n, 1)) if (return_limit_matrix and assume_ergodic) else None
+        return pi, P_inf
 
-    # Build limit matrix with each row = stationary distribution
-    limit_matrix = np.tile(stationary, (n, 1))
-
-    return stationary, limit_matrix
-
+    else:
+        raise ValueError("method must be 'power' or 'eig'")
 
 
 def check_detailed_balance(P, stationary, tol=1e-6):
@@ -393,7 +432,7 @@ def has_self_loop(P, tol=1e-10):
     --------
     bool : True if any P[i, i] > tol, False otherwise
     """
-    return np.all(np.diag(P) > tol) # Error in original code: np.any
+    return np.any(np.diag(P) > tol) # Error in original code: np.any
 
 
 
@@ -577,31 +616,98 @@ def summarize_convergence_steps_to_csv(steps_list, cfg=DictConfig):
 
     return summary
 
+def is_row_stochastic(
+    P,
+    tol: float = 1e-10,
+    allow_zero_rows: bool = False,
+    clip_tiny_negatives: bool = True,
+):
+    """
+    Robust check for row-stochastic matrices (dense or sparse).
 
-def is_row_stochastic(P, tol=1e-10):
+    Conditions:
+      - square
+      - all entries >= 0 (within tol if clip_tiny_negatives=True)
+      - each row sums to 1 within tol (rows allowed to be exactly zero if allow_zero_rows=True)
+
+    Returns
+    -------
+    ok : bool
+    info : dict
+        {
+          'shape': (n,n),
+          'negative_count': int,
+          'max_negative': float,
+          'zero_row_count': int,
+          'bad_sum_rows': np.ndarray,     # indices with |row_sum-1| > tol (excluding allowed zero rows)
+          'max_sum_deviation': float,     # max |row_sum-1| over bad rows
+          'row_sums_sample': np.ndarray,  # small sample of row sums (first 10) for quick inspection
+        }
     """
-    Check if a matrix is row-stochastic:
-    - All entries non-negative
-    - Square
-    - Each row sums to 1 within tolerance
-    Works for both dense and sparse matrices.
-    """
-    # Handle sparse matrix case
-    if sp.issparse(P):
-        # Check non-negativity
-        if P.min() < 0:
-            raise ValueError("Transition matrix P must be non-negative (all entries >= 0)")
-        # Convert row sums to dense vector
-        row_sums = np.array(P.sum(axis=1)).flatten()
+    # Ensure correct type
+    is_sparse = sp.issparse(P)
+    if is_sparse:
+        P = P.tocsr(copy=True)
+        n, m = P.shape
+        data = P.data
+        # Handle tiny negatives from numerical error
+        if clip_tiny_negatives:
+            mask = (data < 0) & (data > -tol)
+            if np.any(mask):
+                data[mask] = 0.0
+        # Count true negatives
+        neg_mask = data < 0
+        negative_count = int(np.count_nonzero(neg_mask))
+        max_negative = float(data[neg_mask].min()) if negative_count else 0.0
+        # Row sums without densifying
+        row_sums = np.array(P.sum(axis=1)).ravel()
     else:
-        P = np.array(P)
-        if np.any(P < 0):
-            raise ValueError("Transition matrix P must be non-negative (all entries >= 0)")
+        P = np.asarray(P, dtype=float)
+        n, m = P.shape
+        # Handle tiny negatives
+        if clip_tiny_negatives:
+            mask = (P < 0) & (P > -tol)
+            if np.any(mask):
+                P[mask] = 0.0
+        negative_count = int(np.count_nonzero(P < 0))
+        max_negative = float(P[P < 0].min()) if negative_count else 0.0
         row_sums = P.sum(axis=1)
 
-    # Check square
-    if P.shape[0] != P.shape[1]:
-        raise ValueError("Transition matrix P must be square")
+    info = {
+        'shape': (n, m),
+        'negative_count': negative_count,
+        'max_negative': max_negative,
+        'zero_row_count': int(np.count_nonzero(np.isclose(row_sums, 0.0, atol=tol))),
+        'bad_sum_rows': np.array([], dtype=int),
+        'max_sum_deviation': 0.0,
+        'row_sums_sample': row_sums[:10].copy(),
+    }
 
-    # Check if rows sum to 1
-    return np.all(np.abs(row_sums - 1) < tol)
+    # Square?
+    if n != m:
+        return False, {**info, 'reason': 'not_square'}
+
+    # Non-negativity
+    if negative_count > 0:
+        return False, {**info, 'reason': 'negative_entries'}
+
+    # Rows that must sum to 1
+    if allow_zero_rows:
+        check_mask = ~np.isclose(row_sums, 0.0, atol=tol)
+    else:
+        # zero rows are not allowed -> they will be flagged as bad via deviation from 1
+        check_mask = np.ones_like(row_sums, dtype=bool)
+
+    dev = np.abs(row_sums - 1.0)
+    bad = np.where(check_mask & (dev > tol))[0]
+    info['bad_sum_rows'] = bad
+    info['max_sum_deviation'] = float(dev[bad].max()) if bad.size else 0.0
+
+    if bad.size > 0:
+        return False, {**info, 'reason': 'row_sums_not_one'}
+
+    # If zero rows exist and not allowed, fail
+    if (not allow_zero_rows) and np.any(np.isclose(row_sums, 0.0, atol=tol)):
+        return False, {**info, 'reason': 'zero_rows_present'}
+
+    return True, {**info, 'reason': 'ok'}

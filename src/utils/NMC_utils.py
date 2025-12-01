@@ -9,12 +9,13 @@ def simulate_random_walks_hyperwalk(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
 ):
     """
-    Simulate the specified two-stage hypergraph random walk with 'sticky edge' restarts.
+    Simulate the two-stage EDVW non-Markovian walk with 'sticky edge' restarts.
 
-    Progress
-    --------
-    - If `progress=True`, shows a tqdm progress bar over total walks (|V| * N).
-    - Falls back silently (no bar) if tqdm is not available.
+    Fail-fast guarantees:
+      - Every vertex has ≥1 incident edge in W.
+      - Every edge has ≥2 effective vertices in R.
+      - On restart (or whenever we need a new edge), if no valid edge can be drawn
+        or the drawn edge is invalid, we RAISE with a clear error message.
     """
     # Optional tqdm import with graceful fallback
     if progress:
@@ -26,11 +27,8 @@ def simulate_random_walks_hyperwalk(
     else:
         def _tqdm(iterable=None, **kwargs):
             return iterable if iterable is not None else None
-    if seed is not None:
-        rng = np.random.default_rng(seed)
-    else:
-        rng = np.random.default_rng()
 
+    rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
 
     V, E = W.shape[0], W.shape[1]
     assert R.shape == (E, V), "Shape mismatch: R must be (|E|, |V|), W must be (|V|, |E|)."
@@ -41,12 +39,16 @@ def simulate_random_walks_hyperwalk(
 
     for v in range(V):
         edges_v = np.flatnonzero(W[v, :] > 0)  # edges containing v
-        incident_edges[v] = edges_v.tolist()
         if edges_v.size == 0:
-            raise ValueError(f"Vertex {v} has no incident edges in W. Ensure W is properly defined.")
+            raise ValueError(
+                f"[W invalid] Vertex {v} has no incident edges (row sum == 0). "
+                "Ensure W is constructed so every vertex participates in ≥1 edge."
+            )
+        incident_edges[v] = edges_v.tolist()
         weights = W[v, edges_v].astype(float)
         s = weights.sum()
         if s <= 0:
+            # Shouldn't happen if weights > 0, but guard anyway
             probs = np.full(edges_v.size, 1.0 / edges_v.size)
         else:
             probs = weights / s
@@ -58,65 +60,97 @@ def simulate_random_walks_hyperwalk(
 
     for e in range(E):
         verts_e = np.flatnonzero(R[e, :] > 0)
+        if verts_e.size < 2:
+            raise ValueError(
+                f"[R invalid] Edge {e} has < 2 incident vertices after weighting/filtering "
+                f"(found {verts_e.size}). Every edge must have at least 2 vertices."
+            )
         vertices_in_edge[e] = verts_e.tolist()
-        if verts_e.size == 0:
-            raise ValueError(f"Edge {e} has no incident vertices in R. Ensure R is properly defined.")
 
         gammas = R[e, verts_e].astype(float)
         s = gammas.sum()
         if s <= 0:
+            # Shouldn't happen if gammas > 0, but guard anyway
             probs = np.full(verts_e.size, 1.0 / verts_e.size)
         else:
             probs = gammas / s
         p_vertex_given_e[e] = probs.tolist()
 
-    # -------- Simulation helpers --------
+    # -------- Drawing helpers (raise if draw is impossible) --------
     def draw_edge_given_vertex(v):
         Ev = incident_edges[v]
         if not Ev:
-            return None
-        return rng.choice(Ev, p=p_edge_given_v[v])
+            # Precheck should have prevented this
+            raise RuntimeError(
+                f"[Draw error] Vertex {v} has no incident edges at draw time. "
+                "Check W construction and prechecks."
+            )
+        return int(rng.choice(Ev, p=p_edge_given_v[v]))
 
     def draw_vertex_given_edge(e):
         Ve = vertices_in_edge[e]
-        if not Ve:
-            return None
-        return rng.choice(Ve, p=p_vertex_given_e[e])
+        if len(Ve) < 2:
+            # Precheck should have prevented this
+            raise RuntimeError(
+                f"[Draw error] Edge {e} has < 2 vertices at draw time. "
+                "Check R construction and prechecks."
+            )
+        return int(rng.choice(Ve, p=p_vertex_given_e[e]))
 
     # -------- Simulate N walks from each start vertex --------
+    from collections import defaultdict
     paths_by_start = defaultdict(list)
     edge_paths_by_start = defaultdict(list)
+
     total_walks = V * N
     pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
 
     for v0 in range(V):
         for _ in range(N):
             path = [v0]
+            edge_path = [None]
+
             current_vertex = v0
-            edge_path = [None]  # edge path starts with None (no edge)
-            keep_edge = False  # next step will pick an edge (step 1)
             current_edge = None
+            keep_edge = False  # ensures we choose an edge on the first step
 
             for _step in range(K):
+                # (1) Choose an edge if we just restarted or we don't have one yet
                 if not keep_edge or current_edge is None:
                     current_edge = draw_edge_given_vertex(current_vertex)
-                if current_edge is None or not vertices_in_edge[current_edge]: # sanity check if problem with edge node stays at current vertex
-                    w = current_vertex
-                else:
-                    w = draw_vertex_given_edge(current_edge)
-                    if w is None: # sanity check if no vertex, stay at current vertex
-                        w = current_vertex
+                    if current_edge is None:
+                        # Defensive: rng.choice always returns an int; treat None as impossible
+                        raise RuntimeError(
+                            f"[Draw error] draw_edge_given_vertex({current_vertex}) returned None. "
+                            "This indicates a logic error in the prechecks."
+                        )
 
-                current_vertex = int(w)
+                    # Validate the drawn edge has ≥2 vertices (should hold by precheck)
+                    if len(vertices_in_edge[current_edge]) < 2:
+                        raise RuntimeError(
+                            f"[Draw error] Drawn edge {current_edge} has < 2 vertices. "
+                            "This should have been caught by prechecks."
+                        )
+
+                # (2) Move to a vertex inside the chosen edge
+                w = draw_vertex_given_edge(current_edge)  # raises if invalid
+                current_vertex = w
+
+                # Record this step
                 path.append(current_vertex)
                 edge_path.append(current_edge)
 
-                # Choose to stay in current edge with probability proportional to the number of vertices in the edge minus 2
-                p_keep = (len(vertices_in_edge[current_edge]) - 2) / len(vertices_in_edge[current_edge])
-                keep_edge = rng.random() < p_keep
+                # (3) Decide whether to keep the same edge (non-Markovian “stickiness”)
+                s = len(vertices_in_edge[current_edge])  # |e|
+                # p_keep = (|e|-2) / |e| with s ≥ 2 by precheck: s=2 -> 0, s>2 -> (s-2)/s
+                p_keep = (s - 2) / s
+                p_keep = max(0.0, min(1.0, p_keep))  # clamp for numerical safety
+                keep_edge = (rng.random() < p_keep)
+
                 if not keep_edge:
+                    # We will re-draw a new edge at the next step
                     current_edge = None
-                
+
             paths_by_start[v0].append(path)
             edge_paths_by_start[v0].append(edge_path)
             if pbar is not None:
@@ -386,7 +420,7 @@ def step_distributions_from_paths(paths_by_start, V, K):
 
     Returns
     -------
-    P_steps : np.ndarray, shape (K+1, V, V)
+    P_steps : np.ndarray, shape (K, V, V)
         P_steps[t, i, j] = empirical Pr(v_t = j | v_0 = i).
         Row-stochastic for each (t, i). Note: P_steps[0] is the identity.
         If you only want 1..K, just slice P_steps[1:].
@@ -410,6 +444,64 @@ def step_distributions_from_paths(paths_by_start, V, K):
 
     return P_steps[1:]  # return only steps 1..K, not the identity at step 0
 
+import numpy as np
+from typing import Optional
+
+def score_steps_matrixes_NMC_RW_propflow(
+    S_steps: np.ndarray,
+    method: str,
+    K_range: Optional[int] = None,
+    beta: Optional[float] = None,   # optional; only used for method='geo'
+) -> np.ndarray:
+    """
+    If S_steps[k-1] = P^k (classic RW powers), build a (K_range, n, n) tensor:
+
+      method:
+        - 'no_sum'  : S_K = P^K                 (exact-length K)
+        - 'avg'     : S_K = (1/K) * Σ_{t=1..K} P^t
+        - 'cumsum'  : S_K = Σ_{t=1..K} P^t      (≤K without damping)
+        - 'geo'     : S_K = Σ_{t=1..K} β^t P^t  (≤K with geometric damping, 0<β<1)
+
+    Note: None of these reproduce PropFlow's *restricted* expansion exactly.
+    """
+    if S_steps.ndim != 3:
+        raise ValueError("S_steps must have shape (K, n, n).")
+    K_total, n1, n2 = S_steps.shape
+    if n1 != n2:
+        raise ValueError("S_steps must be (K, n, n).")
+
+    if K_range is None:
+        K_range = K_total
+    elif not (1 <= K_range <= K_total):
+        raise ValueError(f"K_range must be in [1, {K_total}]")
+
+    if method not in {"no_sum", "avg", "cumsum", "geo"}:
+        raise ValueError("method must be one of {'no_sum','avg','cumsum','geo'}.")
+
+    if method == "geo":
+        if beta is None or not (0 < beta < 1):
+            raise ValueError("For method='geo', provide 0<beta<1.")
+
+    S_k = np.zeros((K_range, n1, n2), dtype=float)
+
+    if method == "no_sum":
+        for K in range(1, K_range + 1):
+            S_k[K - 1] = S_steps[K - 1]
+    elif method == "avg":
+        csum = np.cumsum(S_steps[:K_range], axis=0, dtype=float)
+        for K in range(1, K_range + 1):
+            S_k[K - 1] = csum[K - 1] / K
+    elif method == "cumsum":
+        csum = np.cumsum(S_steps[:K_range], axis=0, dtype=float)
+        S_k[:] = csum
+    else:  # method == "geo"
+        # incremental geometric sum: S_K = Σ_{t=1..K} β^t P^t
+        acc = np.zeros((n1, n2), dtype=float)
+        for K in range(1, K_range + 1):
+            acc += (beta ** K) * S_steps[K - 1]
+            S_k[K - 1] = acc
+
+    return S_k
 
 def score_steps_matrixes_NMC_RW(
     P_steps: np.ndarray,

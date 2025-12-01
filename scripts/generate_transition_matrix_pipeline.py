@@ -35,11 +35,12 @@ from pathlib import Path
 import numpy as np
 import gc
 
-def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds: list = None):
+def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds: list = None):
     """
     Check if the hypergraph random walk can be reduced to a random walk on an undirected graph.
     This function generates Em and Eo sets from the hypergraph, check if the random walk on the hypergraph is reversible for each Eo set.
-
+    Compute the transtion matrix for each trial and saves it to disk.
+    Important note, for the non-markovian, the number of 
     Args:
         H (xgi.Hypergraph): The hypergraph to check.
         edge_role_mapping (dict): Mapping of hyperedges to their roles.
@@ -55,7 +56,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
 
     # --- config & splits ---
     experiment_type = cfg.experiments.experiment_type
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(
+    splits = generate_connected_Em_Eo_split_from_H_old(
         H,
         num_trials=num_trials,
         ratio=cfg['experiments'][experiment_type]['params']['ratio_split'],
@@ -69,7 +70,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
 
     # --- helper: save one matrix ---
     def _save_trial_matrix(trial_idx, result, base_dir: Path):
-        mat, Eo_raw, R, W, edge_role_mapping, node_map, edge_map = result
+        mat, Eo, R, W, edge_role_mapping, node_map, edge_map = result
         if not isinstance(mat, np.ndarray):
             raise TypeError(f"Trial {trial_idx}: expected np.ndarray, got {type(mat)}")
 
@@ -97,14 +98,12 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
             f.write("trial seed: {}\n".format(cfg['experiments'][experiment_type]['params']['trials_seeds']))
             f.write("ratio split: {}\n".format(cfg['experiments'][experiment_type]['params']['ratio_split']))
         np.save(out_path, mat)
-        np.save(Eo_path,Eo_raw)
+        np.save(Eo_path,Eo)
         np.save(R_path,R)
         np.save(W_path,W)
         np.save(edge_role_mapping_path,edge_role_mapping)
         np.save(edge_map_path,edge_map)
         np.save(node_map_path,node_map)
-        # If disk is tight and CPU is spare, use compressed:
-        # np.savez_compressed(trial_dir / "matrix.npz", matrix=mat)
 
     # --- run in bounded parallel & stream-save ---
     max_workers = max(1, (os.cpu_count() or 2) - 1)  # leave 1 core free
@@ -115,8 +114,8 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         # submit with a rolling window
-        for Eo_raw, _ in splits:
-            fut = executor.submit(single_trial_check, Eo_raw, edge_role_mapping, edge_ID_mapping, cfg)
+        for Eo, _ in splits:
+            fut = executor.submit(single_trial_check, Eo, edge_role_mapping, cfg)
             fut._trial_idx = trial_counter  # attach index for saving
             inflight.add(fut)
             trial_counter += 1
@@ -147,7 +146,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, edge_I
 
 
 
-def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
+def single_trial_check(Eo_raw, edge_role_mapping, cfg):
     """Check the reversibility of the MC for each trial (set of Eo)
 
     Args:
@@ -155,7 +154,6 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
         all_edges (_type_): _description_
         V (_type_): _description_
         edge_role_mapping (_type_): _description_
-        edge_ID_mapping (_type_): _description_
         cfg (_type_): _description_
         alpha_value (float, optional): _description_. Defaults to 0.5.
         lam (int, optional): _description_. Defaults to 1.
@@ -190,12 +188,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     #check that non edge is empty
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
-    
-    """ DEPRECATED
-    ### Build the edge map and node map #### 
-    edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
-    node_map = {node: i for i, node in enumerate(Heo.nodes)}
-    """
+    ###############
     def stable_key_edge(x):
         # stable sorting across mixed types
         return (len(x), tuple(sorted(map(str, x))))
@@ -211,19 +204,22 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     node_map = {node: i for i, node in enumerate(nodes_sorted)}
 
     if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
+
         # EDVW Hypergraph
-        P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)
+        P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)         ## R and W are needed for the clique projection as well. Here they are un-normalized.
 
         # Clique Graph 
         P_clique = compute_clique_P(R,W)
+
         # Check if the transition matrices are equal
         result = compare_matrices(P_clique,P_hyper,tol=1e-10)
         print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
+
     else : 
+        _, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)         ## R and W are here un-normalized.
+
         V = len(node_map)
         # HyperWalk
-        
-        R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
         # Parameters
         K = cfg['experiments'][experiment_type]['params']['walk_length']
         N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
@@ -284,7 +280,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
 
 
     #return P, Eo_raw, R, W, edge_role_mapping, node_map, edge_map
-    return P, None, R, W, None, None, None
+    return P, None, R, W, None, node_map, None
 
 #######
 #UTILS#

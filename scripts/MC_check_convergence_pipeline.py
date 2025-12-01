@@ -101,6 +101,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     #analysis = analyze_detailed_balance(P, pi, tol=1e-6, verbose=True)
 
 
+
     return min_step
 
 #######

@@ -1310,8 +1310,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 nodes = [int(x.strip()) for x in line.strip().split(',')]
                 if len(nodes) < 2:
                     continue  # skip malformed
+                """
                 if len(nodes) < 3:
                     continue  # skip hyperedges with less than 3 nodes
+                """
                 edge_key = frozenset(nodes)
                 if edge_key in edge_set:
                     continue  # skip duplicate

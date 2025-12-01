@@ -14,7 +14,7 @@ def main(cfg: DictConfig):
     print("=" * 60)
 
     # 1. Load or generate hypergraph from dataset
-    H, R, W, edge_role_mapping, node_map, edge_ID_mapping = generate_hypergraph(cfg)
+    H, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
     print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
     # Print number of components of the hypergraph
     components = list(xgi.connected_components(H))
@@ -26,7 +26,7 @@ def main(cfg: DictConfig):
 
     
     compute_transition_matrix(
-    H, edge_role_mapping, edge_ID_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],seeds = cfg['experiments'][experiment_type]['params']['trials_seeds'],
+    H, edge_role_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],seeds = cfg['experiments'][experiment_type]['params']['trials_seeds'],
     )
     
 if __name__ == "__main__":
