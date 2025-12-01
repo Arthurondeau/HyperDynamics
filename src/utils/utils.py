@@ -2463,12 +2463,28 @@ def random_walk_P_from_hyperedges_old(hyperedges, edge_role_mapping, node_map, e
 
 
 def _safe_row_normalize(X, *, axis=1):
+    """
+    Row-normalize (axis=1) or column-normalize (axis=0) X safely.
+    Returns (Y, mask) where mask marks rows/cols that had positive sum.
+    """
     X = np.asarray(X, dtype=float)
-    sums = X.sum(axis=axis, keepdims=True)
-    mask = (sums > 0)
-    Y = np.zeros_like(X, dtype=float)
-    Y[mask] = X[mask] / sums[mask]
-    return Y, mask.squeeze()
+
+    if axis == 1:
+        sums = X.sum(axis=1, keepdims=True)        # shape (n,1)
+        Y = np.zeros_like(X, dtype=float)
+        np.divide(X, sums, out=Y, where=(sums > 0))  # broadcast-safe
+        mask = (sums > 0).squeeze(axis=1)          # shape (n,)
+        return Y, mask
+
+    elif axis == 0:
+        sums = X.sum(axis=0, keepdims=True)        # shape (1,m)
+        Y = np.zeros_like(X, dtype=float)
+        np.divide(X, sums, out=Y, where=(sums > 0))
+        mask = (sums > 0).squeeze(axis=0)          # shape (m,)
+        return Y, mask
+
+    else:
+        raise ValueError("axis must be 0 (cols) or 1 (rows)")
 
 def random_walk_P_from_hyperedges(
     hyperedges,
@@ -2631,10 +2647,10 @@ def random_walk_P_from_hyperedges(
 
     if not np.all(wmask):
         bad = np.where(~wmask)[0]
-        warnings.warn(f"{bad.size} vertex row(s) in W had sum 0; left as zeros.")
+        print(f"[warn] {bad.size} vertex row(s) in W sum to 0; left as zeros.")
     if not np.all(rmask):
         bad = np.where(~rmask)[0]
-        warnings.warn(f"{bad.size} edge row(s) in R had sum 0; left as zeros.")
+        print(f"[warn] {bad.size} edge row(s) in R sum to 0; left as zeros.")
 
     P = Wnorm @ Rnorm 
 
