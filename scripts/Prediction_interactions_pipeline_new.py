@@ -98,6 +98,8 @@ from src.utils.utils import (
     summarize_best_K_combo_over_edges_parallel,
     interpret_K_combo_summary,
 )
+from src.utils.edvw_canon import build_maps, canonicalize_edge_list
+
 from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow)
 from src.utils.MC_utils import (
     compute_stationary_distribution,
@@ -583,24 +585,12 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     
-    """
+    
     ### Build the edge map and node map #### 
-    edge_map = {frozenset(edge): i for i, edge in enumerate(all_edges)}
-    node_map = {node: i for i, node in enumerate(Heo.nodes)}
-    """
-    def stable_key_edge(x):
-        # stable sorting across mixed types
-        return (len(x), tuple(sorted(map(str, x))))
+    Eo = canonicalize_edge_list(Eo)    
+    edge_map, node_map = build_maps(Eo)
+    Em = canonicalize_edge_list(Em)
 
-    edges_sorted = sorted(all_edges, key=stable_key_edge)
-    edge_map = {frozenset(edge): i for i, edge in enumerate(edges_sorted)}
-
-    def stable_key_node(x):
-        # Sorts consistently across runs and types
-        return (type(x).__name__, str(x))
-
-    nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
-    node_map = {node: i for i, node in enumerate(nodes_sorted)}
 
     ### Generate Ef (negative samples) ###
     experiment_type = cfg['experiments']['experiment_type']
@@ -639,8 +629,9 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     
     ### HYPERWALK ###
     V = len(node_map)
+    _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)         ## R and W are needed for the clique projection as well. Here they are un-normalized.
 
-    R, W  = compute_R_W_EDVW(Eo, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
+    #R, W  = compute_R_W_EDVW(Eo, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
     # load previous R, W 
     dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
     R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
@@ -657,7 +648,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     node_map_saved = np.load(dir_RW/'node_map.npy', allow_pickle=True).item()
     edge_map_saved = np.load(dir_RW/'edge_map.npy', allow_pickle=True).item()
 
-    if node_map_saved != node_map or edge_map_saved != edge_map:
+    if node_map_saved != node_map:
         print("Maps differ (could be a permutation).")
 
     # Load P_steps_hyper

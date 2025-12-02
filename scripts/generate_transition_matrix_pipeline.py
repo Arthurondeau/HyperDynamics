@@ -34,6 +34,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 import numpy as np
 import gc
+from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 
 def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds: list = None):
     """
@@ -109,7 +110,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
     max_workers = max(1, (os.cpu_count() or 2) - 1)  # leave 1 core free
     max_inflight = max_workers * 2                    # small queue to bound memory
 
-    trial_counter = 10
+    trial_counter = 0
     inflight = set()
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
@@ -189,19 +190,9 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     ###############
-    def stable_key_edge(x):
-        # stable sorting across mixed types
-        return (len(x), tuple(sorted(map(str, x))))
-
-    edges_sorted = sorted(all_edges, key=stable_key_edge)
-    edge_map = {frozenset(edge): i for i, edge in enumerate(edges_sorted)}
-
-    def stable_key_node(x):
-        # Sorts consistently across runs and types
-        return (type(x).__name__, str(x))
-
-    nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
-    node_map = {node: i for i, node in enumerate(nodes_sorted)}
+    # Building maps:
+    Eo_raw = canonicalize_edge_list(Eo_raw)    
+    edge_map, node_map = build_maps(Eo_raw)
 
     if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
 
@@ -280,7 +271,7 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
 
 
     #return P, Eo_raw, R, W, edge_role_mapping, node_map, edge_map
-    return P, None, R, W, None, node_map, None
+    return P, None, R, W, None, node_map, edge_map
 
 #######
 #UTILS#
