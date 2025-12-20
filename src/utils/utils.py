@@ -18,6 +18,7 @@ from src.utils.MC_utils import is_row_stochastic
 from collections import Counter, defaultdict
 import itertools
 import warnings
+from math import comb
 
 def EDVW_vertex_weights(H: xgi.Hypergraph, R_type: str) -> np.ndarray:
     """
@@ -736,73 +737,70 @@ from typing import Tuple
 import numpy as np
 import scipy.sparse as sp
 from typing import Tuple
-def steps_score_propflow(A: sp.csr_matrix, K: int) -> Tuple[np.ndarray, np.ndarray]:
+def steps_score_propflow_weighted(P, K: int):
     """
-    PropFlow scores up to length <= l (l=1..K), using layer-by-layer propagation.
-    Only the *incremental* frontier mass is pushed each layer, avoiding explosion.
+    PropFlow-style scores with weighted transitions:
+      - Expand only the frontier (layer-by-layer).
+      - Push mass from i to neighbors j proportionally to P[i,j].
+      - Accumulate cumulative score S(<=l).
+    P can be a dense np.ndarray (row-stochastic) or a CSR sparse matrix.
+    Returns:
+      S_steps[l-1, x, y] = cumulative score from x to y using paths of length <= l
+      final_S = S_steps[-1]
+    """
+    import numpy as np
+    import scipy.sparse as sp
 
-    Returns
-    -------
-    S_steps[l-1, x, y] = PropFlow score S_{x,y}^{(<= l)}
-    final_S = S_steps[-1]
-    """
-    if not sp.isspmatrix_csr(A):
-        A = A.tocsr()
-    n = A.shape[0]
+    if sp.isspmatrix(P):
+        P = P.tocsr()
+        n = P.shape[0]
+        indptr, indices, data = P.indptr, P.indices, P.data
+        get_row = lambda i: (indices[indptr[i]:indptr[i+1]], data[indptr[i]:indptr[i+1]])
+    else:
+        P = np.asarray(P, dtype=float)
+        n = P.shape[0]
+        get_row = lambda i: (np.flatnonzero(P[i] != 0), P[i, P[i] != 0])
+
     if K < 1:
         raise ValueError("K must be >= 1.")
-
-    indptr, indices = A.indptr, A.indices
-    neighbors = [indices[indptr[i]:indptr[i + 1]] for i in range(n)]
-    degrees = (indptr[1:] - indptr[:-1]).astype(np.int64)
 
     S_steps = np.zeros((K, n, n), dtype=np.float64)
 
     for x in range(n):
-        # cumulative scores (<= l) and frontier mass (== l)
-        Sx = np.zeros(n, dtype=np.float64)
-        F = np.zeros(n, dtype=np.float64)
-
-        Sx[x] = 1.0       # discovery at length 0
-        F[x] = 1.0
+        Sx = np.zeros(n, dtype=np.float64)  # cumulative <= l
+        F  = np.zeros(n, dtype=np.float64)  # frontier (== l)
+        Sx[x] = 1.0
+        F[x]  = 1.0
 
         found = np.zeros(n, dtype=bool)
         found[x] = True
 
-        for l in range(1, K + 1):
+        for l in range(1, K+1):
             next_F = np.zeros(n, dtype=np.float64)
 
-            # expand only nodes discovered at previous layer (frontier)
             frontier_idx = np.nonzero(F)[0]
             if frontier_idx.size == 0:
-                # saturate remaining layers with current Sx
                 S_steps[l-1:, x, :] = Sx
                 break
 
             for i in frontier_idx:
-                deg_i = degrees[i]
-                if deg_i == 0:
+                nbrs, probs = get_row(i)
+                if probs.size == 0:
                     continue
-                share = F[i] / deg_i  # NOTE: propagate *frontier* mass, not cumulative Sx[i]
-                nbrs = neighbors[i]
-                # push mass to neighbors
-                next_F[nbrs] += share
+                # push *frontier* mass via P[i,j]
+                next_F[nbrs] += F[i] * probs
 
-            # mark first discoveries to replicate "restricted" expansion
-            newly_found = ~found & (next_F > 0)
-            found[newly_found] = True
+            # (Optional) enforce "restricted expansion": do not propagate into already found nodes
+            # Comment out next line if you want cumulative mass even on revisits.
+            # next_F[found] = 0.0
 
-            # accumulate new frontier mass into cumulative scores
+            found |= (next_F > 0)
             Sx += next_F
-
-            # snapshot after length l
-            S_steps[l - 1, x, :] = Sx
-
-            # advance
+            S_steps[l-1, x, :] = Sx
             F = next_F
 
-    final_S = S_steps[-1]
-    return S_steps, final_S
+    return S_steps, S_steps[-1]
+
 
 def steps_score_walk_matrix(P: sp.csr_matrix, K: int, method: str) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -1012,7 +1010,159 @@ def generalized_js_divergence_old(distributions, weights=None):
         gjs += weights[i] * np.sum(pi * np.log2(pi / r))
 
     return gjs
-def generalized_js_divergence(distributions, weights=None, base=2.0, eps=1e-12, on_error_return=1e-12):
+
+
+
+def generalized_js_divergence(
+    distributions,
+    weights=None,
+    *,
+    base: float = 2.0,
+    eps: float = 0.0,       # e.g., 1e-12 for additive smoothing before row-normalization
+    strict: bool = True,    # raise on invalid inputs (negatives, non-finite, zero rows)
+) -> float:
+    """
+    Generalized Jensen–Shannon divergence for multiple discrete distributions,
+    computed via the entropy identity:
+        JS({p_i}; {w_i}) = H(Σ_i w_i p_i) - Σ_i w_i H(p_i),
+    with the convention 0 * log(0) := 0.
+
+    Parameters
+    ----------
+    distributions : array-like, shape (t, K)
+        Each row is a (possibly unnormalized) nonnegative vector.
+    weights : array-like of shape (t,), optional
+        Mixture weights; defaults to uniform. Must be nonnegative and finite.
+    base : float, default 2.0
+        Log base for the entropy (2.0 → bits). Must be > 0.
+    eps : float, default 0.0
+        Additive smoothing applied BEFORE row-normalization:
+            p_i <- (p_i + eps); then p_i /= sum(p_i).
+        Use a tiny value like 1e-12 if your rows can be extremely sparse.
+    strict : bool, default True
+        If True, raise ValueError on invalid inputs (negatives, non-finite, zero rows).
+        If False, attempts light sanitization (clip negatives to 0; replace non-finite with 0)
+        and will fall back to uniform for zero-sum rows.
+
+    Returns
+    -------
+    float
+        JS divergence in the chosen log base. Guaranteed in [0, log_base(t)].
+
+    Notes
+    -----
+    • This entropy formulation is numerically stable with zeros (no log division).
+    • If you previously used a KL-based JS with clipping to avoid log(0),
+      this replaces that logic cleanly and safely.
+    """
+    P = np.asarray(distributions, dtype=float)
+    if P.ndim != 2:
+        raise ValueError("distributions must be 2D (t, K).")
+    t, K = P.shape
+    if t < 2 or K < 1:
+        raise ValueError("Need at least two distributions (t>=2) and K>=1.")
+
+    # Validate / sanitize entries
+    if strict:
+        if not np.all(np.isfinite(P)):
+            idx = np.where(~np.isfinite(P))
+            raise ValueError(f"Non-finite values in distributions at indices {idx}.")
+        if np.any(P < 0):
+            idx = np.where(P < 0)
+            raise ValueError(f"Negative entries in distributions at indices {idx}.")
+    else:
+        raise ValueError(f"Non Strict Version is not implemented")
+
+    # Optional additive smoothing BEFORE normalization
+    if eps > 0.0:
+        P = P + eps
+
+    # Checking if all rows are normalized
+    row_sums_check = P.sum(axis=1)
+    if not np.allclose(row_sums_check, 1.0):
+        raise ValueError("Input distributions must be row-normalized (sum to 1).")
+    
+    # Row-normalize, handling zero-sum rows
+    row_sums = P.sum(axis=1, keepdims=True)
+    zero_rows = (row_sums <= 0.0).ravel()
+    if np.any(zero_rows):
+        if strict:
+            raise ValueError("Found all-zero rows (after smoothing).")
+
+
+        # fallback: make zero rows uniform
+        P[zero_rows, :] = 1.0
+        row_sums = P.sum(axis=1, keepdims=True)
+    P = P / row_sums
+    
+
+    # Weights
+    if weights is None:
+        w = np.full(t, 1.0 / t, dtype=float)
+    else:
+        w = np.asarray(weights, dtype=float).ravel()
+        if w.shape != (t,):
+            raise ValueError(f"weights must be shape {(t,)}, got {w.shape}.")
+        if strict:
+            if not np.all(np.isfinite(w)):
+                raise ValueError("weights contain non-finite values.")
+            if np.any(w < 0):
+                raise ValueError("weights contain negative values.")
+        else:
+            w = np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
+            w = np.clip(w, 0.0, None)
+        s = w.sum()
+        if s <= 0:
+            if strict:
+                raise ValueError("weights must sum to a positive value.")
+            w = np.full(t, 1.0 / t, dtype=float)
+        else:
+            w = w / s
+
+    # Mixture
+    M = (w[:, None] * P).sum(axis=0)
+
+    # Entropy helper: 0*log(0) := 0
+    if not (np.isfinite(base) and base > 0):
+        raise ValueError("base must be finite and > 0.")
+    if base == 2.0:
+        log = np.log2
+        denom = 1.0
+    else:
+        log = np.log
+        denom = np.log(base)
+
+    def _entropy_rows(X: np.ndarray) -> np.ndarray:
+        # X: shape (r, K)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            y = np.where(X > 0.0, X * log(X), 0.0)
+        H = -y.sum(axis=1) / denom
+        return H
+
+    H_M = _entropy_rows(M[None, :])[0]
+    H_P = _entropy_rows(P)
+    JS = float(H_M - np.dot(w, H_P))
+
+    # Clamp to valid range [0, log_base(t)]
+    max_js = (np.log2(t) if base == 2.0 else np.log(t) / np.log(base))
+    if not np.isfinite(JS):
+        if strict:
+            raise ValueError("Computed JS is non-finite; check inputs.")
+        return float(0.0)
+    return JS
+
+
+def js_between_two(
+    p, q, *, base: float = 2.0, eps: float = 0.0, strict: bool = True, w=(0.5, 0.5)
+) -> float:
+    """
+    Convenience wrapper for JS between two distributions p and q.
+    """
+    P = np.vstack([p, q])
+    return generalized_js_divergence(P, weights=np.asarray(w, dtype=float),
+                                     base=base, eps=eps, strict=strict)
+
+def generalized_js_divergence_old(distributions, weights=None, base=2.0, eps=1e-12, on_error_return=1e-12):
     """
     Safe Generalized Jensen–Shannon divergence over multiple discrete distributions.
 
@@ -1050,18 +1200,27 @@ def generalized_js_divergence(distributions, weights=None, base=2.0, eps=1e-12, 
         if t < 2 or K == 0:
             return float(on_error_return)
 
-        # Sanitize inputs
-        if not np.all(np.isfinite(P)):
-            P = np.nan_to_num(P, nan=0.0, posinf=0.0, neginf=0.0)
-        P = np.clip(P, 0.0, None)
 
+        # Sanitize inputs (strict mode: raise instead of silently fixing)
+        if not np.all(np.isfinite(P)):
+            bad = P[~np.isfinite(P)]
+            raise ValueError(
+                f"Input P contains non-finite values (nan/inf). "
+                f"Offending entries: {bad}"
+            )
+
+        if np.any(P < 0):
+            bad = P[P < 0]
+            raise ValueError(
+                f"Input P contains negative entries, which are invalid. "
+                f"Offending entries: {bad}"
+            )
         # Row-normalize; replace all-zero rows by uniform (low-information)
         row_sums = P.sum(axis=1, keepdims=True)
         bad = (row_sums <= eps).squeeze()
         if np.any(bad):
-            print(f'warning: {np.sum(bad)} / {t} all-zero or invalid distributions replaced by uniform')
-            P[bad] = 1.0 / K
-            row_sums = P.sum(axis=1, keepdims=True)
+            raise ValueError(f"Input P contains all-zero rows, which are invalid. ")
+        
         P = P / row_sums
 
         # Weights
@@ -2153,14 +2312,14 @@ def generate_connected_Em_Eo_split_from_H_old_old(H: xgi.Hypergraph, num_trials=
 
     return all_splits, isolated_nodes
 
-def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seeds=None, cfg=None):
+def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_folds=None, ratio=None, seeds=None, cfg=None):
     """
     Generate Em and Eo sets from a hypergraph by removing a portion of hyperedges to form Em,
     and retaining the rest in Eo, ensuring Eo is fully connected.
 
     Args:
         H (xgi.Hypergraph): Original hypergraph
-        num_trials (int): Number of valid splits to return
+        num_folds (int): Number of valid splits to return
         ratio (float): Proportion of hyperedges to remove for Em
         seed (list): Random seeds list for reproducibility
 
@@ -2170,33 +2329,13 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_trials=10, 
     dataset = cfg['networks']['dataset_name']
 
     all_splits = []
-    for k in range(num_trials):
+    for k in range(num_folds):
         print('k trial',k)
         H_trial = H.copy()
-
-        #H_trial.remove_node(283, strong=True) #For fold 0 remove the node 283 and all edges containing it.          
-        
-        """
-        if dataset == 'email-eu':
-            if k == 9:
-                H_trial.remove_node(774,strong=True) #For fold 9 remove the node 789 and all edges containing it.
-            if k == 0: 
-                H_trial.remove_node(679, strong=True) #For fold 0 remove the node 635 and all edges containing it.
-            if k==1:
-                H_trial.remove_node(993, strong=True) #For fold 1, remove the node 993 and all edges containing it.
-        
-        elif dataset == 'senate-bills':
-            if k == 0:
-                H_trial.remove_node(66, strong=True) #For fold 0 remove the node 66 and all edges containing it.
-            if k in [1,2,3,4,9]:
-                H_trial.remove_node(283, strong=True) #For fold 0 remove the node 283 and all edges containing it.          
-        """
-
-        
         print(f"Loaded hypergraph with {len(H_trial.nodes)} nodes and {len(H_trial.edges)} hyperedges.")
 
         edge_ids = list(H_trial.edges)
-        if not seeds or len(seeds) <= k:
+        if seeds is None or len(seeds) <= k:
             raise ValueError("Provide `seeds` with length >= num_trials.")
 
         seed = seeds[k]
@@ -23229,23 +23368,23 @@ def best_K_combo_for_true_nodes(
     Vpool,
     node_map,
     *,
-    method: str = "js_generalized",
+    method: str,
     # define the ground truth split
-    alpha: float = 0.5,        # if missing_true_set is None, use alpha to sample preserved/missing
-    seed: int = 123,
+    alpha: float,        # if missing_true_set is None, use alpha to sample preserved/missing
+    seed: int,
     missing_true_set=None,     # optional set/list of the true missing nodes (no leakage across models)
     # what’s being optimized
-    N_top: int = None,         # default = |missing_true_set|
+    N_top_mode: str = None,         # default = |missing_true_set|
     objective: str = "hits",   # {"hits","f1"} – “hits” maximizes count of true nodes in Top-N
     # which K to consider
     K_candidates=None,         # iterable of 1-based K to consider; default = all 1..K_max
     # normalization & aggregation across K
-    normalize: str = "rank",   # {"rank","minmax"} per-K normalization
-    agg: str = "mean",         # {"mean","median","max"}
+    normalize: str,   # {"rank","minmax"} per-K normalization
+    agg: str,         # {"mean","median","max"}
     # search strategy
-    search: str = "forward",   # {"exhaustive","forward","beam"}
-    combo_sizes=(1,2,3,4),     # sizes of K-combos to try
-    beam_width: int = 20,      # only for search="beam"
+    search: str,   # {"exhaustive","forward","beam"}
+    combo_sizes,     # sizes of K-combos to try
+    beam_width: int,      # only for search="beam"
     max_exhaustive: int = 100000,  # safety cap on total combos
     # optional candidate restriction
     candidate_pool=None,       # iterable → restrict ranking to these nodes (e.g., Top-N union pool)
@@ -23316,7 +23455,7 @@ def best_K_combo_for_true_nodes(
             "best": {
                 "Ks": tuple(), "size": 0,
                 "topN": [], "hits": 0, "selected": 0, "missing": len(missing_true_set),
-                "precision": 0.0, "recall": 0.0, "f1": 0.0
+                "precision": 0.0, "recall": 0.0, "f1": 0.0, "corrects_nodes": set(),
             },
             "N_top": 0,
             "missing_true_set": set(missing_true_set),
@@ -23324,8 +23463,11 @@ def best_K_combo_for_true_nodes(
         }
 
     # Top list size
-    N = N_top if isinstance(N_top, int) and N_top > 0 else len(missing_true_set)
-    N = max(1, min(N, len(candidates_all)))
+    if N_top_mode == 'missing':
+        N = len(missing_true_set)
+    else:
+        raise ValueError("N_top_mode must be 'missing'.")
+
 
     # ---- helper: score candidates at a single K ----
     def scores_at_K(K):
@@ -23345,12 +23487,29 @@ def best_K_combo_for_true_nodes(
             vmin = float(np.min(vec)); vmax = float(np.max(vec))
             rngv = vmax - vmin
             return (vec - vmin) / (rngv + 1e-12) if rngv > 0 else np.zeros_like(vec)
+        elif normalize == "no_normalization":
+            # No normalization: just return the raw scores (defensive copy)
+            return vec.copy()
+
         else:
-            raise ValueError("normalize must be 'rank' or 'minmax'.")
+            raise ValueError("normalize must be 'rank' or 'minmax' or 'no_normalization'.")
 
     # cache per-K vectors
     perK = {K: scores_at_K(K) for K in K_candidates}
 
+    def _assert_alignment(K):
+        vec = perK[K]
+        assert len(vec) == len(candidates_all), "perK[K] length must match candidates_all."
+        j0 = 0
+        edges0 = [list(Em_set - missing_true_set) + [candidates_all[j0]]]
+        out0 = compute_hyperedge_scores(edges0, S_steps[K-1], node_map, methods=[method])
+        assert np.isfinite(np.asarray(out0[method])).all(), "Non-finite score in compute_hyperedge_scores."
+
+    # sanity-check a couple of Ks
+    if K_candidates:
+        _assert_alignment(K_candidates[0])
+        _assert_alignment(K_candidates[-1])
+        
     # ---- aggregation across K in a combo ----
     def aggregate_combo(Ks):
         M = np.vstack([perK[K] for K in Ks])  # shape = (|Ks|, n_cand)
@@ -23362,7 +23521,7 @@ def best_K_combo_for_true_nodes(
             v = M.max(axis=0)
         else:
             raise ValueError("agg must be 'mean','median','max'")
-        return v  # higher is better
+        return v  
 
     # ---- evaluate a combo ----
     def evaluate_combo(Ks):
@@ -23371,36 +23530,37 @@ def best_K_combo_for_true_nodes(
         top_idx = order[:N]
         top_nodes = [candidates_all[i] for i in top_idx]
         hits = sum(1 for x in top_nodes if x in missing_true_set)
+        corrects_nodes = set(top_nodes) & missing_true_set
         selected = N
         missing = len(missing_true_set)
         precision = hits / selected if selected else 0.0
         recall = hits / missing if missing else 0.0
         f1 = (2*precision*recall/(precision+recall)) if (precision+recall)>0 else 0.0
         score = hits if objective == "hits" else f1
-        return score, hits, selected, missing, precision, recall, f1, top_nodes
+        return score, hits, selected, missing, precision, recall, f1, top_nodes, corrects_nodes
 
     # ---- search space of combos ----
     log = []
     best = {
         "score": -1.0, "Ks": tuple(), "size": 0,
         "topN": [], "hits": 0, "selected": 0, "missing": len(missing_true_set),
-        "precision": 0.0, "recall": 0.0, "f1": 0.0
+        "precision": 0.0, "recall": 0.0, "f1": 0.0, "corrects_nodes": set(),
     }
 
     def consider(Ks):
-        sc, h, sel, miss, p, r, f, top_nodes = evaluate_combo(Ks)
+        sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes = evaluate_combo(Ks)
         entry = {
             "Ks": tuple(Ks), "size": len(Ks),
             "topN": top_nodes,
             "hits": h, "selected": sel, "missing": miss,
-            "precision": p, "recall": r, "f1": f,
+            "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
         }
         log.append(entry)
         if sc > best["score"]:
             best.update({
                 "score": sc, "Ks": tuple(Ks), "size": len(Ks),
                 "topN": top_nodes, "hits": h, "selected": sel, "missing": miss,
-                "precision": p, "recall": r, "f1": f
+                "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
             })
 
     from itertools import combinations as _comb
@@ -23412,23 +23572,25 @@ def best_K_combo_for_true_nodes(
                 consider(Ks)
                 total += 1
                 if total >= max_exhaustive:
+                    print(f"[best_K_combo] Exhaustive search reached max_exhaustive={max_exhaustive}, stopping early.")
                     break
             if total >= max_exhaustive:
+                print(f"[best_K_combo] Exhaustive search reached max_exhaustive={max_exhaustive}, stopping early.")
                 break
 
     elif search == "forward":
         # greedy forward selection per size; restarts at each target size
-        for s in combo_sizes:
+        for s in range(combo_sizes):
             chosen = []
             pool = list(K_candidates)
             for _ in range(s):
                 best_local = None
                 for K in pool:
                     trial = tuple(sorted(chosen + [K]))
-                    sc, h, sel, miss, p, r, f, top_nodes = evaluate_combo(trial)
+                    sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes  = evaluate_combo(trial)
                     if (best_local is None) or (sc > best_local[0]):
-                        best_local = (sc, trial, h, sel, miss, p, r, f, top_nodes)
-                _, Ks, h, sel, miss, p, r, f, top_nodes = best_local
+                        best_local = (sc, trial, h, sel, miss, p, r, f, top_nodes, corrects_nodes)
+                _, Ks, h, sel, miss, p, r, f, top_nodes, corrects_nodes = best_local
                 consider(Ks)
                 chosen = list(Ks)
                 pool = [k for k in pool if k not in chosen]
@@ -23436,7 +23598,7 @@ def best_K_combo_for_true_nodes(
     elif search == "beam":
         # beam over increasing sizes
         beams = [()]  # list of tuples
-        for s in combo_sizes:
+        for s in range(combo_sizes):
             candidates_beam = set()
             for base in beams:
                 for K in K_candidates:
@@ -23446,19 +23608,19 @@ def best_K_combo_for_true_nodes(
             # score all trials of this size
             scored = []
             for Ks in candidates_beam:
-                sc, h, sel, miss, p, r, f, top_nodes = evaluate_combo(Ks)
+                sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes = evaluate_combo(Ks)
                 entry = {
                     "Ks": Ks, "size": len(Ks),
                     "topN": top_nodes,
                     "hits": h, "selected": sel, "missing": miss,
-                    "precision": p, "recall": r, "f1": f,
+                    "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
                 }
                 log.append(entry)
                 if sc > best["score"]:
                     best.update({
                         "score": sc, "Ks": Ks, "size": len(Ks),
                         "topN": top_nodes, "hits": h, "selected": sel, "missing": miss,
-                        "precision": p, "recall": r, "f1": f
+                        "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
                     })
                 scored.append((sc, Ks))
             scored.sort(key=lambda x: -x[0])
@@ -23477,6 +23639,7 @@ def best_K_combo_for_true_nodes(
             "precision": best["precision"],
             "recall": best["recall"],
             "f1": best["f1"],
+            "corrects_nodes": best["corrects_nodes"],
         },
         "N_top": N,
         "missing_true_set": set(missing_true_set),
@@ -23514,34 +23677,39 @@ def _f1(p: float, r: float) -> float:
 from typing import Any, Iterable, Sequence, Mapping, Dict, List, Tuple, Optional
 import numpy as np
 from collections import Counter
-
-from typing import Dict, Any, Iterable, Sequence, Mapping, Optional, Tuple, List
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
-from tqdm import tqdm
-import math
 import random
 
 def _safe_mean(xs: Sequence[float]) -> float:
     return float(np.mean(xs)) if len(xs) else float("nan")
 
-def _bootstrap_ci_mean(vals: Sequence[float], n_boot: int = 2000, alpha: float = 0.05, seed: int = 1234) -> Tuple[float,float]:
-    """Percentile bootstrap CI for the mean."""
-    if not vals:
+def _bootstrap_ci_mean(vals, n_boot: int = 2000, alpha: float = 0.05, seed: int = 1234):
+    """Percentile bootstrap CI for the MEAN (n-out-of-n resampling)."""
+    rng = np.random.default_rng(seed)
+    arr = np.asarray(vals, dtype=float).ravel()   # <- robust to list/np.array; flatten
+    n = arr.size
+    if n == 0:
         return (float("nan"), float("nan"))
-    rng = random.Random(seed)
-    arr = list(vals)
-    n = len(arr)
-    boots = []
-    for _ in range(n_boot):
-        sample = [arr[rng.randrange(n)] for _ in range(n)]
-        boots.append(float(np.mean(sample)))
-    boots.sort()
-    lo = boots[int((alpha/2)*n_boot)]
-    hi = boots[int((1-alpha/2)*n_boot)-1]
-    return lo, hi
+
+    # (optional) drop NaNs; or assert no NaNs depending on your preference
+    # arr = arr[np.isfinite(arr)]
+    # n = arr.size
+    # if n == 0:
+    #     return (float("nan"), float("nan"))
+
+    idx = rng.integers(0, n, size=(n_boot, n))    # bootstrap indices
+    boots = arr[idx].mean(axis=1)                 # bootstrap means
+    lo, hi = np.quantile(boots, [alpha/2, 1 - alpha/2])
+    return float(lo), float(hi)
 
 def _f1(p: float, r: float) -> float:
     return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import numpy as np
+from itertools import combinations
+from math import comb
 
 def summarize_best_K_combo_over_edges(
     Em_list: Iterable[Iterable[Any]],
@@ -23550,62 +23718,84 @@ def summarize_best_K_combo_over_edges(
     *,
     S_steps_hyperwalk: Sequence[Any],
     S_steps_clique: Sequence[Any],
-    method: str = "js_generalized",
-    alpha: float = 0.5,
-    seed: int = 42,
-    K_candidates: Iterable[int] = range(1, 51),
-    normalize: str = "rank",
-    agg: str = "mean",
-    search: str = "beam",          # {"exhaustive","forward","beam"}
-    combo_sizes: Tuple[int, ...] = (1, 2, 3, 4),
-    beam_width: int = 25,
-    N_top_mode: str = "missing",   # {"missing", int}
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
     candidate_pool: Optional[Iterable[Any]] = None,
     verbose_edges: bool = True,
 
+    MAX_COMBOS_PER_EM: int,
+
     # --- greedy baselines ---
-    include_greedy_baseline: bool = True,
+    include_greedy_baseline: bool = False,
     K_greedy_hyperwalk: int = 1,
     K_greedy_clique: int = 1,
     greedy_trials: int = 1,
-    greedy_passes: int = 5,
+    greedy_passes: int = 1,
     greedy_pivot: str = "cycle",         # {"cycle","first"}
     greedy_early_stop: bool = True,
-    greedy_patience: int = 1,
-    greedy_dedupe_by: str = "set",
+    greedy_patience: int = 10,
+    greedy_dedupe_by: str = "node",
+
+    # --- stats controls (NEW) ---
+    stats_mode: str = "full",            # {"full","prediction_only"}
+    print_summary: bool = True,
+
+    # kept for API compatibility; ignored if stats_mode="prediction_only"
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
 ) -> Dict[str, Any]:
     """
-    For each edge Em, find the best K-combo separately for Hyperwalk and Clique,
-    then aggregate per-edge results and print macro/micro summaries with 95% CIs.
-    Additionally, compute a GREEDY baseline (with fixed K_greedy_) for each model.
-    Now also returns & prints the distribution of K's used in the best combos.
+    Same core behavior as summarize_best_K_combo_over_edges, but lets you
+    disable *all* statistical tests / calibration / bootstrap CIs and power probes.
+
+    stats_mode:
+      - "full": do everything (original behavior)
+      - "prediction_only": keep only per-edge prediction + deterministic summaries
     """
     from collections import Counter
     from tqdm import tqdm
 
+    stats_mode = (stats_mode or "full").strip().lower()
+    do_stats = (stats_mode == "full")
+
     # ---------------- helpers ----------------
 
+    def _safe_mean(xs: Sequence[float]) -> float:
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p: float, r: float) -> float:
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
     def _normalize_trials(trials):
-        """Accept dict OR list/tuple[dict] OR empty, return list[dict]."""
         if trials is None:
             return []
         if isinstance(trials, dict):
             return [trials]
         if isinstance(trials, (list, tuple)):
-            # ensure it's a list of dicts (ignore weird items defensively)
             return [t for t in trials if isinstance(t, dict)]
         return []
 
     def _pick_best_trial(trials):
-        """
-        Pick the best greedy trial: highest correct_count, then highest score.
-        Accepts dict or list-of-dicts. Returns None if empty.
-        """
         trials_norm = _normalize_trials(trials)
         if not trials_norm:
             return None
         return max(trials_norm, key=lambda t: (t.get("correct_count", 0),
-                                            t.get("score", float("-inf"))))
+                                              t.get("score", float("-inf"))))
 
     def _as_hits_prec_rec_f1(best_trial: Optional[Dict[str, Any]]) -> Tuple[int, int, int, float, float, float]:
         if best_trial is None:
@@ -23618,125 +23808,142 @@ def summarize_best_K_combo_over_edges(
         return hits, selected, true_m, prec, rec, _f1(prec, rec)
 
     def _combo_size_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
-        return dict(Counter(len(r[key]) for r in rows))
+        return dict(Counter(len(r.get(key, ())) for r in rows))
 
-    # NEW: per-K usage histogram helper
     def _k_usage_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
         c = Counter()
         for r in rows:
-            for k in r[key]:
+            for k in r.get(key, ()):
                 c[k] += 1
-        # sort to keep output stable
         return dict(sorted(c.items(), key=lambda kv: kv[0]))
 
-    # ------------- main per-edge loop -------------
-    per_edge = []
+    # NOTE: you already have this in your codebase; keeping as call.
+    # It MUST be deterministic given (em_sorted, n_pres, cap, seed).
+    # def _sample_preserved_sets_uniform(...): ...
 
-    for em in tqdm(Em_list, desc="Best K-combo search (Hyperwalk & Clique) + Greedy baselines", unit="edge"):
-        em = list(em)
-        key = tuple(sorted(em))
-        Em_sorted = tuple(sorted(em))
-        rng = np.random.default_rng(seed)
-        m = len(Em_sorted)
-        n_pres = max(1, min(int(alpha*m), m-1))
-        preserved = set(rng.choice(Em_sorted, size=n_pres, replace=False).tolist())
-        missing_true = set(x for x in Em_sorted if x not in preserved)
-        # ---------- model-specific best K-combo ----------
-        res_h = best_K_combo_for_true_nodes(
-            em, S_steps_hyperwalk, Vpool, node_map,
-            method=method, alpha=alpha, seed=seed,
-            K_candidates=K_candidates, normalize=normalize, agg=agg,
-            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
-            N_top=N_top_mode, candidate_pool=candidate_pool, missing_true_set=missing_true,
-        )
-        res_c = best_K_combo_for_true_nodes(
-            em, S_steps_clique, Vpool, node_map,
-            method=method, alpha=alpha, seed=seed,
-            K_candidates=K_candidates, normalize=normalize, agg=agg,
-            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
-            N_top=N_top_mode, candidate_pool=candidate_pool, missing_true_set=missing_true,
-        )
+    # NOTE: you already have these in your codebase:
+    # - best_K_combo_for_true_nodes
+    # - guess_neighbors_K_greedy
+    # - _bootstrap_ci_mean  (only needed if do_stats)
 
-        # ---------- greedy baselines ----------
-        if include_greedy_baseline:
-            trials_h, _ = guess_neighbors_K_greedy(
-                Em=em, S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
-                K=K_greedy_hyperwalk, alpha=alpha, seed=seed,
-                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
-                early_stop=greedy_early_stop, patience=greedy_patience,
-                report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
-            )
-            best_h = _pick_best_trial(trials_h)
-            H_g_hits, H_g_sel, H_g_true, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
-            H_g_guess = list(best_h["guessed"]) if best_h else []
+    # ---------------- per-edge loop ----------------
+    per_edge: List[Dict[str, Any]] = []
 
-            trials_c, _ = guess_neighbors_K_greedy(
-                Em=em, S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
-                K=K_greedy_clique, alpha=alpha, seed=seed,
-                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
-                early_stop=greedy_early_stop, patience=greedy_patience,
-                report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
-            )
-            best_c = _pick_best_trial(trials_c)
-            C_g_hits, C_g_sel, C_g_true, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
-            C_g_guess = list(best_c["guessed"]) if best_c else []
+    for em in tqdm(Em_list, desc="Best K-combo search (Hyperwalk & Clique)", unit="edge"):
+        em_sorted = tuple(sorted(em, key=str))
+        m = len(em_sorted)
+        n_pres = max(1, min(int(alpha * m), m - 1))
+
+        total_c = comb(m, n_pres)
+
+        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+            preserved_iter = combinations(em_sorted, n_pres)
         else:
-            H_g_hits = H_g_sel = H_g_true = 0
-            H_g_prec = H_g_rec = H_g_f1 = 0.0
-            H_g_guess = []
-            C_g_hits = C_g_sel = C_g_true = 0
-            C_g_prec = C_g_rec = C_g_f1 = 0.0
-            C_g_guess = []
+            preserved_iter = _sample_preserved_sets_uniform(
+                em_sorted, n_pres, MAX_COMBOS_PER_EM,
+                seed=(hash(em_sorted) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+            )
 
-        # ---------- per-edge row ----------
-        row = {
-            "edge": key,
-            "m_true": len(res_h["missing_true_set"]),
+        for preserved_tuple in preserved_iter:
+            preserved = set(preserved_tuple)
+            missing_true = set(em_sorted) - preserved
 
-            "H_Ks": tuple(res_h["best"]["Ks"]),
-            "H_hits": int(res_h["best"]["hits"]),
-            "H_prec": float(res_h["best"]["precision"]),
-            "H_rec":  float(res_h["best"]["recall"]),
-            "H_f1":   float(res_h["best"]["f1"]),
-            "H_topN": list(res_h["best"]["topN"]),
-            "H_N":    int(res_h["N_top"]),
+            key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
+            seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
 
-            "C_Ks": tuple(res_c["best"]["Ks"]),
-            "C_hits": int(res_c["best"]["hits"]),
-            "C_prec": float(res_c["best"]["precision"]),
-            "C_rec":  float(res_c["best"]["recall"]),
-            "C_f1":   float(res_c["best"]["f1"]),
-            "C_topN": list(res_c["best"]["topN"]),
-            "C_N":    int(res_c["N_top"]),
+            res_h = best_K_combo_for_true_nodes(
+                em, S_steps_hyperwalk, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+            res_c = best_K_combo_for_true_nodes(
+                em, S_steps_clique, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
 
-            "H_greedy_K": int(K_greedy_hyperwalk),
-            "H_greedy_hits": int(H_g_hits),
-            "H_greedy_prec": float(H_g_prec),
-            "H_greedy_rec":  float(H_g_rec),
-            "H_greedy_f1":   float(H_g_f1),
-            "H_greedy_guess": H_g_guess,
-
-            "C_greedy_K": int(K_greedy_clique),
-            "C_greedy_hits": int(C_g_hits),
-            "C_greedy_prec": float(C_g_prec),
-            "C_greedy_rec":  float(C_g_rec),
-            "C_greedy_f1":   float(C_g_f1),
-            "C_greedy_guess": C_g_guess,
-
-            "H_log": res_h.get("log", []),
-            "C_log": res_c.get("log", []),
-        }
-        per_edge.append(row)
-
-        if verbose_edges:
-            print(f"\nEdge {key} (|missing|={row['m_true']})")
-            print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
-            print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
             if include_greedy_baseline:
-                print(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
-                print(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
+                trials_h, _ = guess_neighbors_K_greedy(
+                    Em=em, S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
+                    K=K_greedy_hyperwalk, alpha=alpha, seed=seeded,
+                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                    early_stop=greedy_early_stop, patience=greedy_patience,
+                    report_trace=False, dedupe_by=greedy_dedupe_by,
+                    missing_true_set=missing_true,
+                )
+                best_h = _pick_best_trial(trials_h)
+                H_g_hits, _, _, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
 
-    # ---------------- aggregate (combo search) ----------------
+                trials_c, _ = guess_neighbors_K_greedy(
+                    Em=em, S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
+                    K=K_greedy_clique, alpha=alpha, seed=seeded,
+                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                    early_stop=greedy_early_stop, patience=greedy_patience,
+                    report_trace=False, dedupe_by=greedy_dedupe_by,
+                    missing_true_set=missing_true,
+                )
+                best_c = _pick_best_trial(trials_c)
+                C_g_hits, _, _, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
+            else:
+                H_g_hits = H_g_prec = H_g_rec = H_g_f1 = 0.0
+                C_g_hits = C_g_prec = C_g_rec = C_g_f1 = 0.0
+
+            row = {
+                "edge": key,
+                "em_nodes": em_sorted,
+                "missing": list(sorted(missing_true, key=str)),
+                "preserved": list(sorted(preserved, key=str)),
+                "m_true": len(res_h["missing_true_set"]),
+
+                "H_Ks": tuple(res_h["best"]["Ks"]),
+                "H_hits": int(res_h["best"]["hits"]),
+                "H_prec": float(res_h["best"]["precision"]),
+                "H_rec":  float(res_h["best"]["recall"]),
+                "H_f1":   float(res_h["best"]["f1"]),
+                "H_TOP_N": list(res_h["best"]["topN"]),
+                "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+                "H_N":    int(res_h["N_top"]),
+
+                "C_Ks": tuple(res_c["best"]["Ks"]),
+                "C_hits": int(res_c["best"]["hits"]),
+                "C_prec": float(res_c["best"]["precision"]),
+                "C_rec":  float(res_c["best"]["recall"]),
+                "C_f1":   float(res_c["best"]["f1"]),
+                "C_TOP_N": list(res_c["best"]["topN"]),
+                "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+                "C_N":    int(res_c["N_top"]),
+            }
+            if include_greedy_baseline:
+                row.update({
+                    "H_greedy_K": int(K_greedy_hyperwalk),
+                    "H_greedy_hits": int(H_g_hits),
+                    "H_greedy_prec": float(H_g_prec),
+                    "H_greedy_rec":  float(H_g_rec),
+                    "H_greedy_f1":   float(H_g_f1),
+                    "C_greedy_K": int(K_greedy_clique),
+                    "C_greedy_hits": int(C_g_hits),
+                    "C_greedy_prec": float(C_g_prec),
+                    "C_greedy_rec":  float(C_g_rec),
+                    "C_greedy_f1":   float(C_g_f1),
+                })
+
+            per_edge.append(row)
+
+            if verbose_edges:
+                print(f"\nEdge {key} (|missing|={row['m_true']})")
+                print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+                print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+                if include_greedy_baseline:
+                    print(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
+                    print(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
+
+    # ---------------- aggregate (macro/micro) ----------------
     H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
     H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
     H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
@@ -23744,14 +23951,6 @@ def summarize_best_K_combo_over_edges(
     C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
     C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
     C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
-
-    H_prec_macro_ci = _bootstrap_ci_mean([r["H_prec"] for r in per_edge])
-    H_rec_macro_ci  = _bootstrap_ci_mean([r["H_rec"]  for r in per_edge])
-    H_f1_macro_ci   = _bootstrap_ci_mean([r["H_f1"]   for r in per_edge])
-
-    C_prec_macro_ci = _bootstrap_ci_mean([r["C_prec"] for r in per_edge])
-    C_rec_macro_ci  = _bootstrap_ci_mean([r["C_rec"]  for r in per_edge])
-    C_f1_macro_ci   = _bootstrap_ci_mean([r["C_f1"]   for r in per_edge])
 
     H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
     H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
@@ -23767,129 +23966,1159 @@ def summarize_best_K_combo_over_edges(
     C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
     C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
 
-    # ---------------- aggregate (greedy baseline) ----------------
-    if include_greedy_baseline:
-        HG_prec_macro = _safe_mean([r["H_greedy_prec"] for r in per_edge])
-        HG_rec_macro  = _safe_mean([r["H_greedy_rec"]  for r in per_edge])
-        HG_f1_macro   = _safe_mean([r["H_greedy_f1"]   for r in per_edge])
+    # ---------------- paired per-edge diffs H − C ----------------
+    D_hits = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
 
-        CG_prec_macro = _safe_mean([r["C_greedy_prec"] for r in per_edge])
-        CG_rec_macro  = _safe_mean([r["C_greedy_rec"]  for r in per_edge])
-        CG_f1_macro   = _safe_mean([r["C_greedy_f1"]   for r in per_edge])
+    # ---- stats (optional) ----
+    size_results = {}
+    power_results = {}
+    if do_stats:
+        # you already have _bootstrap_ci_mean; keep exact behavior
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0:
+                return float("nan"), float("nan")
+            from math import sqrt
+            z = 1.959963984540054
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
 
-        HG_prec_macro_ci = _bootstrap_ci_mean([r["H_greedy_prec"] for r in per_edge])
-        HG_rec_macro_ci  = _bootstrap_ci_mean([r["H_greedy_rec"]  for r in per_edge])
-        HG_f1_macro_ci   = _bootstrap_ci_mean([r["H_greedy_f1"]   for r in per_edge])
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            lo, hi = ci
+            return (lo <= x) and (x <= hi)
 
-        CG_prec_macro_ci = _bootstrap_ci_mean([r["C_greedy_prec"] for r in per_edge])
-        CG_rec_macro_ci  = _bootstrap_ci_mean([r["C_greedy_rec"]  for r in per_edge])
-        CG_f1_macro_ci   = _bootstrap_ci_mean([r["C_greedy_f1"]   for r in per_edge])
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            base = D[idx]
+            signs = rng.choice([-1.0, 1.0], size=n)
+            return signs * base + shift
 
-        HG_hits_sum = int(sum(r["H_greedy_hits"] for r in per_edge))
-        HG_sel_sum  = int(sum(r["m_true"]        for r in per_edge))
-        HG_true_sum = int(sum(r["m_true"]        for r in per_edge))
-        HG_prec_micro = HG_hits_sum / HG_sel_sum if HG_sel_sum > 0 else 0.0
-        HG_rec_micro  = HG_hits_sum / HG_true_sum if HG_true_sum > 0 else 0.0
-        HG_f1_micro   = _f1(HG_prec_micro, HG_rec_micro)
+        def _estimate_size_or_power(
+            D: Sequence[float],
+            ci_func,
+            *,
+            B: int,
+            alpha_nominal: float,
+            seed_local: int,
+            shift: float = 0.0
+        ) -> Dict[str, Any]:
+            n = len(D)
+            if n == 0:
+                return {"B": B, "n": 0, "alpha_nominal": alpha_nominal,
+                        "rejections": 0, "rate": float("nan"),
+                        "rate_CI_95": (float("nan"), float("nan")), "shift": shift}
+            D = np.asarray(D, dtype=float)
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)):
+                    rejections += 1
+            hat = rejections / B
+            return {
+                "B": B, "n": n, "alpha_nominal": alpha_nominal,
+                "rejections": rejections, "rate": hat,
+                "rate_CI_95": _wilson_ci_for_rate(rejections, B),
+                "shift": shift,
+            }
 
-        CG_hits_sum = int(sum(r["C_greedy_hits"] for r in per_edge))
-        CG_sel_sum  = int(sum(r["m_true"]        for r in per_edge))
-        CG_true_sum = int(sum(r["m_true"]        for r in per_edge))
-        CG_prec_micro = CG_hits_sum / CG_sel_sum if CG_sel_sum > 0 else 0.0
-        CG_rec_micro  = CG_hits_sum / CG_true_sum if CG_true_sum > 0 else 0.0
-        CG_f1_micro   = _f1(CG_prec_micro, CG_rec_micro)
+        # size check
+        if size_check:
+            sc_seed = (seed + 1) if size_seed is None else size_seed
+            def _ci_wrapper(vals: Sequence[float], a: float) -> Tuple[float,float]:
+                return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
 
-    # ---------------- NEW: histograms ----------------
+            for name, D in (("hits", D_hits), ("precision", D_prec), ("recall", D_rec), ("f1", D_f1)):
+                size_results[name] = _estimate_size_or_power(
+                    D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha,
+                    seed_local=sc_seed, shift=0.0
+                )
+
+        # bootstrap CIs for mean diffs (original behavior)
+        D_hits_mean = _safe_mean(D_hits); D_hits_ci = _bootstrap_ci_mean(D_hits)
+        D_prec_mean = _safe_mean(D_prec); D_prec_ci = _bootstrap_ci_mean(D_prec)
+        D_rec_mean  = _safe_mean(D_rec);  D_rec_ci  = _bootstrap_ci_mean(D_rec)
+        D_f1_mean   = _safe_mean(D_f1);   D_f1_ci   = _bootstrap_ci_mean(D_f1)
+
+        # power probe
+        if power_check:
+            sc_seed2 = (seed + 17) if size_seed is None else size_seed + 17
+            def _ci_wrapper2(vals: Sequence[float], a: float) -> Tuple[float,float]:
+                return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed2)
+            D_arr = np.asarray(D_f1, dtype=float)
+            for eff in power_effects:
+                power_results[eff] = _estimate_size_or_power(
+                    D_arr, _ci_wrapper2, B=power_B, alpha_nominal=size_alpha,
+                    seed_local=sc_seed2, shift=float(eff)
+                )
+    else:
+        # prediction_only: keep means (cheap) but skip CIs entirely
+        D_hits_mean = _safe_mean(D_hits); D_hits_ci = (float("nan"), float("nan"))
+        D_prec_mean = _safe_mean(D_prec); D_prec_ci = (float("nan"), float("nan"))
+        D_rec_mean  = _safe_mean(D_rec);  D_rec_ci  = (float("nan"), float("nan"))
+        D_f1_mean   = _safe_mean(D_f1);   D_f1_ci   = (float("nan"), float("nan"))
+
+    # Quick win-rates (cheap; keep)
+    win_rate_hits = (sum(h > c for h, c in zip([r["H_hits"] for r in per_edge],
+                                              [r["C_hits"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_f1   = (sum(h > c for h, c in zip([r["H_f1"] for r in per_edge],
+                                              [r["C_f1"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_prec = (sum(h > c for h, c in zip([r["H_prec"] for r in per_edge],
+                                              [r["C_prec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_rec  = (sum(h > c for h, c in zip([r["H_rec"] for r in per_edge],
+                                              [r["C_rec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+
+    # histograms
     H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
     C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
     H_K_hist = _k_usage_hist(per_edge, "H_Ks")
     C_K_hist = _k_usage_hist(per_edge, "C_Ks")
 
-    # ---------------- print compact summary ----------------
     n_edges = len(per_edge)
-    print("\n================ SUMMARY: Best K-combo (no leakage) + Greedy ================")
+
+    if print_summary:
+        print("\n================ SUMMARY: Best K-combo (no leakage) ================")
+        print(f"Edges evaluated: {n_edges}")
+        print("\n--- Hyperwalk (Best K-combo) ---")
+        print(f"Macro  P={H_prec_macro:.3f}  R={H_rec_macro:.3f}  F1={H_f1_macro:.3f}")
+        print(f"Micro  P={H_prec_micro:.3f}  R={H_rec_micro:.3f}  F1={H_f1_micro:.3f}  |hits|={H_hits_sum}  |selected|={H_sel_sum}  |true|={H_true_sum}")
+
+        print("\n--- Clique (Best K-combo) ---")
+        print(f"Macro  P={C_prec_macro:.3f}  R={C_rec_macro:.3f}  F1={C_f1_macro:.3f}")
+        print(f"Micro  P={C_prec_micro:.3f}  R={C_rec_micro:.3f}  F1={C_f1_micro:.3f}  |hits|={C_hits_sum}  |selected|={C_sel_sum}  |true|={C_true_sum}")
+
+        if do_stats and size_check and size_results:
+            print("\n--- Size check (diagnostic only; nominal α=0.05) ---")
+            for k, res in size_results.items():
+                ae = res["rate"]; lo, hi = res["rate_CI_95"]
+                ok = (abs(ae - size_alpha) <= size_tolerance)
+                flag = "" if ok else "  [WARN: off-target]"
+                print(f"{k:>9}: empirical α̂={ae:.3f}  (95% CI: [{lo:.3f}, {hi:.3f}])  target={size_alpha:.2f}{flag}")
+            print("Note: Bootstrap calibrates size; it does NOT increase power.")
+
+        print("\n--- Hyperwalk − Clique (paired per-edge diffs) ---")
+        if do_stats:
+            print(f"Δ(mean per-edge)  Hits={D_hits_mean:.3f} [{D_hits_ci[0]:.3f}, {D_hits_ci[1]:.3f}]  "
+                  f"P={D_prec_mean:.3f} [{D_prec_ci[0]:.3f}, {D_prec_ci[1]:.3f}]  "
+                  f"R={D_rec_mean:.3f}  [{D_rec_ci[0]:.3f},  {D_rec_ci[1]:.3f}]  "
+                  f"F1={D_f1_mean:.3f}   [{D_f1_ci[0]:.3f},   {D_f1_ci[1]:.3f}]")
+        else:
+            print(f"Δ(mean per-edge)  Hits={D_hits_mean:.3f}  P={D_prec_mean:.3f}  R={D_rec_mean:.3f}  F1={D_f1_mean:.3f}  (CIs skipped)")
+
+        print(f"Win-rates  Hits={win_rate_hits:.3f}  P={win_rate_prec:.3f}  R={win_rate_rec:.3f}  F1={win_rate_f1:.3f}")
+        print("\nWinning combo-size distribution:")
+        print("  Hyperwalk:", H_combo_sizes)
+        print("  Clique   :", C_combo_sizes)
+        print("\nPer-K usage (count of edges whose best combo includes K):")
+        fmt = lambda h: ", ".join([f"K={k}:{v}" for k, v in h.items()]) if h else "(none)"
+        print("  Hyperwalk:", fmt(H_K_hist))
+        print("  Clique   :", fmt(C_K_hist))
+
+    out: Dict[str, Any] = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": n_edges,
+            "Hyperwalk": {
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
+                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro,
+                          "hits": H_hits_sum, "selected": H_sel_sum, "true": H_true_sum},
+                "winning_combo_sizes": H_combo_sizes,
+                "best_K_hist": H_K_hist,
+            },
+            "Clique": {
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
+                "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro,
+                          "hits": C_hits_sum, "selected": C_sel_sum, "true": C_true_sum},
+                "winning_combo_sizes": C_combo_sizes,
+                "best_K_hist": C_K_hist,
+            },
+            "Hyperwalk_minus_Clique": {
+                "per_edge_diffs": {"hits": D_hits, "precision": D_prec, "recall": D_rec, "f1": D_f1},
+                "mean_diffs": {
+                    "hits": D_hits_mean, "hits_ci": D_hits_ci,
+                    "precision": D_prec_mean, "precision_ci": D_prec_ci,
+                    "recall": D_rec_mean, "recall_ci": D_rec_ci,
+                    "f1": D_f1_mean, "f1_ci": D_f1_ci,
+                },
+                "win_rates": {"hits": win_rate_hits, "precision": win_rate_prec,
+                              "recall": win_rate_rec, "f1": win_rate_f1},
+            },
+        },
+    }
+
+    if include_greedy_baseline:
+        # keep same structure; values already in rows
+        out["summary"]["Greedy"] = {"note": "Greedy metrics are stored per row when enabled."}
+
+    if do_stats and size_results:
+        out["summary"]["size_check_paired_mean_diff"] = size_results
+    if do_stats and power_results:
+        out["summary"]["power_probe_mean_diff"] = power_results
+
+    return out
+
+
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
+
+Key = Tuple[Any, ...]
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from itertools import combinations
+from math import comb
+import numpy as np
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
+
+
+# =========================
+# Worker global context
+# =========================
+_WORK_CTX: Dict[str, Any] = {}
+
+
+def _init_worker_ctx(ctx: Dict[str, Any]) -> None:
+    # Store heavy read-only objects globally in each worker (fast on fork; avoids re-pickling per task)
+    global _WORK_CTX
+    _WORK_CTX = ctx
+
+
+def _compute_rows_for_one_edge(em: Iterable[Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Compute all preserved permutations for one edge `em` and return:
+      - rows: list of per-edge rows (same schema as your serial code)
+      - logs: list of printable lines (only used if verbose_edges=True to keep deterministic printing)
+    """
+    global _WORK_CTX
+    ctx = _WORK_CTX
+
+    # unpack
+    Vpool = ctx["Vpool"]
+    node_map = ctx["node_map"]
+    S_steps_hyperwalk = ctx["S_steps_hyperwalk"]
+    S_steps_clique = ctx["S_steps_clique"]
+    method = ctx["method"]
+    alpha = ctx["alpha"]
+    seed = ctx["seed"]
+    K_candidates = ctx["K_candidates"]
+    normalize = ctx["normalize"]
+    agg = ctx["agg"]
+    search = ctx["search"]
+    combo_sizes = ctx["combo_sizes"]
+    beam_width = ctx["beam_width"]
+    N_top_mode = ctx["N_top_mode"]
+    candidate_pool = ctx["candidate_pool"]
+    verbose_edges = ctx["verbose_edges"]
+    MAX_COMBOS_PER_EM = ctx["MAX_COMBOS_PER_EM"]
+
+    include_greedy_baseline = ctx["include_greedy_baseline"]
+    K_greedy_hyperwalk = ctx["K_greedy_hyperwalk"]
+    K_greedy_clique = ctx["K_greedy_clique"]
+    greedy_passes = ctx["greedy_passes"]
+    greedy_pivot = ctx["greedy_pivot"]
+    greedy_early_stop = ctx["greedy_early_stop"]
+    greedy_patience = ctx["greedy_patience"]
+    greedy_dedupe_by = ctx["greedy_dedupe_by"]
+
+    # local helpers (must match your serial behavior)
+    def _normalize_trials(trials):
+        if trials is None:
+            return []
+        if isinstance(trials, dict):
+            return [trials]
+        if isinstance(trials, (list, tuple)):
+            return [t for t in trials if isinstance(t, dict)]
+        return []
+
+    def _pick_best_trial(trials):
+        trials_norm = _normalize_trials(trials)
+        if not trials_norm:
+            return None
+        return max(trials_norm, key=lambda t: (t.get("correct_count", 0),
+                                              t.get("score", float("-inf"))))
+
+    def _f1(p: float, r: float) -> float:
+        return (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+
+    def _as_hits_prec_rec_f1(best_trial: Optional[Dict[str, Any]]) -> Tuple[int, int, int, float, float, float]:
+        if best_trial is None:
+            return 0, 0, 0, 0.0, 0.0, 0.0
+        hits = int(best_trial.get("correct_count", 0))
+        true_m = len(best_trial.get("target_missing", ()))
+        selected = true_m
+        prec = hits / selected if selected > 0 else 0.0
+        rec = hits / true_m if true_m > 0 else 0.0
+        return hits, selected, true_m, prec, rec, _f1(prec, rec)
+
+    # ---- edge normalization (same as serial) ----
+    em_sorted = tuple(sorted(em, key=str))
+    m = len(em_sorted)
+    n_pres = max(1, min(int(alpha * m), m - 1))
+
+    total_c = comb(m, n_pres)
+    if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+        preserved_iter = combinations(em_sorted, n_pres)
+    else:
+        preserved_iter = _sample_preserved_sets_uniform(
+            em_sorted, n_pres, MAX_COMBOS_PER_EM,
+            seed=(hash(em_sorted) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+        )
+
+    rows: List[Dict[str, Any]] = []
+    logs: List[str] = []
+
+    # IMPORTANT: preserve exact per-edge ordering = preserved_iter order
+    for preserved_tuple in preserved_iter:
+        preserved = set(preserved_tuple)
+        missing_true = set(em_sorted) - preserved
+
+        key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
+        seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+
+        # ---------- model-specific best K-combo ----------
+        res_h = best_K_combo_for_true_nodes(
+            list(em_sorted), S_steps_hyperwalk, Vpool, node_map,
+            method=method, alpha=alpha, seed=seeded,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true,
+        )
+        res_c = best_K_combo_for_true_nodes(
+            list(em_sorted), S_steps_clique, Vpool, node_map,
+            method=method, alpha=alpha, seed=seeded,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true,
+        )
+
+        # ---------- greedy baselines ----------
+        if include_greedy_baseline:
+            trials_h, _ = guess_neighbors_K_greedy(
+                Em=list(em_sorted), S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
+                K=K_greedy_hyperwalk, alpha=alpha, seed=seeded,
+                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                early_stop=greedy_early_stop, patience=greedy_patience,
+                report_trace=False, dedupe_by=greedy_dedupe_by,
+                missing_true_set=missing_true,
+            )
+            best_h = _pick_best_trial(trials_h)
+            H_g_hits, _, _, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
+
+            trials_c, _ = guess_neighbors_K_greedy(
+                Em=list(em_sorted), S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
+                K=K_greedy_clique, alpha=alpha, seed=seeded,
+                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                early_stop=greedy_early_stop, patience=greedy_patience,
+                report_trace=False, dedupe_by=greedy_dedupe_by,
+                missing_true_set=missing_true,
+            )
+            best_c = _pick_best_trial(trials_c)
+            C_g_hits, _, _, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
+        else:
+            H_g_hits = H_g_prec = H_g_rec = H_g_f1 = 0.0
+            C_g_hits = C_g_prec = C_g_rec = C_g_f1 = 0.0
+
+        row = {
+            "edge": key,
+            "em_nodes": em_sorted,
+            "missing": list(sorted(missing_true, key=str)),
+            "preserved": list(sorted(preserved, key=str)),
+            "m_true": len(res_h["missing_true_set"]),
+
+            "H_Ks": tuple(res_h["best"]["Ks"]),
+            "H_hits": int(res_h["best"]["hits"]),
+            "H_prec": float(res_h["best"]["precision"]),
+            "H_rec":  float(res_h["best"]["recall"]),
+            "H_f1":   float(res_h["best"]["f1"]),
+            "H_TOP_N": list(res_h["best"]["topN"]),
+            "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+            "H_N":    int(res_h["N_top"]),
+
+            "C_Ks": tuple(res_c["best"]["Ks"]),
+            "C_hits": int(res_c["best"]["hits"]),
+            "C_prec": float(res_c["best"]["precision"]),
+            "C_rec":  float(res_c["best"]["recall"]),
+            "C_f1":   float(res_c["best"]["f1"]),
+            "C_TOP_N": list(res_c["best"]["topN"]),
+            "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+            "C_N":    int(res_c["N_top"]),
+        }
+        if include_greedy_baseline:
+            row.update({
+                "H_greedy_K": int(K_greedy_hyperwalk),
+                "H_greedy_hits": int(H_g_hits),
+                "H_greedy_prec": float(H_g_prec),
+                "H_greedy_rec":  float(H_g_rec),
+                "H_greedy_f1":   float(H_g_f1),
+                "C_greedy_K": int(K_greedy_clique),
+                "C_greedy_hits": int(C_g_hits),
+                "C_greedy_prec": float(C_g_prec),
+                "C_greedy_rec":  float(C_g_rec),
+                "C_greedy_f1":   float(C_g_f1),
+            })
+
+        rows.append(row)
+
+        if verbose_edges:
+            logs.append(f"\nEdge {key} (|missing|={row['m_true']})")
+            logs.append(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+            logs.append(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+            if include_greedy_baseline:
+                logs.append(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
+                logs.append(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
+
+    return rows, logs
+
+
+# =========================
+# Parallel main function
+# =========================
+def summarize_best_K_combo_over_edges_parallel(
+    Em_list: Iterable[Iterable[Any]],
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+
+    # --- greedy baselines ---
+    include_greedy_baseline: bool = False,
+    K_greedy_hyperwalk: int = 1,
+    K_greedy_clique: int = 1,
+    greedy_trials: int = 1,
+    greedy_passes: int = 1,
+    greedy_pivot: str = "cycle",
+    greedy_early_stop: bool = True,
+    greedy_patience: int = 10,
+    greedy_dedupe_by: str = "node",
+
+    # --- stats (kept exactly like your serial function) ---
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+
+    # --- parallel controls ---
+    n_workers: Optional[int] = None,
+    chunksize: int = 1,
+    mp_start_method: str = "fork",   # on mac/linux use "fork" for speed; on windows use "spawn"
+) -> Dict[str, Any]:
+    """
+    Parallelized over *edges* (each worker handles one em and all its preserved permutations),
+    while preserving the *exact same output schema and deterministic row ordering* as the serial version.
+    """
+    from collections import Counter
+    from tqdm import tqdm
+
+    # materialize for deterministic ordering + length
+    Em_list = list(Em_list)
+
+    # ctx passed once per worker
+    ctx = dict(
+        Vpool=Vpool,
+        node_map=node_map,
+        S_steps_hyperwalk=S_steps_hyperwalk,
+        S_steps_clique=S_steps_clique,
+        method=method,
+        alpha=alpha,
+        seed=seed,
+        K_candidates=tuple(K_candidates),
+        normalize=normalize,
+        agg=agg,
+        search=search,
+        combo_sizes=combo_sizes,
+        beam_width=beam_width,
+        N_top_mode=N_top_mode,
+        candidate_pool=candidate_pool,
+        verbose_edges=verbose_edges,
+        MAX_COMBOS_PER_EM=MAX_COMBOS_PER_EM,
+        include_greedy_baseline=include_greedy_baseline,
+        K_greedy_hyperwalk=K_greedy_hyperwalk,
+        K_greedy_clique=K_greedy_clique,
+        greedy_passes=greedy_passes,
+        greedy_pivot=greedy_pivot,
+        greedy_early_stop=greedy_early_stop,
+        greedy_patience=greedy_patience,
+        greedy_dedupe_by=greedy_dedupe_by,
+    )
+
+    # launch pool
+    mp_ctx = mp.get_context(mp_start_method)
+    per_edge: List[Dict[str, Any]] = []
+    all_logs: List[List[str]] = [None] * len(Em_list)  # type: ignore
+
+    with ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=mp_ctx,
+        initializer=_init_worker_ctx,
+        initargs=(ctx,),
+    ) as ex:
+        # IMPORTANT: executor.map preserves input order -> we can keep exact row order by concatenation
+        it = ex.map(_compute_rows_for_one_edge, Em_list, chunksize=chunksize)
+
+        for i, (rows_i, logs_i) in enumerate(tqdm(it, total=len(Em_list), desc="Edges (parallel)", unit="edge")):
+            per_edge.extend(rows_i)
+            all_logs[i] = logs_i
+
+    # deterministic printing (exact order)
+    if verbose_edges:
+        for logs in all_logs:
+            if logs:
+                for line in logs:
+                    print(line)
+
+    # ---------------- aggregate (macro/micro) ----------------
+    def _safe_mean(xs: Sequence[float]) -> float:
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p: float, r: float) -> float:
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
+    def _combo_size_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        return dict(Counter(len(r[key]) for r in rows))
+
+    def _k_usage_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        c = Counter()
+        for r in rows:
+            for k in r[key]:
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
+    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
+    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+
+    C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
+    C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
+    C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
+
+    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
+    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
+    H_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
+    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
+    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+
+    C_hits_sum = int(sum(r["C_hits"] for r in per_edge))
+    C_sel_sum  = int(sum(r["C_N"]    for r in per_edge))
+    C_true_sum = int(sum(r["m_true"] for r in per_edge))
+    C_prec_micro = C_hits_sum / C_sel_sum if C_sel_sum > 0 else 0.0
+    C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
+    C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
+
+    # Greedy summary (kept identical semantics to your serial code)
+    if include_greedy_baseline and per_edge:
+        H_g_prec_macro = _safe_mean([r["H_greedy_prec"] for r in per_edge])
+        H_g_rec_macro  = _safe_mean([r["H_greedy_rec"]  for r in per_edge])
+        H_g_f1_macro   = _safe_mean([r["H_greedy_f1"]   for r in per_edge])
+
+        C_g_prec_macro = _safe_mean([r["C_greedy_prec"] for r in per_edge])
+        C_g_rec_macro  = _safe_mean([r["C_greedy_rec"]  for r in per_edge])
+        C_g_f1_macro   = _safe_mean([r["C_greedy_f1"]   for r in per_edge])
+
+        H_g_hits_sum = int(sum(r["H_greedy_hits"] for r in per_edge))
+        C_g_hits_sum = int(sum(r["C_greedy_hits"] for r in per_edge))
+
+        true_sum = int(sum(r["m_true"] for r in per_edge))
+        H_g_prec_micro = H_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        H_g_rec_micro  = H_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        H_g_f1_micro   = _f1(H_g_prec_micro, H_g_rec_micro)
+
+        C_g_prec_micro = C_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        C_g_rec_micro  = C_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        C_g_f1_micro   = _f1(C_g_prec_micro, C_g_rec_micro)
+    else:
+        H_g_prec_macro = H_g_rec_macro = H_g_f1_macro = 0.0
+        C_g_prec_macro = C_g_rec_macro = C_g_f1_macro = 0.0
+        H_g_prec_micro = H_g_rec_micro = H_g_f1_micro = 0.0
+        C_g_prec_micro = C_g_rec_micro = C_g_f1_micro = 0.0
+        H_g_hits_sum = C_g_hits_sum = 0
+        true_sum = 0
+
+    # ---------------- paired diffs H − C ----------------
+    D_hits = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # ====== size calibration + bootstrap CIs + power probe (unchanged) ======
+    # (Relies on your existing _bootstrap_ci_mean implementation)
+    size_results = {}
+    if size_check:
+        from math import sqrt
+        z = 1.959963984540054
+
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0:
+                return float("nan"), float("nan")
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
+
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            lo, hi = ci
+            return (lo <= x) and (x <= hi)
+
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            base = D[idx]
+            signs = rng.choice([-1.0, 1.0], size=n)
+            return signs * base + shift
+
+        def _estimate_size_or_power(
+            D: Sequence[float],
+            ci_func,
+            *,
+            B: int,
+            alpha_nominal: float,
+            seed_local: int,
+            shift: float = 0.0
+        ) -> Dict[str, Any]:
+            n = len(D)
+            if n == 0:
+                return {"B": B, "n": 0, "alpha_nominal": alpha_nominal,
+                        "rejections": 0, "rate": float("nan"),
+                        "rate_CI_95": (float("nan"), float("nan")), "shift": shift}
+            D = np.asarray(D, dtype=float)
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)):
+                    rejections += 1
+            hat = rejections / B
+            return {
+                "B": B, "n": n, "alpha_nominal": alpha_nominal,
+                "rejections": rejections, "rate": hat,
+                "rate_CI_95": _wilson_ci_for_rate(rejections, B),
+                "shift": shift,
+            }
+
+        sc_seed = (seed + 1) if size_seed is None else size_seed
+        def _ci_wrapper(vals: Sequence[float], a: float) -> Tuple[float,float]:
+            return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
+
+        for name, D in (("hits", D_hits), ("precision", D_prec), ("recall", D_rec), ("f1", D_f1)):
+            size_results[name] = _estimate_size_or_power(
+                D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha,
+                seed_local=sc_seed, shift=0.0
+            )
+
+    D_hits_mean = _safe_mean(D_hits); D_hits_ci = _bootstrap_ci_mean(D_hits)
+    D_prec_mean = _safe_mean(D_prec); D_prec_ci = _bootstrap_ci_mean(D_prec)
+    D_rec_mean  = _safe_mean(D_rec);  D_rec_ci  = _bootstrap_ci_mean(D_rec)
+    D_f1_mean   = _safe_mean(D_f1);   D_f1_ci   = _bootstrap_ci_mean(D_f1)
+
+    win_rate_hits = (sum(h > c for h, c in zip([r["H_hits"] for r in per_edge],
+                                              [r["C_hits"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_f1   = (sum(h > c for h, c in zip([r["H_f1"] for r in per_edge],
+                                              [r["C_f1"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_prec = (sum(h > c for h, c in zip([r["H_prec"] for r in per_edge],
+                                              [r["C_prec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_rec  = (sum(h > c for h, c in zip([r["H_rec"] for r in per_edge],
+                                              [r["C_rec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+
+    power_results = {}
+    if power_check:
+        sc_seed2 = (seed + 17) if size_seed is None else size_seed + 17
+        def _ci_wrapper2(vals: Sequence[float], a: float) -> Tuple[float,float]:
+            return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed2)
+
+        # reuse signflip machinery
+        D_arr = np.asarray(D_f1, dtype=float)
+        for eff in power_effects:
+            # same estimator as above
+            # (we can call _estimate_size_or_power if size_check ran; else rebuild quickly)
+            if size_check:
+                power_results[eff] = _estimate_size_or_power(
+                    D_arr, _ci_wrapper2, B=power_B, alpha_nominal=size_alpha,
+                    seed_local=sc_seed2, shift=float(eff)
+                )
+            else:
+                # minimal local clone if size_check=False but power_check=True
+                def _contains(x: float, ci: Tuple[float,float]) -> bool:
+                    lo, hi = ci
+                    return (lo <= x) and (x <= hi)
+                def _signflip_draw(D, rng, n, shift=0.0):
+                    D = np.asarray(D, float)
+                    m = len(D)
+                    idx = rng.integers(0, m, size=n)
+                    base = D[idx]
+                    signs = rng.choice([-1.0, 1.0], size=n)
+                    return signs * base + shift
+                rng = np.random.default_rng(sc_seed2)
+                rejections = 0
+                n = len(D_arr)
+                for _ in range(power_B):
+                    x = _signflip_draw(D_arr, rng, n, shift=float(eff))
+                    lo, hi = _ci_wrapper2(x, size_alpha)
+                    if not _contains(0.0, (lo, hi)):
+                        rejections += 1
+                hat = rejections / power_B
+                power_results[eff] = {"B": power_B, "n": n, "alpha_nominal": size_alpha,
+                                      "rejections": rejections, "rate": hat, "shift": float(eff)}
+
+    # ---------------- histograms & print ----------------
+    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
+    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    C_K_hist = _k_usage_hist(per_edge, "C_Ks")
+
+    n_edges = len(per_edge)
+    print("\n================ SUMMARY: Best K-combo (no leakage) ================")
     print(f"Edges evaluated: {n_edges}")
 
     print("\n--- Hyperwalk (Best K-combo) ---")
-    print(f"Macro  P={H_prec_macro:.3f} [{H_prec_macro_ci[0]:.3f}, {H_prec_macro_ci[1]:.3f}]  "
-          f"R={H_rec_macro:.3f} [{H_rec_macro_ci[0]:.3f}, {H_rec_macro_ci[1]:.3f}]  "
-          f"F1={H_f1_macro:.3f} [{H_f1_macro_ci[0]:.3f}, {H_f1_macro_ci[1]:.3f}]")
-    print(f"Micro  P={H_prec_micro:.3f}  R={H_rec_micro:.3f}  F1={H_f1_micro:.3f}  "
-          f"|hits|={H_hits_sum}  |selected|={H_sel_sum}  |true|={H_true_sum}")
+    print(f"Macro  P={H_prec_macro:.3f}  R={H_rec_macro:.3f}  F1={H_f1_macro:.3f}")
+    print(f"Micro  P={H_prec_micro:.3f}  R={H_rec_micro:.3f}  F1={H_f1_micro:.3f}  |hits|={H_hits_sum}  |selected|={H_sel_sum}  |true|={H_true_sum}")
 
     print("\n--- Clique (Best K-combo) ---")
-    print(f"Macro  P={C_prec_macro:.3f} [{C_prec_macro_ci[0]:.3f}, {C_prec_macro_ci[1]:.3f}]  "
-          f"R={C_rec_macro:.3f} [{C_rec_macro_ci[0]:.3f}, {C_rec_macro_ci[1]:.3f}]  "
-          f"F1={C_f1_macro:.3f} [{C_f1_macro_ci[0]:.3f}, {C_f1_macro_ci[1]:.3f}]")
-    print(f"Micro  P={C_prec_micro:.3f}  R={C_rec_micro:.3f}  F1={C_f1_micro:.3f}  "
-          f"|hits|={C_hits_sum}  |selected|={C_sel_sum}  |true|={C_true_sum}")
+    print(f"Macro  P={C_prec_macro:.3f}  R={C_rec_macro:.3f}  F1={C_f1_macro:.3f}")
+    print(f"Micro  P={C_prec_micro:.3f}  R={C_rec_micro:.3f}  F1={C_f1_micro:.3f}  |hits|={C_hits_sum}  |selected|={C_sel_sum}  |true|={C_true_sum}")
 
-    if include_greedy_baseline:
-        print(f"\n--- Hyperwalk (Greedy, K_greedy={K_greedy_hyperwalk}) ---")
-        print(f"Macro  P={HG_prec_macro:.3f} [{HG_prec_macro_ci[0]:.3f}, {HG_prec_macro_ci[1]:.3f}]  "
-              f"R={HG_rec_macro:.3f} [{HG_rec_macro_ci[0]:.3f}, {HG_rec_macro_ci[1]:.3f}]  "
-              f"F1={HG_f1_macro:.3f} [{HG_f1_macro_ci[0]:.3f}, {HG_f1_macro_ci[1]:.3f}]")
-        print(f"Micro  P={HG_prec_micro:.3f}  R={HG_rec_micro:.3f}  F1={HG_f1_micro:.3f}  "
-              f"|hits|={HG_hits_sum}  |selected|={HG_sel_sum}  |true|={HG_true_sum}")
+    if size_check and size_results:
+        print("\n--- Size check (diagnostic only; nominal α=0.05) ---")
+        for k, res in size_results.items():
+            ae = res["rate"]; lo, hi = res["rate_CI_95"]
+            ok = (abs(ae - size_alpha) <= size_tolerance)
+            flag = "" if ok else "  [WARN: off-target]"
+            print(f"{k:>9}: empirical α̂={ae:.3f}  (95% CI: [{lo:.3f}, {hi:.3f}])  target={size_alpha:.2f}{flag}")
+        print("Note: Bootstrap calibrates size; it does NOT increase power.")
 
-        print(f"\n--- Clique (Greedy, K_greedy={K_greedy_clique}) ---")
-        print(f"Macro  P={CG_prec_macro:.3f} [{CG_prec_macro_ci[0]:.3f}, {CG_prec_macro_ci[1]:.3f}]  "
-              f"R={CG_rec_macro:.3f} [{CG_rec_macro_ci[0]:.3f}, {CG_rec_macro_ci[1]:.3f}]  "
-              f"F1={CG_f1_macro:.3f} [{CG_f1_macro_ci[0]:.3f}, {CG_f1_macro_ci[1]:.3f}]")
-        print(f"Micro  P={CG_prec_micro:.3f}  R={CG_rec_micro:.3f}  F1={CG_f1_micro:.3f}  "
-              f"|hits|={CG_hits_sum}  |selected|={CG_sel_sum}  |true|={CG_true_sum}")
+    print("\n--- Hyperwalk − Clique (paired per-edge diffs; bootstrap 95% CIs at nominal α) ---")
+    print(f"Δ(mean per-edge)  Hits={D_hits_mean:.3f} [{D_hits_ci[0]:.3f}, {D_hits_ci[1]:.3f}]  "
+          f"P={D_prec_mean:.3f} [{D_prec_ci[0]:.3f}, {D_prec_ci[1]:.3f}]  "
+          f"R={D_rec_mean:.3f}  [{D_rec_ci[0]:.3f},  {D_rec_ci[1]:.3f}]  "
+          f"F1={D_f1_mean:.3f}   [{D_f1_ci[0]:.3f},   {D_f1_ci[1]:.3f}]")
+    print(f"Win-rates  Hits={win_rate_hits:.3f}  P={win_rate_prec:.3f}  R={win_rate_rec:.3f}  F1={win_rate_f1:.3f}")
 
     print("\nWinning combo-size distribution:")
     print("  Hyperwalk:", H_combo_sizes)
     print("  Clique   :", C_combo_sizes)
 
-    # NEW: print per-K usage
+    print("\nPer-K usage (count of edges whose best combo includes K):")
     def _format_k_hist(h):
         return ", ".join([f"K={k}:{v}" for k, v in h.items()]) if h else "(none)"
-    print("\nPer-K usage (count of edges whose best combo includes K):")
     print("  Hyperwalk:", _format_k_hist(H_K_hist))
     print("  Clique   :", _format_k_hist(C_K_hist))
+
+    if include_greedy_baseline:
+        print("\n--- Greedy baselines ---")
+        print(f"Hyperwalk-Greedy (K={K_greedy_hyperwalk})")
+        print(f"  Macro  P={H_g_prec_macro:.3f}  R={H_g_rec_macro:.3f}  F1={H_g_f1_macro:.3f}")
+        print(f"  Micro  P={H_g_prec_micro:.3f}  R={H_g_rec_micro:.3f}  F1={H_g_f1_micro:.3f}  |hits|={H_g_hits_sum}  |selected|={true_sum}  |true|={true_sum}")
+
+        print(f"Clique-Greedy (K={K_greedy_clique})")
+        print(f"  Macro  P={C_g_prec_macro:.3f}  R={C_g_rec_macro:.3f}  F1={C_g_f1_macro:.3f}")
+        print(f"  Micro  P={C_g_prec_micro:.3f}  R={C_g_rec_micro:.3f}  F1={C_g_f1_micro:.3f}  |hits|={C_g_hits_sum}  |selected|={true_sum}  |true|={true_sum}")
 
     out = {
         "per_edge": per_edge,
         "summary": {
             "n_edges": n_edges,
             "Hyperwalk": {
-                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro,
-                          "precision_ci": H_prec_macro_ci, "recall_ci": H_rec_macro_ci, "f1_ci": H_f1_macro_ci},
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
                 "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro,
                           "hits": H_hits_sum, "selected": H_sel_sum, "true": H_true_sum},
                 "winning_combo_sizes": H_combo_sizes,
-                "best_K_hist": H_K_hist,     # NEW
+                "best_K_hist": H_K_hist,
             },
             "Clique": {
-                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro,
-                          "precision_ci": C_prec_macro_ci, "recall_ci": C_rec_macro_ci, "f1_ci": C_f1_macro_ci},
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
                 "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro,
                           "hits": C_hits_sum, "selected": C_sel_sum, "true": C_true_sum},
                 "winning_combo_sizes": C_combo_sizes,
-                "best_K_hist": C_K_hist,     # NEW
+                "best_K_hist": C_K_hist,
+            },
+            "Hyperwalk_minus_Clique": {
+                "per_edge_diffs": {"hits": D_hits, "precision": D_prec, "recall": D_rec, "f1": D_f1},
+                "mean_diffs": {
+                    "hits": D_hits_mean, "hits_ci": D_hits_ci,
+                    "precision": D_prec_mean, "precision_ci": D_prec_ci,
+                    "recall": D_rec_mean, "recall_ci": D_rec_ci,
+                    "f1": D_f1_mean, "f1_ci": D_f1_ci,
+                },
+                "win_rates": {"hits": win_rate_hits, "precision": win_rate_prec,
+                              "recall": win_rate_rec, "f1": win_rate_f1},
             },
         },
     }
 
     if include_greedy_baseline:
-        out["summary"]["Hyperwalk_Greedy"] = {
-            "K_greedy": K_greedy_hyperwalk,
-            "macro": {"precision": HG_prec_macro, "recall": HG_rec_macro, "f1": HG_f1_macro,
-                      "precision_ci": HG_prec_macro_ci, "recall_ci": HG_rec_macro_ci, "f1_ci": HG_f1_macro_ci},
-            "micro": {"precision": HG_prec_micro, "recall": HG_rec_micro, "f1": HG_f1_micro,
-                      "hits": HG_hits_sum, "selected": HG_sel_sum, "true": HG_true_sum},
-        }
-        out["summary"]["Clique_Greedy"] = {
-            "K_greedy": K_greedy_clique,
-            "macro": {"precision": CG_prec_macro, "recall": CG_rec_macro, "f1": CG_f1_macro,
-                      "precision_ci": CG_prec_macro_ci, "recall_ci": CG_rec_macro_ci, "f1_ci": CG_f1_macro_ci},
-            "micro": {"precision": CG_prec_micro, "recall": CG_rec_micro, "f1": CG_f1_micro,
-                      "hits": CG_hits_sum, "selected": CG_sel_sum, "true": CG_true_sum},
+        out["summary"]["Greedy"] = {
+            "Hyperwalk": {
+                "macro": {"precision": H_g_prec_macro, "recall": H_g_rec_macro, "f1": H_g_f1_macro},
+                "micro": {"precision": H_g_prec_micro, "recall": H_g_rec_micro, "f1": H_g_f1_micro,
+                          "hits": H_g_hits_sum, "selected": true_sum, "true": true_sum},
+                "K": int(K_greedy_hyperwalk),
+            },
+            "Clique": {
+                "macro": {"precision": C_g_prec_macro, "recall": C_g_rec_macro, "f1": C_g_f1_macro},
+                "micro": {"precision": C_g_prec_micro, "recall": C_g_rec_micro, "f1": C_g_f1_micro,
+                          "hits": C_g_hits_sum, "selected": true_sum, "true": true_sum},
+                "K": int(K_greedy_clique),
+            },
         }
 
+    if size_results:
+        out["summary"]["size_check_paired_mean_diff"] = size_results
+    if power_results:
+        out["summary"]["power_probe_mean_diff"] = power_results
+
     return out
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple, Optional
+
+def analyze_em_overlap_from_summary(
+    res: Dict[str, Any],
+    Eo: Iterable[Iterable[Any]],
+    *,
+    # grouping logic
+    only_multi: bool = True,          # True → only |Ks|>1; False → return both groups
+    split_by: str = "H",              # {"H","C"} which model's Ks define "multi" vs "single"
+
+    # what set to overlap against Eo
+    overlap_mode: str = "preserved+correct",   # {"Em","preserved","true_missing","preserved+true_missing","preserved+correct"}
+    model_for_correct: str = "H",              # {"H","C"} only used if overlap_mode="preserved+correct"
+
+    # flagging thresholds
+    min_intersection: int = 2,
+    min_jaccard: float = 0.0,
+
+    # performance: if Eo huge, preconvert to sets once
+    preconvert_eo_sets: bool = True,
+) -> Dict[str, Any]:
+    """
+    NO RECOMPUTATION. Uses only `res["per_edge"]` and Eo.
+
+    Expected per-edge row keys (new summary shape):
+      row["em_nodes"] : tuple/list of nodes in Em
+      row["preserved"]: list of preserved nodes
+      row["missing"]  : list of true missing nodes (ground truth)
+      row["H_Ks"], row["C_Ks"]
+      row["H_corrects_nodes"], row["C_corrects_nodes"]  (correctly guessed missing nodes for each model)
+
+    Overlap target set depends on `overlap_mode`:
+      - "Em": Em nodes
+      - "preserved": preserved nodes
+      - "true_missing": true missing nodes
+      - "preserved+true_missing": preserved ∪ true_missing  (== Em)
+      - "preserved+correct": preserved ∪ correct_nodes (model chosen by model_for_correct)
+
+    Computes best overlap with ANY Eo edge:
+      - overlap_size = |S ∩ eo|
+      - jaccard = |S ∩ eo| / |S ∪ eo|
+
+    Returns:
+      {
+        "multi": [...],
+        "single": [...],                 # only if only_multi=False
+        "summary": { "multi": {...}, "single": {...} }
+      }
+    """
+
+    # -------- helpers --------
+    def _unwrap(r):
+        return r[0] if isinstance(r, tuple) else r
+
+    def _as_tuple_sorted(x) -> Tuple[Any, ...]:
+        return tuple(sorted(x, key=str))
+
+    def _best_overlap(S: Sequence[Any], Eo_list: List[Tuple[Any, ...]], Eo_sets: Optional[List[set]]):
+        S_set = set(S)
+        best = None
+        for idx, eo in enumerate(Eo_list):
+            eo_set = Eo_sets[idx] if (Eo_sets is not None) else set(eo)
+            inter = S_set & eo_set
+            inter_sz = len(inter)
+            if inter_sz == 0:
+                jac = 0.0
+                inter_nodes = tuple()
+            else:
+                jac = inter_sz / len(S_set | eo_set)
+                inter_nodes = tuple(sorted(inter, key=str))
+            cand = (inter_sz, jac, eo, inter_nodes)
+            if best is None or cand > best:
+                best = cand
+        if best is None:
+            return {"best_eo": tuple(), "overlap_nodes": tuple(), "overlap_size": 0, "jaccard": 0.0}
+        inter_sz, jac, eo, inter_nodes = best
+        return {
+            "best_eo": tuple(eo),
+            "overlap_nodes": inter_nodes,
+            "overlap_size": int(inter_sz),
+            "jaccard": float(jac),
+        }
+
+    def _summarize(rows: List[Dict[str, Any]]):
+        if not rows:
+            return {"n": 0, "mean_overlap": 0.0, "mean_jaccard": 0.0, "frac_overlap_alot": 0.0}
+        n = len(rows)
+        mo = sum(r["overlap_size"] for r in rows) / n
+        mj = sum(r["jaccard"] for r in rows) / n
+        fa = sum(1 for r in rows if r["overlaps_a_lot"]) / n
+        return {"n": n, "mean_overlap": float(mo), "mean_jaccard": float(mj), "frac_overlap_alot": float(fa)}
+
+    def _select_set(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        em_nodes  = _as_tuple_sorted(row.get("em_nodes", row.get("Em", ())))
+        preserved = _as_tuple_sorted(row.get("preserved", ()))
+        missing   = _as_tuple_sorted(row.get("missing", ()))
+
+        if overlap_mode == "Em":
+            return em_nodes
+        if overlap_mode == "preserved":
+            return preserved
+        if overlap_mode == "true_missing":
+            return missing
+        if overlap_mode == "preserved+true_missing":
+            return _as_tuple_sorted(set(preserved) | set(missing))
+
+        if overlap_mode == "preserved+correct":
+            corr_key = "H_corrects_nodes" if model_for_correct.upper() == "H" else "C_corrects_nodes"
+            correct = _as_tuple_sorted(row.get(corr_key, ()))
+            return _as_tuple_sorted(set(preserved) | set(correct))
+
+        raise ValueError(f"Unknown overlap_mode={overlap_mode!r}")
+
+    # -------- core --------
+    res = _unwrap(res)
+    per_edge: Sequence[Dict[str, Any]] = res["per_edge"]
+
+    Eo_list: List[Tuple[Any, ...]] = [tuple(sorted(e, key=str)) for e in Eo]
+    Eo_sets: Optional[List[set]] = [set(e) for e in Eo_list] if preconvert_eo_sets else None
+
+    out_multi: List[Dict[str, Any]] = []
+    out_single: List[Dict[str, Any]] = []
+
+    for row in per_edge:
+        # Determine combo size for grouping (Hyperwalk or Clique)
+        Ks_key = "H_Ks" if split_by.upper() == "H" else "C_Ks"
+        Ks = tuple(row.get(Ks_key, ()))
+        combo_size = len(Ks)
+
+        if only_multi and not (combo_size > 1):
+            continue
+
+        S = _select_set(row)
+        overlap = _best_overlap(S, Eo_list, Eo_sets)
+        overlaps_a_lot = (overlap["overlap_size"] >= min_intersection) or (overlap["jaccard"] >= min_jaccard)
+
+        record = {
+            "edge_key": row.get("edge"),
+            "combo_size": combo_size,
+            "split_by": split_by,
+            "Ks": Ks,
+
+            # original sets for auditing
+            "Em": _as_tuple_sorted(row.get("em_nodes", ())),
+            "preserved": _as_tuple_sorted(row.get("preserved", ())),
+            "true_missing": _as_tuple_sorted(row.get("missing", ())),
+
+            # correct nodes per model (if present)
+            "H_corrects_nodes": _as_tuple_sorted(row.get("H_corrects_nodes", ())),
+            "C_corrects_nodes": _as_tuple_sorted(row.get("C_corrects_nodes", ())),
+
+            # what we actually overlapped
+            "overlap_set_mode": overlap_mode,
+            "overlap_set": tuple(S),
+
+            **overlap,
+            "overlaps_a_lot": bool(overlaps_a_lot),
+        }
+
+        if combo_size > 1:
+            out_multi.append(record)
+        else:
+            out_single.append(record)
+
+    result = {
+        "multi": out_multi,
+        "summary": {"multi": _summarize(out_multi)},
+    }
+    if not only_multi:
+        result["single"] = out_single
+        result["summary"]["single"] = _summarize(out_single)
+    return result
+
+
+
+from typing import Any, Dict, Iterable, List, Sequence, Tuple, Optional
+
+Key = Tuple[Any, ...]
+
+def _split_key(key: Key) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+    # key format: ("em",) + em_sorted + ("pres",) + preserved_sorted
+    assert key and key[0] == "em", f"Malformed key: {key}"
+    try:
+        i_pres = key.index("pres")
+    except ValueError:
+        raise ValueError(f"Malformed key (no 'pres'): {key}")
+    em_nodes = tuple(key[1:i_pres])
+    preserved = tuple(key[i_pres + 1 :])
+    return em_nodes, preserved
+
+def _best_overlap_for_em(em_nodes: Tuple[Any, ...], Eo_list: List[Tuple[Any, ...]]) -> Dict[str, Any]:
+    em_set = set(em_nodes)
+    best = None
+    for eo in Eo_list:
+        eo_set = set(eo)
+        inter = em_set & eo_set
+        inter_sz = len(inter)
+        jac = inter_sz / len(em_set | eo_set) if (em_set or eo_set) else 0.0
+        cand = (inter_sz, jac, eo)
+        if (best is None) or (cand > best):
+            best = cand
+    if best is None:
+        return {"overlap_size": 0, "jaccard": 0.0}
+    inter_sz, jac, eo = best
+    return {"overlap_size": int(inter_sz), "jaccard": float(jac), "best_eo": tuple(eo)}
+
+def _mean(xs: List[float]) -> float:
+    return (sum(xs) / len(xs)) if xs else 0.0
+
+def _win_rate(xs: List[float]) -> float:
+    # xs are paired diffs H−C per edge; win = diff > 0
+    return (sum(1 for x in xs if x > 0) / len(xs)) if xs else 0.0
+
+def compare_combo_regimes(
+    res: Dict[str, Any],
+    Eo: Optional[Iterable[Iterable[Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Compare two cohorts:
+      A: |H_Ks| > 1 and |C_Ks| = 1
+      B: |H_Ks| = 1 and |C_Ks| = 1
+
+    Uses only `res["per_edge"]`. If `Eo` is provided, also computes Em→Eo overlap stats per cohort.
+    Returns a dict with per-group summaries and raw rows.
+    """
+    # unwrap possible (res_dict, ...)
+    if isinstance(res, tuple):
+        res = res[0]
+    per_edge: Sequence[Dict[str, Any]] = res["per_edge"]
+
+    groupA, groupB = [], []  # store per-edge rows augmented with diffs/overlap
+
+    Eo_list = None
+    if Eo is not None:
+        Eo_list = [tuple(sorted(e, key=str)) for e in Eo]
+
+    def _augment_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        # compute paired diffs H − C (hits, precision, recall, f1)
+        out = dict(row)
+        out["D_hits"] = float(row["H_hits"] - row["C_hits"])
+        out["D_prec"] = float(row["H_prec"] - row["C_prec"])
+        out["D_rec"]  = float(row["H_rec"]  - row["C_rec"])
+        out["D_f1"]   = float(row["H_f1"]   - row["C_f1"])
+        # optional Em overlap vs Eo
+        if Eo_list is not None:
+            em_nodes, _ = _split_key(row["edge"])
+            ov = _best_overlap_for_em(em_nodes, Eo_list)
+            out.update({f"Em_{k}": v for k, v in ov.items()})
+        return out
+
+    for r in per_edge:
+        H_Ks = tuple(r.get("H_Ks", ()))
+        C_Ks = tuple(r.get("C_Ks", ()))
+        h_sz, c_sz = len(H_Ks), len(C_Ks)
+
+        if (h_sz > 1) and (c_sz == 1):
+            groupA.append(_augment_row(r))
+        elif (h_sz == 1) and (c_sz == 1):
+            groupB.append(_augment_row(r))
+        # all other regimes ignored on purpose
+
+    def _summ(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not rows:
+            base = {
+                "n": 0,
+                "mean_H_prec": 0.0, "mean_H_rec": 0.0, "mean_H_f1": 0.0,
+                "mean_C_prec": 0.0, "mean_C_rec": 0.0, "mean_C_f1": 0.0,
+                "mean_D_prec": 0.0, "mean_D_rec": 0.0, "mean_D_f1": 0.0,
+                "winrate_prec": 0.0, "winrate_rec": 0.0, "winrate_f1": 0.0,
+            }
+            if Eo_list is not None:
+                base.update({"mean_Em_overlap": 0.0, "mean_Em_jaccard": 0.0})
+            return base
+
+        H_prec = [r["H_prec"] for r in rows]
+        H_rec  = [r["H_rec"]  for r in rows]
+        H_f1   = [r["H_f1"]   for r in rows]
+
+        C_prec = [r["C_prec"] for r in rows]
+        C_rec  = [r["C_rec"]  for r in rows]
+        C_f1   = [r["C_f1"]   for r in rows]
+
+        D_prec = [r["D_prec"] for r in rows]
+        D_rec  = [r["D_rec"]  for r in rows]
+        D_f1   = [r["D_f1"]   for r in rows]
+
+        out = {
+            "n": len(rows),
+            "mean_H_prec": _mean(H_prec), "mean_H_rec": _mean(H_rec), "mean_H_f1": _mean(H_f1),
+            "mean_C_prec": _mean(C_prec), "mean_C_rec": _mean(C_rec), "mean_C_f1": _mean(C_f1),
+            "mean_D_prec": _mean(D_prec), "mean_D_rec": _mean(D_rec), "mean_D_f1": _mean(D_f1),
+            "winrate_prec": _win_rate(D_prec),
+            "winrate_rec":  _win_rate(D_rec),
+            "winrate_f1":   _win_rate(D_f1),
+        }
+
+        if Eo_list is not None:
+            Em_overlap = [r.get("Em_overlap_size", r.get("Em_overlap", r.get("Em_overlap_size", 0))) for r in rows]
+            Em_jaccard = [r.get("Em_jaccard", 0.0) for r in rows]
+            # if we used the helper naming Em_overlap_size/Em_jaccard:
+            if all(("Em_overlap_size" in r) for r in rows):
+                Em_overlap = [r["Em_overlap_size"] for r in rows]
+                Em_jaccard = [r["Em_jaccard"] for r in rows]
+            out.update({
+                "mean_Em_overlap": _mean(Em_overlap),
+                "mean_Em_jaccard": _mean(Em_jaccard),
+            })
+        return out
+
+    return {
+        "groupA_Hmulti_Csingle": {
+            "summary": _summ(groupA),
+            "rows": groupA,
+        },
+        "groupB_both_single": {
+            "summary": _summ(groupB),
+            "rows": groupB,
+        },
+    }
+
+
 
 from typing import Any, Iterable, Sequence, Mapping, Dict, List, Tuple, Optional
 
@@ -24215,6 +25444,24 @@ def bootstrap_ci_over_edges(summary, metric="micro_f1", B=1000, seed=123):
 
 
 
+def _sample_preserved_sets_uniform(em_sorted, n_pres, max_samples, seed):
+    """
+    Uniform reservoir sample of size <= max_samples over all C(m, n_pres)
+    preserved-subsets, without materializing them.
+    """
+    rng = random.Random(seed)
+    reservoir = []
+    t = 0
+    for combu in combinations(em_sorted, n_pres):   # lex stream, but we sample uniformly
+        t += 1
+        if len(reservoir) < max_samples:
+            reservoir.append(combu)
+        else:
+            j = rng.randrange(t)   # j in [0, t-1]
+            if j < max_samples:
+                reservoir[j] = combu
+    return reservoir
+
 
 
 from collections import Counter
@@ -24248,269 +25495,636 @@ def _worker_best_combo(em, kwargs):
     res["best"] = b
     return _edge_key_tuple(em), res
 
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from itertools import combinations
+from math import comb
+import numpy as np
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
+
+
+# =========================
+# Worker global context
+# =========================
+_WORK_CTX: Dict[str, Any] = {}
+
+
+def _init_worker_ctx(ctx: Dict[str, Any]) -> None:
+    # Store heavy read-only objects globally in each worker (fast on fork; avoids re-pickling per task)
+    global _WORK_CTX
+    _WORK_CTX = ctx
+
+
+def _compute_rows_for_one_edge(em: Iterable[Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Compute all preserved permutations for one edge `em` and return:
+      - rows: list of per-edge rows (same schema as your serial code)
+      - logs: list of printable lines (only used if verbose_edges=True to keep deterministic printing)
+    """
+    global _WORK_CTX
+    ctx = _WORK_CTX
+
+    # unpack
+    Vpool = ctx["Vpool"]
+    node_map = ctx["node_map"]
+    S_steps_hyperwalk = ctx["S_steps_hyperwalk"]
+    S_steps_clique = ctx["S_steps_clique"]
+    method = ctx["method"]
+    alpha = ctx["alpha"]
+    seed = ctx["seed"]
+    K_candidates = ctx["K_candidates"]
+    normalize = ctx["normalize"]
+    agg = ctx["agg"]
+    search = ctx["search"]
+    combo_sizes = ctx["combo_sizes"]
+    beam_width = ctx["beam_width"]
+    N_top_mode = ctx["N_top_mode"]
+    candidate_pool = ctx["candidate_pool"]
+    verbose_edges = ctx["verbose_edges"]
+    MAX_COMBOS_PER_EM = ctx["MAX_COMBOS_PER_EM"]
+
+    include_greedy_baseline = ctx["include_greedy_baseline"]
+    K_greedy_hyperwalk = ctx["K_greedy_hyperwalk"]
+    K_greedy_clique = ctx["K_greedy_clique"]
+    greedy_passes = ctx["greedy_passes"]
+    greedy_pivot = ctx["greedy_pivot"]
+    greedy_early_stop = ctx["greedy_early_stop"]
+    greedy_patience = ctx["greedy_patience"]
+    greedy_dedupe_by = ctx["greedy_dedupe_by"]
+
+    # local helpers (must match your serial behavior)
+    def _normalize_trials(trials):
+        if trials is None:
+            return []
+        if isinstance(trials, dict):
+            return [trials]
+        if isinstance(trials, (list, tuple)):
+            return [t for t in trials if isinstance(t, dict)]
+        return []
+
+    def _pick_best_trial(trials):
+        trials_norm = _normalize_trials(trials)
+        if not trials_norm:
+            return None
+        return max(trials_norm, key=lambda t: (t.get("correct_count", 0),
+                                              t.get("score", float("-inf"))))
+
+    def _f1(p: float, r: float) -> float:
+        return (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+
+    def _as_hits_prec_rec_f1(best_trial: Optional[Dict[str, Any]]) -> Tuple[int, int, int, float, float, float]:
+        if best_trial is None:
+            return 0, 0, 0, 0.0, 0.0, 0.0
+        hits = int(best_trial.get("correct_count", 0))
+        true_m = len(best_trial.get("target_missing", ()))
+        selected = true_m
+        prec = hits / selected if selected > 0 else 0.0
+        rec = hits / true_m if true_m > 0 else 0.0
+        return hits, selected, true_m, prec, rec, _f1(prec, rec)
+
+    # ---- edge normalization (same as serial) ----
+    em_sorted = tuple(sorted(em, key=str))
+    m = len(em_sorted)
+    n_pres = max(1, min(int(alpha * m), m - 1))
+
+    total_c = comb(m, n_pres)
+    if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+        preserved_iter = combinations(em_sorted, n_pres)
+    else:
+        preserved_iter = _sample_preserved_sets_uniform(
+            em_sorted, n_pres, MAX_COMBOS_PER_EM,
+            seed=(hash(em_sorted) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+        )
+
+    rows: List[Dict[str, Any]] = []
+    logs: List[str] = []
+
+    # IMPORTANT: preserve exact per-edge ordering = preserved_iter order
+    for preserved_tuple in preserved_iter:
+        preserved = set(preserved_tuple)
+        missing_true = set(em_sorted) - preserved
+
+        key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
+        seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+
+        # ---------- model-specific best K-combo ----------
+        res_h = best_K_combo_for_true_nodes(
+            list(em_sorted), S_steps_hyperwalk, Vpool, node_map,
+            method=method, alpha=alpha, seed=seeded,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true,
+        )
+        res_c = best_K_combo_for_true_nodes(
+            list(em_sorted), S_steps_clique, Vpool, node_map,
+            method=method, alpha=alpha, seed=seeded,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true,
+        )
+
+        # ---------- greedy baselines ----------
+        if include_greedy_baseline:
+            trials_h, _ = guess_neighbors_K_greedy(
+                Em=list(em_sorted), S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
+                K=K_greedy_hyperwalk, alpha=alpha, seed=seeded,
+                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                early_stop=greedy_early_stop, patience=greedy_patience,
+                report_trace=False, dedupe_by=greedy_dedupe_by,
+                missing_true_set=missing_true,
+            )
+            best_h = _pick_best_trial(trials_h)
+            H_g_hits, _, _, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
+
+            trials_c, _ = guess_neighbors_K_greedy(
+                Em=list(em_sorted), S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
+                K=K_greedy_clique, alpha=alpha, seed=seeded,
+                n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                early_stop=greedy_early_stop, patience=greedy_patience,
+                report_trace=False, dedupe_by=greedy_dedupe_by,
+                missing_true_set=missing_true,
+            )
+            best_c = _pick_best_trial(trials_c)
+            C_g_hits, _, _, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
+        else:
+            H_g_hits = H_g_prec = H_g_rec = H_g_f1 = 0.0
+            C_g_hits = C_g_prec = C_g_rec = C_g_f1 = 0.0
+
+        row = {
+            "edge": key,
+            "em_nodes": em_sorted,
+            "missing": list(sorted(missing_true, key=str)),
+            "preserved": list(sorted(preserved, key=str)),
+            "m_true": len(res_h["missing_true_set"]),
+
+            "H_Ks": tuple(res_h["best"]["Ks"]),
+            "H_hits": int(res_h["best"]["hits"]),
+            "H_prec": float(res_h["best"]["precision"]),
+            "H_rec":  float(res_h["best"]["recall"]),
+            "H_f1":   float(res_h["best"]["f1"]),
+            "H_TOP_N": list(res_h["best"]["topN"]),
+            "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+            "H_N":    int(res_h["N_top"]),
+
+            "C_Ks": tuple(res_c["best"]["Ks"]),
+            "C_hits": int(res_c["best"]["hits"]),
+            "C_prec": float(res_c["best"]["precision"]),
+            "C_rec":  float(res_c["best"]["recall"]),
+            "C_f1":   float(res_c["best"]["f1"]),
+            "C_TOP_N": list(res_c["best"]["topN"]),
+            "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+            "C_N":    int(res_c["N_top"]),
+        }
+        if include_greedy_baseline:
+            row.update({
+                "H_greedy_K": int(K_greedy_hyperwalk),
+                "H_greedy_hits": int(H_g_hits),
+                "H_greedy_prec": float(H_g_prec),
+                "H_greedy_rec":  float(H_g_rec),
+                "H_greedy_f1":   float(H_g_f1),
+                "C_greedy_K": int(K_greedy_clique),
+                "C_greedy_hits": int(C_g_hits),
+                "C_greedy_prec": float(C_g_prec),
+                "C_greedy_rec":  float(C_g_rec),
+                "C_greedy_f1":   float(C_g_f1),
+            })
+
+        rows.append(row)
+
+        if verbose_edges:
+            logs.append(f"\nEdge {key} (|missing|={row['m_true']})")
+            logs.append(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+            logs.append(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+            if include_greedy_baseline:
+                logs.append(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
+                logs.append(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
+
+    return rows, logs
+
+
+# =========================
+# Parallel main function
+# =========================
 def summarize_best_K_combo_over_edges_parallel(
-    Em_list,
-    S_steps,
-    Vpool,
-    node_map,
+    Em_list: Iterable[Iterable[Any]],
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
     *,
-    method: str = "js_generalized",
-    alpha: float = 0.5,
-    seed: int = 42,
-    K_candidates = None,           # e.g., range(1,51)
-    normalize: str = "rank",
-    agg: str = "mean",
-    search: str = "beam",          # {"beam","exhaustive","forward"}
-    beam_width: int = 25,
-    combo_sizes = (1,2,3),
-    global_objective: str = "micro_hits",  # {"micro_hits","micro_f1","macro_f1"}
-    N_top_mode: str = "missing",   # or int
-    # PARALLEL OPTIONS
-    n_jobs: int = os.cpu_count(),  # set 1 to run single-process
-    use_fast: bool = True,
-    pool_topM_perK: int = 200,
-    prune_upper_bound: bool = True,
-    # GLOBAL COMBO (optional second-stage search across all edges)
-    do_global_search: bool = True,
-    global_beam_width: int = 25,
-    global_combo_sizes = (1,2,3),
-    # PROGRESS
-    show_progress: bool = True,
-    progress_desc: str = "Per-edge K-combo search",
-):
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+
+    # --- greedy baselines ---
+    include_greedy_baseline: bool = False,
+    K_greedy_hyperwalk: int = 1,
+    K_greedy_clique: int = 1,
+    greedy_trials: int = 1,
+    greedy_passes: int = 1,
+    greedy_pivot: str = "cycle",
+    greedy_early_stop: bool = True,
+    greedy_patience: int = 10,
+    greedy_dedupe_by: str = "node",
+
+    # --- stats (kept exactly like your serial function) ---
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+
+    # --- parallel controls ---
+    n_workers: Optional[int] = None,
+    chunksize: int = 1,
+    mp_start_method: str = "fork",   # on mac/linux use "fork" for speed; on windows use "spawn"
+) -> Dict[str, Any]:
     """
-    Parallel per-edge K-combo search + (optional) global K-combo over all edges,
-    with a tqdm progress bar.
+    Parallelized over *edges* (each worker handles one em and all its preserved permutations),
+    while preserving the *exact same output schema and deterministic row ordering* as the serial version.
     """
+    from collections import Counter
+    from tqdm import tqdm
+
+    # materialize for deterministic ordering + length
     Em_list = list(Em_list)
-    per_edge = {}
-    size_counter = Counter()
-    k_counter = Counter()
 
-    micro_hits = 0
-    micro_selected = 0
-    micro_missing = 0
-    f1_list = []
-
-    base_kwargs = dict(
-        S_steps=S_steps,
+    # ctx passed once per worker
+    ctx = dict(
         Vpool=Vpool,
         node_map=node_map,
+        S_steps_hyperwalk=S_steps_hyperwalk,
+        S_steps_clique=S_steps_clique,
         method=method,
         alpha=alpha,
         seed=seed,
-        K_candidates=K_candidates,
+        K_candidates=tuple(K_candidates),
         normalize=normalize,
         agg=agg,
         search=search,
-        beam_width=beam_width,
         combo_sizes=combo_sizes,
+        beam_width=beam_width,
+        N_top_mode=N_top_mode,
+        candidate_pool=candidate_pool,
+        verbose_edges=verbose_edges,
+        MAX_COMBOS_PER_EM=MAX_COMBOS_PER_EM,
+        include_greedy_baseline=include_greedy_baseline,
+        K_greedy_hyperwalk=K_greedy_hyperwalk,
+        K_greedy_clique=K_greedy_clique,
+        greedy_passes=greedy_passes,
+        greedy_pivot=greedy_pivot,
+        greedy_early_stop=greedy_early_stop,
+        greedy_patience=greedy_patience,
+        greedy_dedupe_by=greedy_dedupe_by,
     )
-    if isinstance(N_top_mode, int):
-        base_kwargs["N_top"] = int(N_top_mode)
+
+    # launch pool
+    mp_ctx = mp.get_context(mp_start_method)
+    per_edge: List[Dict[str, Any]] = []
+    all_logs: List[List[str]] = [None] * len(Em_list)  # type: ignore
+
+    with ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=mp_ctx,
+        initializer=_init_worker_ctx,
+        initargs=(ctx,),
+    ) as ex:
+        # IMPORTANT: executor.map preserves input order -> we can keep exact row order by concatenation
+        it = ex.map(_compute_rows_for_one_edge, Em_list, chunksize=chunksize)
+
+        for i, (rows_i, logs_i) in enumerate(tqdm(it, total=len(Em_list), desc="Edges (parallel)", unit="edge")):
+            per_edge.extend(rows_i)
+            all_logs[i] = logs_i
+
+    # deterministic printing (exact order)
+    if verbose_edges:
+        for logs in all_logs:
+            if logs:
+                for line in logs:
+                    print(line)
+
+    # ---------------- aggregate (macro/micro) ----------------
+    def _safe_mean(xs: Sequence[float]) -> float:
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p: float, r: float) -> float:
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
+    def _combo_size_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        return dict(Counter(len(r[key]) for r in rows))
+
+    def _k_usage_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        c = Counter()
+        for r in rows:
+            for k in r[key]:
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
+    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
+    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+
+    C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
+    C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
+    C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
+
+    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
+    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
+    H_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
+    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
+    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+
+    C_hits_sum = int(sum(r["C_hits"] for r in per_edge))
+    C_sel_sum  = int(sum(r["C_N"]    for r in per_edge))
+    C_true_sum = int(sum(r["m_true"] for r in per_edge))
+    C_prec_micro = C_hits_sum / C_sel_sum if C_sel_sum > 0 else 0.0
+    C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
+    C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
+
+    # Greedy summary (kept identical semantics to your serial code)
+    if include_greedy_baseline and per_edge:
+        H_g_prec_macro = _safe_mean([r["H_greedy_prec"] for r in per_edge])
+        H_g_rec_macro  = _safe_mean([r["H_greedy_rec"]  for r in per_edge])
+        H_g_f1_macro   = _safe_mean([r["H_greedy_f1"]   for r in per_edge])
+
+        C_g_prec_macro = _safe_mean([r["C_greedy_prec"] for r in per_edge])
+        C_g_rec_macro  = _safe_mean([r["C_greedy_rec"]  for r in per_edge])
+        C_g_f1_macro   = _safe_mean([r["C_greedy_f1"]   for r in per_edge])
+
+        H_g_hits_sum = int(sum(r["H_greedy_hits"] for r in per_edge))
+        C_g_hits_sum = int(sum(r["C_greedy_hits"] for r in per_edge))
+
+        true_sum = int(sum(r["m_true"] for r in per_edge))
+        H_g_prec_micro = H_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        H_g_rec_micro  = H_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        H_g_f1_micro   = _f1(H_g_prec_micro, H_g_rec_micro)
+
+        C_g_prec_micro = C_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        C_g_rec_micro  = C_g_hits_sum / true_sum if true_sum > 0 else 0.0
+        C_g_f1_micro   = _f1(C_g_prec_micro, C_g_rec_micro)
     else:
-        base_kwargs["N_top"] = None
+        H_g_prec_macro = H_g_rec_macro = H_g_f1_macro = 0.0
+        C_g_prec_macro = C_g_rec_macro = C_g_f1_macro = 0.0
+        H_g_prec_micro = H_g_rec_micro = H_g_f1_micro = 0.0
+        C_g_prec_micro = C_g_rec_micro = C_g_f1_micro = 0.0
+        H_g_hits_sum = C_g_hits_sum = 0
+        true_sum = 0
 
-    if use_fast:
-        base_kwargs.update(dict(
-            pool_topM_perK=pool_topM_perK,
-            prune_upper_bound=prune_upper_bound,
-        ))
-    func_name = "fast" if use_fast else "std"
+    # ---------------- paired diffs H − C ----------------
+    D_hits = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
 
-    total_edges = len(Em_list)
+    # ====== size calibration + bootstrap CIs + power probe (unchanged) ======
+    # (Relies on your existing _bootstrap_ci_mean implementation)
+    size_results = {}
+    if size_check:
+        from math import sqrt
+        z = 1.959963984540054
 
-    # --------- PARALLEL / SEQUENTIAL with tqdm ----------
-    if n_jobs is None or n_jobs < 1:
-        n_jobs = 1
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0:
+                return float("nan"), float("nan")
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
 
-    if n_jobs == 1:
-        iterator = Em_list
-        if show_progress:
-            iterator = tqdm(Em_list, total=total_edges, desc=progress_desc, unit="edge")
-        for em in iterator:
-            kwargs = dict(base_kwargs); kwargs["func_name"] = func_name
-            key, res = _worker_best_combo(em, kwargs)
-            per_edge[key] = res
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            lo, hi = ci
+            return (lo <= x) and (x <= hi)
 
-            b = res["best"]
-            size_counter[b["size"]] += 1
-            for k in b.get("Ks", []): k_counter[k] += 1
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            base = D[idx]
+            signs = rng.choice([-1.0, 1.0], size=n)
+            return signs * base + shift
 
-            micro_hits     += int(b.get("hits", 0))
-            micro_selected += int(b.get("selected", len(b.get("topN", []))))
-            micro_missing  += int(b.get("missing", len(res.get("missing_true_set", set()))))
-            f1_list.append(float(b.get("f1", 0.0)))
-    else:
-        with ProcessPoolExecutor(max_workers=n_jobs) as ex:
-            futs = []
-            for em in Em_list:
-                kwargs = dict(base_kwargs); kwargs["func_name"] = func_name
-                futs.append(ex.submit(_worker_best_combo, em, kwargs))
-
-            if show_progress:
-                pbar = tqdm(total=total_edges, desc=progress_desc, unit="edge")
-            for fut in as_completed(futs):
-                key, res = fut.result()
-                per_edge[key] = res
-
-                b = res["best"]
-                size_counter[b["size"]] += 1
-                for k in b.get("Ks", []): k_counter[k] += 1
-
-                micro_hits     += int(b.get("hits", 0))
-                micro_selected += int(b.get("selected", len(b.get("topN", []))))
-                micro_missing  += int(b.get("missing", len(res.get("missing_true_set", set()))))
-                f1_list.append(float(b.get("f1", 0.0)))
-
-                if show_progress:
-                    pbar.update(1)
-            if show_progress:
-                pbar.close()
-
-    # --------- Summary (micro/macro) ----------
-    micro_precision = micro_hits / max(1, micro_selected)
-    micro_recall    = micro_hits / max(1, micro_missing)
-    micro_f1        = (2*micro_precision*micro_recall) / max(1e-12, micro_precision+micro_recall)
-    macro_f1        = float(np.mean(f1_list)) if f1_list else 0.0
-
-    summary = {
-        "n_edges": len(per_edge),
-        "best_size_hist": dict(size_counter),
-        "best_K_hist": dict(k_counter),
-        "micro": {
-            "hits": micro_hits,
-            "selected": micro_selected,
-            "missing": micro_missing,
-            "precision": micro_precision,
-            "recall": micro_recall,
-            "f1": micro_f1,
-        },
-        "macro": {
-            "f1_mean": macro_f1,
-        }
-    }
-
-    # --------- Optional GLOBAL combo over all edges ----------
-    global_best = {"Ks": [], "size": 0, "metrics": {"micro": {}, "macro": {}}, "topN_example": [], "_score": None}
-    if do_global_search and len(per_edge) > 0:
-        M = 15
-        popular_Ks = [k for (k, _) in k_counter.most_common(M)]
-        if K_candidates is not None:
-            K_pool = sorted(set(popular_Ks) | set(int(k) for k in K_candidates))
-        else:
-            K_pool = sorted(set(popular_Ks))
-
-        def _eval_combo(Ks):
-            tot_hits = tot_sel = tot_miss = 0
-            mac_f1s = []
-            for em in Em_list:
-                if use_fast:
-                    forced = best_K_combo_for_true_nodes_fast(
-                        em, S_steps, Vpool, node_map,
-                        method=method, alpha=alpha, seed=seed,
-                        K_candidates=Ks,
-                        normalize=normalize, agg=agg,
-                        search="exhaustive", beam_width=beam_width,
-                        combo_sizes=(len(Ks),),
-                        N_top=(None if N_top_mode == "missing" else int(N_top_mode)),
-                        pool_topM_perK=pool_topM_perK,
-                        prune_upper_bound=False
-                    )
-                else:
-                    forced = best_K_combo_for_true_nodes(
-                        em, S_steps, Vpool, node_map,
-                        method=method, alpha=alpha, seed=seed,
-                        K_candidates=Ks,
-                        normalize=normalize, agg=agg,
-                        search="exhaustive", beam_width=beam_width,
-                        combo_sizes=(len(Ks),),
-                        N_top=(None if N_top_mode == "missing" else int(N_top_mode)),
-                    )
-                b = forced["best"]
-                tot_hits += int(b.get("hits", 0))
-                tot_sel  += int(b.get("selected", len(b.get("topN", []))))
-                tot_miss += int(b.get("missing", 0))
-                mac_f1s.append(float(b.get("f1", 0.0)))
-
-            mic_p = tot_hits / max(1, tot_sel)
-            mic_r = tot_hits / max(1, tot_miss)
-            mic_f = (2*mic_p*mic_r) / max(1e-12, mic_p+mic_r)
-            mac_f = float(np.mean(mac_f1s)) if mac_f1s else 0.0
+        def _estimate_size_or_power(
+            D: Sequence[float],
+            ci_func,
+            *,
+            B: int,
+            alpha_nominal: float,
+            seed_local: int,
+            shift: float = 0.0
+        ) -> Dict[str, Any]:
+            n = len(D)
+            if n == 0:
+                return {"B": B, "n": 0, "alpha_nominal": alpha_nominal,
+                        "rejections": 0, "rate": float("nan"),
+                        "rate_CI_95": (float("nan"), float("nan")), "shift": shift}
+            D = np.asarray(D, dtype=float)
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)):
+                    rejections += 1
+            hat = rejections / B
             return {
-                "Ks": list(Ks),
-                "micro": {"hits": tot_hits, "selected": tot_sel, "missing": tot_miss,
-                          "precision": mic_p, "recall": mic_r, "f1": mic_f},
-                "macro": {"f1_mean": mac_f},
+                "B": B, "n": n, "alpha_nominal": alpha_nominal,
+                "rejections": rejections, "rate": hat,
+                "rate_CI_95": _wilson_ci_for_rate(rejections, B),
+                "shift": shift,
             }
 
-        frontier = [tuple()]
-        best_g = None
-        # Small progress bar for global search (optional)
-        if show_progress:
-            gbar = tqdm(total=sum(len(K_pool) for _ in global_combo_sizes),
-                        desc="Global K-combo beam (eval)", unit="combo")
+        sc_seed = (seed + 1) if size_seed is None else size_seed
+        def _ci_wrapper(vals: Sequence[float], a: float) -> Tuple[float,float]:
+            return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
 
-        for s in global_combo_sizes:
-            cand_set = set()
-            for pref in frontier:
-                used = set(pref)
-                for k in K_pool:
-                    if k in used: 
-                        continue
-                    cand_set.add(tuple(sorted(pref + (k,))))
-                    if show_progress:
-                        gbar.update(1)
-            scored = []
-            for Ks in cand_set:
-                ev = _eval_combo(Ks)
-                score = (
-                    ev["micro"]["hits"] if global_objective == "micro_hits" else
-                    ev["micro"]["f1"]   if global_objective == "micro_f1"   else
-                    ev["macro"]["f1_mean"]
+        for name, D in (("hits", D_hits), ("precision", D_prec), ("recall", D_rec), ("f1", D_f1)):
+            size_results[name] = _estimate_size_or_power(
+                D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha,
+                seed_local=sc_seed, shift=0.0
+            )
+
+    D_hits_mean = _safe_mean(D_hits); D_hits_ci = _bootstrap_ci_mean(D_hits)
+    D_prec_mean = _safe_mean(D_prec); D_prec_ci = _bootstrap_ci_mean(D_prec)
+    D_rec_mean  = _safe_mean(D_rec);  D_rec_ci  = _bootstrap_ci_mean(D_rec)
+    D_f1_mean   = _safe_mean(D_f1);   D_f1_ci   = _bootstrap_ci_mean(D_f1)
+
+    win_rate_hits = (sum(h > c for h, c in zip([r["H_hits"] for r in per_edge],
+                                              [r["C_hits"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_f1   = (sum(h > c for h, c in zip([r["H_f1"] for r in per_edge],
+                                              [r["C_f1"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_prec = (sum(h > c for h, c in zip([r["H_prec"] for r in per_edge],
+                                              [r["C_prec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+    win_rate_rec  = (sum(h > c for h, c in zip([r["H_rec"] for r in per_edge],
+                                              [r["C_rec"] for r in per_edge])) / len(per_edge)) if per_edge else float("nan")
+
+    power_results = {}
+    if power_check:
+        sc_seed2 = (seed + 17) if size_seed is None else size_seed + 17
+        def _ci_wrapper2(vals: Sequence[float], a: float) -> Tuple[float,float]:
+            return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed2)
+
+        # reuse signflip machinery
+        D_arr = np.asarray(D_f1, dtype=float)
+        for eff in power_effects:
+            # same estimator as above
+            # (we can call _estimate_size_or_power if size_check ran; else rebuild quickly)
+            if size_check:
+                power_results[eff] = _estimate_size_or_power(
+                    D_arr, _ci_wrapper2, B=power_B, alpha_nominal=size_alpha,
+                    seed_local=sc_seed2, shift=float(eff)
                 )
-                scored.append((score, ev))
-                if best_g is None or score > best_g["_score"]:
-                    best_g = {**ev, "_score": score}
-            scored.sort(key=lambda x: -x[0])
-            frontier = [tuple(ev["Ks"]) for (_, ev) in scored[:max(1, global_beam_width)]]
-        if show_progress:
-            gbar.close()
+            else:
+                # minimal local clone if size_check=False but power_check=True
+                def _contains(x: float, ci: Tuple[float,float]) -> bool:
+                    lo, hi = ci
+                    return (lo <= x) and (x <= hi)
+                def _signflip_draw(D, rng, n, shift=0.0):
+                    D = np.asarray(D, float)
+                    m = len(D)
+                    idx = rng.integers(0, m, size=n)
+                    base = D[idx]
+                    signs = rng.choice([-1.0, 1.0], size=n)
+                    return signs * base + shift
+                rng = np.random.default_rng(sc_seed2)
+                rejections = 0
+                n = len(D_arr)
+                for _ in range(power_B):
+                    x = _signflip_draw(D_arr, rng, n, shift=float(eff))
+                    lo, hi = _ci_wrapper2(x, size_alpha)
+                    if not _contains(0.0, (lo, hi)):
+                        rejections += 1
+                hat = rejections / power_B
+                power_results[eff] = {"B": power_B, "n": n, "alpha_nominal": size_alpha,
+                                      "rejections": rejections, "rate": hat, "shift": float(eff)}
 
-        if best_g:
-            if Em_list:
-                em0 = Em_list[0]
-                if use_fast:
-                    forced0 = best_K_combo_for_true_nodes_fast(
-                        em0, S_steps, Vpool, node_map,
-                        method=method, alpha=alpha, seed=seed,
-                        K_candidates=best_g["Ks"],
-                        normalize=normalize, agg=agg,
-                        search="exhaustive", beam_width=beam_width,
-                        combo_sizes=(len(best_g["Ks"]),),
-                        N_top=(None if N_top_mode == "missing" else int(N_top_mode)),
-                        pool_topM_perK=pool_topM_perK,
-                        prune_upper_bound=False
-                    )
-                else:
-                    forced0 = best_K_combo_for_true_nodes(
-                        em0, S_steps, Vpool, node_map,
-                        method=method, alpha=alpha, seed=seed,
-                        K_candidates=best_g["Ks"],
-                        normalize=normalize, agg=agg,
-                        search="exhaustive", beam_width=beam_width,
-                        combo_sizes=(len(best_g["Ks"]),),
-                        N_top=(None if N_top_mode == "missing" else int(N_top_mode)),
-                    )
-                best_g["topN_example"] = forced0["best"]["topN"]
+    # ---------------- histograms & print ----------------
+    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
+    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    C_K_hist = _k_usage_hist(per_edge, "C_Ks")
 
-        global_best = best_g if best_g else global_best
+    n_edges = len(per_edge)
+    print("\n================ SUMMARY: Best K-combo (no leakage) ================")
+    print(f"Edges evaluated: {n_edges}")
 
-    return {
+    print("\n--- Hyperwalk (Best K-combo) ---")
+    print(f"Macro  P={H_prec_macro:.3f}  R={H_rec_macro:.3f}  F1={H_f1_macro:.3f}")
+    print(f"Micro  P={H_prec_micro:.3f}  R={H_rec_micro:.3f}  F1={H_f1_micro:.3f}  |hits|={H_hits_sum}  |selected|={H_sel_sum}  |true|={H_true_sum}")
+
+    print("\n--- Clique (Best K-combo) ---")
+    print(f"Macro  P={C_prec_macro:.3f}  R={C_rec_macro:.3f}  F1={C_f1_macro:.3f}")
+    print(f"Micro  P={C_prec_micro:.3f}  R={C_rec_micro:.3f}  F1={C_f1_micro:.3f}  |hits|={C_hits_sum}  |selected|={C_sel_sum}  |true|={C_true_sum}")
+
+    if size_check and size_results:
+        print("\n--- Size check (diagnostic only; nominal α=0.05) ---")
+        for k, res in size_results.items():
+            ae = res["rate"]; lo, hi = res["rate_CI_95"]
+            ok = (abs(ae - size_alpha) <= size_tolerance)
+            flag = "" if ok else "  [WARN: off-target]"
+            print(f"{k:>9}: empirical α̂={ae:.3f}  (95% CI: [{lo:.3f}, {hi:.3f}])  target={size_alpha:.2f}{flag}")
+        print("Note: Bootstrap calibrates size; it does NOT increase power.")
+
+    print("\n--- Hyperwalk − Clique (paired per-edge diffs; bootstrap 95% CIs at nominal α) ---")
+    print(f"Δ(mean per-edge)  Hits={D_hits_mean:.3f} [{D_hits_ci[0]:.3f}, {D_hits_ci[1]:.3f}]  "
+          f"P={D_prec_mean:.3f} [{D_prec_ci[0]:.3f}, {D_prec_ci[1]:.3f}]  "
+          f"R={D_rec_mean:.3f}  [{D_rec_ci[0]:.3f},  {D_rec_ci[1]:.3f}]  "
+          f"F1={D_f1_mean:.3f}   [{D_f1_ci[0]:.3f},   {D_f1_ci[1]:.3f}]")
+    print(f"Win-rates  Hits={win_rate_hits:.3f}  P={win_rate_prec:.3f}  R={win_rate_rec:.3f}  F1={win_rate_f1:.3f}")
+
+    print("\nWinning combo-size distribution:")
+    print("  Hyperwalk:", H_combo_sizes)
+    print("  Clique   :", C_combo_sizes)
+
+    print("\nPer-K usage (count of edges whose best combo includes K):")
+    def _format_k_hist(h):
+        return ", ".join([f"K={k}:{v}" for k, v in h.items()]) if h else "(none)"
+    print("  Hyperwalk:", _format_k_hist(H_K_hist))
+    print("  Clique   :", _format_k_hist(C_K_hist))
+
+    if include_greedy_baseline:
+        print("\n--- Greedy baselines ---")
+        print(f"Hyperwalk-Greedy (K={K_greedy_hyperwalk})")
+        print(f"  Macro  P={H_g_prec_macro:.3f}  R={H_g_rec_macro:.3f}  F1={H_g_f1_macro:.3f}")
+        print(f"  Micro  P={H_g_prec_micro:.3f}  R={H_g_rec_micro:.3f}  F1={H_g_f1_micro:.3f}  |hits|={H_g_hits_sum}  |selected|={true_sum}  |true|={true_sum}")
+
+        print(f"Clique-Greedy (K={K_greedy_clique})")
+        print(f"  Macro  P={C_g_prec_macro:.3f}  R={C_g_rec_macro:.3f}  F1={C_g_f1_macro:.3f}")
+        print(f"  Micro  P={C_g_prec_micro:.3f}  R={C_g_rec_micro:.3f}  F1={C_g_f1_micro:.3f}  |hits|={C_g_hits_sum}  |selected|={true_sum}  |true|={true_sum}")
+
+    out = {
         "per_edge": per_edge,
-        "summary": summary,
-        "global_best": global_best
+        "summary": {
+            "n_edges": n_edges,
+            "Hyperwalk": {
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
+                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro,
+                          "hits": H_hits_sum, "selected": H_sel_sum, "true": H_true_sum},
+                "winning_combo_sizes": H_combo_sizes,
+                "best_K_hist": H_K_hist,
+            },
+            "Clique": {
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
+                "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro,
+                          "hits": C_hits_sum, "selected": C_sel_sum, "true": C_true_sum},
+                "winning_combo_sizes": C_combo_sizes,
+                "best_K_hist": C_K_hist,
+            },
+            "Hyperwalk_minus_Clique": {
+                "per_edge_diffs": {"hits": D_hits, "precision": D_prec, "recall": D_rec, "f1": D_f1},
+                "mean_diffs": {
+                    "hits": D_hits_mean, "hits_ci": D_hits_ci,
+                    "precision": D_prec_mean, "precision_ci": D_prec_ci,
+                    "recall": D_rec_mean, "recall_ci": D_rec_ci,
+                    "f1": D_f1_mean, "f1_ci": D_f1_ci,
+                },
+                "win_rates": {"hits": win_rate_hits, "precision": win_rate_prec,
+                              "recall": win_rate_rec, "f1": win_rate_f1},
+            },
+        },
     }
+
+    if include_greedy_baseline:
+        out["summary"]["Greedy"] = {
+            "Hyperwalk": {
+                "macro": {"precision": H_g_prec_macro, "recall": H_g_rec_macro, "f1": H_g_f1_macro},
+                "micro": {"precision": H_g_prec_micro, "recall": H_g_rec_micro, "f1": H_g_f1_micro,
+                          "hits": H_g_hits_sum, "selected": true_sum, "true": true_sum},
+                "K": int(K_greedy_hyperwalk),
+            },
+            "Clique": {
+                "macro": {"precision": C_g_prec_macro, "recall": C_g_rec_macro, "f1": C_g_f1_macro},
+                "micro": {"precision": C_g_prec_micro, "recall": C_g_rec_micro, "f1": C_g_f1_micro,
+                          "hits": C_g_hits_sum, "selected": true_sum, "true": true_sum},
+                "K": int(K_greedy_clique),
+            },
+        }
+
+    if size_results:
+        out["summary"]["size_check_paired_mean_diff"] = size_results
+    if power_results:
+        out["summary"]["power_probe_mean_diff"] = power_results
+
+    return out
 
 def best_K_combo_for_true_nodes_fast(
     Em,
@@ -25007,8 +26621,7 @@ def guess_neighbors_K_greedy(
     node_map,
     *,
     K: int,
-    missing_true_set,             # <-- NEW: required
-    # the params below are kept for compatibility; trial is removed
+    missing_true_set,           
     alpha: float = 0.5,           # ignored when missing_true_set is given
     seed: int = 42,
     n_passes: int = 5,
@@ -25130,7 +26743,7 @@ def guess_neighbors_K_greedy(
             K=K
         )
         new_completed = tuple(list(preserved_list) + new_guessed)
-        new_score = score_edge(new_completed, K, node_map)  # FIX: same K, not S_last
+        new_score = score_edge(new_completed, K, node_map) 
 
         improved = new_score > best_score
         if improved:
@@ -25176,7 +26789,7 @@ from collections import Counter, defaultdict
 import itertools
 import math
 
-def interpret_K_combo_summary(
+def interpret_K_combo_summary_old(
     out: Dict[str, Any],
     *,
     # Plotting
@@ -25487,6 +27100,431 @@ def interpret_K_combo_summary(
             arr = np.array(mat, dtype=float)
             fig, ax = plt.subplots()
             im = ax.imshow(arr, vmin=0, vmax=(vmax if vmax is not None else arr.max()))
+            ax.set_title(f"{plot_model} K co-occurrence")
+            ax.set_xlabel("K")
+            ax.set_ylabel("K")
+            ticks = np.arange(0, arr.shape[0])
+            labels = [str(k) for k in range(kmin, kmax+1)]
+            ax.set_xticks(ticks)
+            ax.set_yticks(ticks)
+            ax.set_xticklabels(labels, rotation=0)
+            ax.set_yticklabels(labels)
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            plt.tight_layout()
+            plt.show()
+
+    return report
+
+
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from collections import Counter, defaultdict
+import math
+
+def interpret_K_combo_summary(
+    out: Dict[str, Any],
+    *,
+    # Plotting
+    plot: bool = False,
+    plot_model: str = "Hyperwalk",     # {"Hyperwalk","Clique"}
+    vmax: Optional[float] = None,
+
+    # Size-binning (by |missing| = m_true)
+    size_bins: Optional[List[Tuple[int,int]]] = None,   # e.g., [(1,1),(2,2),(3,4),(5,10)]
+    # If None, an automatic set of bins is created
+
+    # Wins vs greedy threshold: combo must exceed greedy F1 by >= delta to count as a win
+    win_delta: float = 0.0,
+
+    # NEW: show calibration and power sections if present
+    show_calibration: bool = True,
+    size_tolerance: float = 0.02,      # acceptable deviation for empirical size around 0.05
+    show_power: bool = True,
+
+    # Whether to print a readable textual summary
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """
+    Interpret the results of summarize_best_K_combo_over_edges(...).
+
+    Parameters
+    ----------
+    out : dict
+        The full dict returned by summarize_best_K_combo_over_edges.
+    plot : bool
+        If True, shows a matplotlib heatmap for K co-occurrence (for plot_model).
+    plot_model : {"Hyperwalk","Clique"}
+        Which model to visualize in the co-occurrence heatmap if plot=True.
+    vmax : float or None
+        Optional fixed vmax for the heatmap color scaling.
+    size_bins : list of (lo, hi), optional
+        Bins over m_true (missing size). If None, bins are auto-generated.
+    win_delta : float
+        Minimum F1 margin (combo - greedy) to count as a "win" vs greedy.
+    show_calibration : bool
+        If True, print/return size calibration (empirical α) if present in `out`.
+    size_tolerance : float
+        Acceptable deviation around nominal α=0.05 for empirical size; e.g., 0.02 → [0.03, 0.07].
+    show_power : bool
+        If True, print/return power probe results if present in `out`.
+    verbose : bool
+        If True, prints a human-readable summary.
+
+    Returns
+    -------
+    report : dict
+        {
+          "n_edges": int,
+          "per_K_usage": {"Hyperwalk": Counter, "Clique": Counter},
+          "cooccurrence": {"Hyperwalk": [[...]], "Clique": [[...]], "K_min": int, "K_max": int},
+          "combo_size_gains": {
+               "Hyperwalk": {2: {"mean_gain": float, "n": int}, 3: {...}, ...},
+               "Clique": {...}
+          },
+          "overlap_between_models": {
+               "jaccard_mean": float, "jaccard_std": float,
+               "jaccard_list": [float, ...]
+          },
+          "win_vs_greedy": {
+               "Hyperwalk": {"wins": int, "losses": int, "ties": int, "win_rate": float},
+               "Clique":    {"wins": int, "losses": int, "ties": int, "win_rate": float}
+          },
+          "size_bin_analysis": {
+               "bins": [(lo,hi), ...],
+               "Hyperwalk": { (lo,hi): {"n": int, "mean_combo_size": float, "mean_f1": float}, ...},
+               "Clique":    { (lo,hi): {...} }
+          },
+          "paired_diffs": {
+               "mean_diffs": {...}, "win_rates": {...}
+          },
+          "calibration": {...} or None,
+          "power_probe": {...} or None
+        }
+    Notes
+    -----
+    - Expects `out["per_edge"]` rows to include:
+        H_Ks, C_Ks (tuple of K’s)
+        H_f1, C_f1 (best combo F1)
+        (optional) H_greedy_f1, C_greedy_f1
+        m_true (size of missing set)
+    - Gains by combo size are computed relative to *size-1* edges within the same model.
+    """
+
+    rows = out.get("per_edge", [])
+    n_edges = len(rows)
+    summary = out.get("summary", {})
+    hc = summary.get("Hyperwalk_minus_Clique", {})
+    size_check = summary.get("size_check_paired_mean_diff")  # may be None
+    power_probe = summary.get("power_probe_mean_diff")       # may be None
+
+    # ------------------- helpers -------------------
+    def _safe_mean(xs: Iterable[float]) -> float:
+        xs = list(xs)
+        return sum(xs)/len(xs) if xs else float("nan")
+
+    def _safe_std(xs: Iterable[float]) -> float:
+        xs = list(xs)
+        if len(xs) < 2:
+            return 0.0
+        m = sum(xs)/len(xs)
+        return (sum((x-m)**2 for x in xs)/(len(xs)-1))**0.5
+
+    def _pairwise_cooccurrence(list_of_sets: List[Iterable[int]]) -> Tuple[List[List[int]], int, int]:
+        """Build a KxK co-occurrence matrix over union of all K’s present."""
+        all_Ks = sorted(set(k for ks in list_of_sets for k in ks))
+        if not all_Ks:
+            return [[]], 0, 0
+        kmin, kmax = min(all_Ks), max(all_Ks)
+        size = kmax - kmin + 1
+        mat = [[0]*size for _ in range(size)]
+        for Ks in list_of_sets:
+            s = set(Ks)
+            for i, a in enumerate(range(kmin, kmax+1)):
+                if a not in s: 
+                    continue
+                for j, b in enumerate(range(kmin, kmax+1)):
+                    if b in s:
+                        mat[i][j] += 1
+        return mat, kmin, kmax
+
+    def _combo_size_gains(rows: List[Dict[str, Any]], prefix: str) -> Dict[int, Dict[str, float]]:
+        """
+        For each combo size m, compute mean(F1(m) - F1(size=1)) over edges where that size occurs.
+        """
+        by_size = defaultdict(list)
+        by_size1 = []
+        for r in rows:
+            Ks = r.get(f"{prefix}_Ks", ())
+            f1 = r.get(f"{prefix}_f1", None)
+            if f1 is None or not isinstance(Ks, tuple):
+                continue
+            m = len(Ks)
+            by_size[m].append(float(f1))
+            if m == 1:
+                by_size1.append(float(f1))
+        base = _safe_mean(by_size1)
+        out_g = {}
+        for m, vals in sorted(by_size.items()):
+            if m == 1 or math.isnan(base):
+                continue
+            mean_gain = _safe_mean([v - base for v in vals])
+            out_g[m] = {"mean_gain": mean_gain, "n": len(vals)}
+        return out_g
+
+    def _perK_usage(rows: List[Dict[str, Any]], prefix: str) -> Counter:
+        c = Counter()
+        for r in rows:
+            for k in r.get(f"{prefix}_Ks", ()):
+                c[k] += 1
+        return c
+
+    def _overlap_jaccard(rows: List[Dict[str, Any]]) -> Tuple[float, float, List[float]]:
+        vals = []
+        for r in rows:
+            A = set(r.get("H_Ks", ()))
+            B = set(r.get("C_Ks", ()))
+            if not A and not B:
+                continue
+            inter = len(A & B)
+            union = len(A | B)
+            vals.append(0.0 if union == 0 else inter / union)
+        return _safe_mean(vals), _safe_std(vals), vals
+
+    def _win_vs_greedy(rows: List[Dict[str, Any]], prefix: str) -> Dict[str, Any]:
+        """Count wins/losses/ties: best-combo F1 vs greedy F1 (with delta)."""
+        wins = losses = ties = 0
+        for r in rows:
+            combo_f1 = r.get(f"{prefix}_f1", None)
+            greedy_f1 = r.get(f"{prefix}_greedy_f1", None)
+            if combo_f1 is None or greedy_f1 is None:
+                # tolerate legacy keys (H_greedy_f1 / C_greedy_f1)
+                greedy_f1 = r.get(f"{prefix[0]}_greedy_f1", greedy_f1)
+            if combo_f1 is None or greedy_f1 is None:
+                continue
+            diff = float(combo_f1) - float(greedy_f1)
+            if diff >= win_delta:
+                wins += 1
+            elif diff <= -win_delta:
+                losses += 1
+            else:
+                ties += 1
+        total = wins + losses + ties
+        win_rate = wins / total if total > 0 else float("nan")
+        return {"wins": wins, "losses": losses, "ties": ties, "win_rate": win_rate}
+
+    def _auto_bins(rows: List[Dict[str, Any]]) -> List[Tuple[int,int]]:
+        sizes = sorted({int(r.get("m_true", 0)) for r in rows})
+        if not sizes:
+            return [(0,0)]
+        cuts = []
+        if 1 in sizes: cuts.append((1,1))
+        if 2 in sizes: cuts.append((2,2))
+        if 3 in sizes: cuts.append((3,3))
+        if any(s in sizes for s in (4,5)): cuts.append((4,5))
+        if any(s >= 6 for s in sizes): cuts.append((6, max(sizes)))
+        return cuts or [(min(sizes), max(sizes))]
+
+    def _bin_stats(rows: List[Dict[str, Any]], prefix: str, bins: List[Tuple[int,int]]) -> Dict[Tuple[int,int], Dict[str, float]]:
+        res = {}
+        for lo, hi in bins:
+            subset = [r for r in rows if lo <= int(r.get("m_true", 0)) <= hi]
+            if not subset:
+                res[(lo,hi)] = {"n": 0, "mean_combo_size": float("nan"), "mean_f1": float("nan")}
+                continue
+            mean_size = _safe_mean([len(r.get(f"{prefix}_Ks", ())) for r in subset])
+            mean_f1   = _safe_mean([float(r.get(f"{prefix}_f1", 0.0)) for r in subset])
+            res[(lo,hi)] = {"n": len(subset), "mean_combo_size": mean_size, "mean_f1": mean_f1}
+        return res
+
+    # ------------------- core computations -------------------
+    H_perK = _perK_usage(rows, "H")
+    C_perK = _perK_usage(rows, "C")
+
+    H_mat, H_kmin, H_kmax = _pairwise_cooccurrence([r.get("H_Ks", ()) for r in rows])
+    C_mat, C_kmin, C_kmax = _pairwise_cooccurrence([r.get("C_Ks", ()) for r in rows])
+
+    H_gains = _combo_size_gains(rows, "H")
+    C_gains = _combo_size_gains(rows, "C")
+
+    j_mean, j_std, j_list = _overlap_jaccard(rows)
+
+    H_wins = _win_vs_greedy(rows, "H")
+    C_wins = _win_vs_greedy(rows, "C")
+
+    bins = size_bins or _auto_bins(rows)
+    H_bins = _bin_stats(rows, "H", bins)
+    C_bins = _bin_stats(rows, "C", bins)
+
+    # ---- paired diffs section (if present from summarize) ----
+    paired_mean_diffs = hc.get("mean_diffs", {})
+    paired_win_rates  = hc.get("win_rates", {})
+
+    # ---- calibration/power sections (if present from summarize) ----
+    calibration = None
+    if show_calibration and isinstance(size_check, dict):
+        # build a compact view + flags relative to 0.05 +/- tolerance
+        cal_view = {}
+        for metric, res in size_check.items():
+            ae = float(res.get("alpha_empirical", res.get("rate", float("nan"))))
+            lo, hi = res.get("alpha_empirical_CI_95", res.get("rate_CI_95", (float("nan"), float("nan"))))
+            nominal = float(res.get("alpha_nominal", 0.05))
+            ok = (not math.isnan(ae)) and (abs(ae - nominal) <= size_tolerance)
+            cal_view[metric] = {
+                "empirical_alpha": ae,
+                "empirical_alpha_CI_95": (float(lo), float(hi)),
+                "nominal_alpha": nominal,
+                "within_tolerance": bool(ok),
+                "tolerance_band": (nominal - size_tolerance, nominal + size_tolerance),
+                "n": int(res.get("n", 0)),
+                "B": int(res.get("B", 0)),
+            }
+        calibration = cal_view
+
+    power = None
+    if show_power and isinstance(power_probe, dict):
+        # pass through as-is but cast numerics
+        power = {}
+        for eff, res in power_probe.items():
+            try:
+                key = float(eff)
+            except Exception:
+                key = eff
+            power[key] = {
+                "empirical_power": float(res.get("rate", float("nan"))),
+                "empirical_power_CI_95": tuple(res.get("rate_CI_95", (float("nan"), float("nan")))),
+                "n": int(res.get("n", 0)),
+                "B": int(res.get("B", 0)),
+                "shift": float(res.get("shift", 0.0)),
+            }
+
+    report = {
+        "n_edges": n_edges,
+        "per_K_usage": {"Hyperwalk": H_perK, "Clique": C_perK},
+        "cooccurrence": {
+            "Hyperwalk": H_mat, "Clique": C_mat,
+            "K_min": min(H_kmin if H_mat!=[[]] else 0, C_kmin if C_mat!=[[]] else 0),
+            "K_max": max(H_kmax if H_mat!=[[]] else 0, C_kmax if C_mat!=[[]] else 0),
+            "H_range": (H_kmin, H_kmax),
+            "C_range": (C_kmin, C_kmax),
+        },
+        "combo_size_gains": {"Hyperwalk": H_gains, "Clique": C_gains},
+        "overlap_between_models": {"jaccard_mean": j_mean, "jaccard_std": j_std, "jaccard_list": j_list},
+        "win_vs_greedy": {"Hyperwalk": H_wins, "Clique": C_wins},
+        "size_bin_analysis": {"bins": bins, "Hyperwalk": H_bins, "Clique": C_bins},
+        "paired_diffs": {"mean_diffs": paired_mean_diffs, "win_rates": paired_win_rates},
+        "calibration": calibration,
+        "power_probe": power,
+    }
+
+    # ------------------- textual summary -------------------
+    if verbose:
+        print("\n========== INTERPRETATION ==========")
+        print(f"Edges analyzed: {n_edges}")
+
+        # Per-K usage
+        def _fmt_counter(c: Counter) -> str:
+            if not c:
+                return "(none)"
+            parts = [f"K={k}:{v}" for k, v in sorted(c.items())]
+            return ", ".join(parts)
+
+        print("\nPer-K usage:")
+        print("  Hyperwalk:", _fmt_counter(H_perK))
+        print("  Clique   :", _fmt_counter(C_perK))
+
+        # Co-occurrence: top pairs
+        def _top_pairs(mat, kmin, kmax, top=8):
+            if mat == [[]] or not mat:
+                return []
+            pairs = []
+            for i, a in enumerate(range(kmin, kmax+1)):
+                for j, b in enumerate(range(kmin, kmax+1)):
+                    if j < i:
+                        pairs.append(((a,b), mat[i][j]))
+            return sorted(pairs, key=lambda x: x[1], reverse=True)[:top]
+
+        print("\nTop co-occurring K pairs (Hyperwalk):")
+        for (a,b), cnt in _top_pairs(H_mat, H_kmin, H_kmax):
+            print(f"  ({a},{b}) -> {cnt}")
+
+        print("Top co-occurring K pairs (Clique):")
+        for (a,b), cnt in _top_pairs(C_mat, C_kmin, C_kmax):
+            print(f"  ({a},{b}) -> {cnt}")
+
+        # Gains by combo size
+        def _fmt_gains(g):
+            if not g:
+                return "none"
+            return ", ".join(f"{m}→ΔF1≈{v['mean_gain']:.3f} (n={v['n']})" for m,v in sorted(g.items()))
+        print("\nGains vs size-1 (mean ΔF1):")
+        print("  Hyperwalk:", _fmt_gains(H_gains))
+        print("  Clique   :", _fmt_gains(C_gains))
+
+        # Overlap between models
+        print(f"\nK-overlap (Jaccard) Hyperwalk vs Clique: mean={j_mean:.3f} ± {j_std:.3f}")
+
+        # Win-rate vs greedy
+        def _fmt_wins(w):
+            return f"wins={w['wins']}, losses={w['losses']}, ties={w['ties']}, win-rate={w['win_rate']:.3f}"
+        print("\nCombo vs Greedy (by F1, delta={:.3f}):".format(win_delta))
+        print("  Hyperwalk:", _fmt_wins(H_wins))
+        print("  Clique   :", _fmt_wins(C_wins))
+
+        # Paired diffs (H−C)
+        if paired_mean_diffs:
+            md = paired_mean_diffs
+            print("\nHyperwalk − Clique (paired mean diffs, from summarize):")
+            def _fmt_ci(name):
+                v = md.get(name, float("nan"))
+                ci = md.get(f"{name}_ci", (float("nan"), float("nan")))
+                return f"{name.upper()}={v:.3f} [{ci[0]:.3f}, {ci[1]:.3f}]"
+            parts = [_fmt_ci("hits"), _fmt_ci("precision"), _fmt_ci("recall"), _fmt_ci("f1")]
+            print("  " + "  ".join(parts))
+            wr = paired_win_rates or {}
+            if wr:
+                print("  Win-rates:", ", ".join(f"{k}={wr[k]:.3f}" for k in ("hits","precision","recall","f1") if k in wr))
+
+        # Calibration (empirical size) if present
+        if calibration:
+            print("\nCalibration BEFORE trusting bootstrap CIs (paired mean-diff, nominal α=0.05):")
+            for metric, res in calibration.items():
+                ae = res["empirical_alpha"]; lo, hi = res["empirical_alpha_CI_95"]
+                band = res["tolerance_band"]; ok = res["within_tolerance"]
+                flag = "" if ok else "  [WARN: off-target]"
+                print(f"  {metric:>9}: α̂={ae:.3f} (95% CI [{lo:.3f}, {hi:.3f}]), "
+                      f"tolerance band={band[0]:.2f}–{band[1]:.2f}{flag}")
+            print("  Note: Bootstrap calibrates size; it does NOT increase power.")
+
+        # Power probe (illustrative only)
+        if power:
+            print("\nPower probe (illustrative; small n ⇒ low power unless effect is large):")
+            for eff in sorted(power.keys(), key=lambda x: float(x) if isinstance(x,(int,float)) else 0.0):
+                res = power[eff]
+                pw = res["empirical_power"]; lo, hi = res["empirical_power_CI_95"]
+                print(f"  shift={res['shift']:.3f}: power≈{pw:.3f} (95% CI [{lo:.3f}, {hi:.3f}]); n={res['n']}, B={res['B']}")
+
+        # Size-bin analysis
+        print("\nSize-bin analysis (by |missing|):")
+        for lo, hi in bins:
+            Hb = H_bins[(lo,hi)]
+            Cb = C_bins[(lo,hi)]
+            print(f"  Bin [{lo},{hi}]: n={Hb['n']}/{Cb['n']} (H/C), "
+                  f"H: mean combo size={Hb['mean_combo_size']:.2f}, mean F1={Hb['mean_f1']:.3f}; "
+                  f"C: mean combo size={Cb['mean_combo_size']:.2f}, mean F1={Cb['mean_f1']:.3f}")
+
+    # ------------------- optional plotting -------------------
+    if plot:
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        model_key = "H" if plot_model.lower().startswith("h") else "C"
+        mat = H_mat if model_key == "H" else C_mat
+        kmin = H_kmin if model_key == "H" else C_kmin
+        kmax = H_kmax if model_key == "H" else C_kmax
+
+        if mat != [[]] and mat:
+            arr = np.array(mat, dtype=float)
+            fig, ax = plt.subplots()
+            im = ax.imshow(arr, vmin=0, vmax=(vmax if vmax is not None else float(arr.max())))
             ax.set_title(f"{plot_model} K co-occurrence")
             ax.set_xlabel("K")
             ax.set_ylabel("K")

@@ -40,9 +40,9 @@ def main(cfg: DictConfig):
 
         run_hyperedge_prediction(
         H, edge_role_mapping, cfg,
-        k_range=cfg['experiments'][experiment_type]['params']['K_max_range'], k_step=cfg['experiments'][experiment_type]['params']['k_step'],
-        num_trials=cfg['experiments'][experiment_type]['params']['num_trials'], ratio_split=cfg['experiments'][experiment_type]['params']['ratio_split'],
-        size_bins=intervals, seeds=cfg['experiments'][experiment_type]['params']['trials_seeds'],
+        K=cfg['experiments'][experiment_type]['params']['K'],
+        num_folds=cfg['experiments'][experiment_type]['params']['num_folds'], ratio_split=cfg['experiments'][experiment_type]['params']['ratio_split'],
+        size_bins=intervals, seeds=cfg['experiments'][experiment_type]['params']['folds_seeds'],
     )
     else:
         raise ValueError(f"Experiment type '{experiment_type}' is not recognized or not implemented.")

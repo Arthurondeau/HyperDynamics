@@ -36,7 +36,7 @@ import numpy as np
 import gc
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 
-def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds: list = None):
+def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: DictConfig, num_folds: int = 10, seeds: list = None):
     """
     Check if the hypergraph random walk can be reduced to a random walk on an undirected graph.
     This function generates Em and Eo sets from the hypergraph, check if the random walk on the hypergraph is reversible for each Eo set.
@@ -59,7 +59,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
     experiment_type = cfg.experiments.experiment_type
     splits = generate_connected_Em_Eo_split_from_H_old(
         H,
-        num_trials=num_trials,
+        num_folds=num_folds,
         ratio=cfg['experiments'][experiment_type]['params']['ratio_split'],
         seeds=seeds,cfg=cfg
     )
@@ -96,7 +96,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
             f.write("N_walks: {}\n".format(cfg['experiments'][experiment_type]['params']['N_walks']))
             f.write("K: {}\n".format(cfg['experiments'][experiment_type]['params']['walk_length']))
             f.write("Base seed: {}\n".format(cfg['experiments'][experiment_type]['params']['base_seed']))
-            f.write("trial seed: {}\n".format(cfg['experiments'][experiment_type]['params']['trials_seeds']))
+            f.write("trial seed: {}\n".format(cfg['experiments'][experiment_type]['params']['folds_seeds']))
             f.write("ratio split: {}\n".format(cfg['experiments'][experiment_type]['params']['ratio_split']))
         np.save(out_path, mat)
         np.save(Eo_path,Eo)
@@ -110,7 +110,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
     max_workers = max(1, (os.cpu_count() or 2) - 1)  # leave 1 core free
     max_inflight = max_workers * 2                    # small queue to bound memory
 
-    trial_counter = 0
+    trial_counter = 1
     inflight = set()
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:

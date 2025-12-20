@@ -439,10 +439,18 @@ def step_distributions_from_paths(paths_by_start, V, K):
         for t in range(1, K + 1):
             # endpoints at step t for start i
             col = arr[:, t]
+            if (col < 0).any() or (col >= V).any():
+                raise ValueError("Node indices in paths must be in [0, V-1].")
             counts = np.bincount(col, minlength=V)
             P_steps[t, i, :] = counts / float(N_i)
 
-    return P_steps[1:]  # return only steps 1..K, not the identity at step 0
+
+    P_out = P_steps[1:]
+    ok, info = check_row_stochastic_3d(P_out, tol=1e-10, allow_zero_rows=False)
+    if not ok:
+        raise ValueError(f"P_steps not row-stochastic: {info}")
+
+    return P_out
 
 import numpy as np
 from typing import Optional
@@ -535,7 +543,7 @@ def score_steps_matrixes_NMC_RW(
         if method == 'sum':
             S_k[K-1,:,:] = (np.sum(P_steps[0:K, :, :], axis=0))/K  # sum over t=1..K
         elif method == 'no_sum':
-            S_k[K-1,:,:] = P_steps[K-1, :, :]  # sum over t=1..K
+            S_k[K-1,:,:] = P_steps[K-1, :, :]  # no sum over t=1..K
     return S_k
 
 
@@ -742,3 +750,62 @@ def aggregate_P_steps_no_start_with_progress(
     row_sums[row_sums == 0] = 1.0
     P_steps /= row_sums
     return P_steps
+
+
+
+
+import numpy as np
+
+def check_row_stochastic_3d(P, tol=1e-12, allow_zero_rows=True, clip_tiny_negatives=True):
+    """
+    Check that a 3D stack of matrices P (T, V, V) is row-stochastic per slice.
+
+    Returns:
+        ok (bool), info (dict)
+        info = {
+          "zero_row_count": int,
+          "negative_count": int,
+          "bad_sum_rows": {t: [row_idx, ...], ...},
+          "max_sum_deviation": float,
+          "shape": tuple,
+        }
+    """
+    T, V, _ = P.shape
+    bad_sum_rows = {}
+    zero_rows = 0
+    negative_count = 0
+    max_dev = 0.0
+
+    # Optionally clip tiny numerical negatives
+    if clip_tiny_negatives:
+        P[P < 0.0] = np.where(P[P < 0.0] > -tol, 0.0, P[P < 0.0])
+    negative_count = int((P < -tol).sum())
+
+    for t in range(T):
+        M = P[t]
+        row_sums = M.sum(axis=1)
+        # rows we enforce (skip true zero-rows if allowed)
+        if allow_zero_rows:
+            mask = row_sums > tol
+            zero_rows += int((~mask).sum())
+        else:
+            mask = np.ones(V, dtype=bool)
+
+        dev = np.abs(row_sums[mask] - 1.0)
+        if dev.size:
+            max_dev = max(max_dev, float(dev.max()))
+        bad_idx = np.where(dev > tol)[0]
+        if bad_idx.size:
+            # Map back to original row indices
+            enforced_rows = np.flatnonzero(mask)
+            bad_sum_rows[t] = enforced_rows[bad_idx].tolist()
+
+    ok = (len(bad_sum_rows) == 0) and (negative_count == 0 or clip_tiny_negatives) and (allow_zero_rows or zero_rows == 0)
+    info = {
+        "zero_row_count": zero_rows,
+        "negative_count": negative_count,
+        "bad_sum_rows": bad_sum_rows,
+        "max_sum_deviation": max_dev,
+        "shape": P.shape,
+    }
+    return ok, info

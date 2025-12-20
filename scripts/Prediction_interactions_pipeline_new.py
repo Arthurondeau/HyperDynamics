@@ -8,7 +8,10 @@ import xgi
 import pandas as pd
 from tqdm import tqdm
 import traceback
-
+import matplotlib.pyplot as plt
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import os
 from src.utils.utils import (
     generate_connected_Em_Eo_split_from_H_old,
     generate_connected_Em_Eo_split_from_H,
@@ -50,7 +53,7 @@ from src.utils.utils import (
     plot_avg_true_and_bestK1_rank_clique_vs_hyper,
     compute_avg_true_and_bestK1_rank_among_negatives_over_K,
     guess_neighbors_multik_rankvote,
-    steps_score_propflow,
+    steps_score_propflow_weighted,
     compute_avg_true_and_bestK1_rank_among_negatives_over_K_CONSISTENCY,
     diagnose_true_rank_stability,
     infomap_partition_from_transition,
@@ -97,15 +100,19 @@ from src.utils.utils import (
     bootstrap_ci_over_edges,
     summarize_best_K_combo_over_edges_parallel,
     interpret_K_combo_summary,
+    analyze_em_overlap_from_summary,
+    compare_combo_regimes,
+    _split_key,
 )
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 
-from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow)
+from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
 from src.utils.MC_utils import (
     compute_stationary_distribution,
     is_row_stochastic,
     
 )
+from src.utils.edge_pred_diagnostic import edge_participation_diversity_diagnostic, linegraph_distance_diagnostic, show_example_Em_with_sets, pair_cooccurrence_missing_preserved_by_group, compare_degree_h_only_corrects_vs_others_W, find_edges_whose_permutations_flip_group_full, render_flip_report_text, export_flip_reports_jsonl, separation_metrics_A_vs_B, save_summary_as_json
 from src.utils.sampling_utils import (guess_neighbors_partition,mean_correct_ratio_from_Ems, correct_ratios_from_Ems, all_correct_ratios_from_Ems)
 from collections import defaultdict
 import os
@@ -548,21 +555,18 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
 
 
 
-def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), seed=42, trial=0):
-    import xgi
-    from src.utils.utils import (
-        compute_hyperedge_scores,
-        score_walk_matrix_sparse,
-    )
+def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
+    ### Setup experiment scoring parameters ###
+
     experiment_type = cfg['experiments']['experiment_type']
     scoring_methods = cfg.experiments[experiment_type]['score_methods']
     similarity_method = cfg['experiments'][experiment_type]['similarity_method']
-    
+
     ##### Sanity checks ##### 
     Heo = xgi.Hypergraph()
     Heo.add_edges_from(Eo)
 
-    # Check connectivity of Eo
+    ## Check connectivity of Eo
     components = list(xgi.connected_components(Heo))
     if len(components) > 1:
         raise ValueError(
@@ -574,6 +578,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     components_Em = list(xgi.connected_components(Hem))
     print(f"Number of components in Hem: {len(components_Em)}")
 
+    ## Check for duplicate edges in Eo
     all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
     duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
     if duplicates:
@@ -581,7 +586,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
             f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
             "This is not allowed."
         )
-    #check that non edge is empty
+    ## Check that non edge is empty
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
     
@@ -591,42 +596,13 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     edge_map, node_map = build_maps(Eo)
     Em = canonicalize_edge_list(Em)
 
-
-    ### Generate Ef (negative samples) ###
-    experiment_type = cfg['experiments']['experiment_type']
-    negative_sampling_method = cfg['experiments'][experiment_type]['negative_sampling_method']
-    param_negative_sampling = cfg['experiments'][experiment_type][negative_sampling_method]['param']
-
-    if negative_sampling_method is None:
-        print(f"No negative sampling method found for experiment type '{experiment_type}'. Skipping trial.")
-        return None
-
-    method_map = {
-        'degree_method': generate_degree_negative_samples_k_replace,
-        'alpha_method': generate_alpha_negative_samples,
-        'k_replace_method': generate_negative_samples_k_replace,
-    }
-
-    if negative_sampling_method not in method_map:
-        raise ValueError(f"Unknown negative sampling method: {negative_sampling_method}")
-
-    Hem = xgi.Hypergraph()
-    Hem.add_edges_from(Em)
-
     
-    # Filter Ef and Em by size range
+    # Filter Em by size range
     Em = [e for e in Em if size_range[0] <= len(e) <= size_range[1]]
 
     print(f"Filtered Em: {len(Em)} edges within size range {size_range}")
 
-    ### Parameters Edge Prediction ### 
-    trial_guess = cfg['experiments'][experiment_type]['params']['guess_trials']
-    alpha = cfg['experiments'][experiment_type]['params']['alpha']
-    n_passes = cfg['experiments'][experiment_type]['params']['n_passes']
-    guess_trials_seeds = cfg['experiments'][experiment_type]['params']['guess_trials_seeds']
-    print("Computing Scores for Hyperwalk")
-    
-    
+    print('Generating Random Walk Matrices R and W')
     ### HYPERWALK ###
     V = len(node_map)
     _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)         ## R and W are needed for the clique projection as well. Here they are un-normalized.
@@ -650,84 +626,21 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
 
     if node_map_saved != node_map:
         print("Maps differ (could be a permutation).")
+    print('Matrices R and W generated successfully.')
 
+
+
+    print('Loading Non-Markovian transition matrix for Hyperwalk')
     # Load P_steps_hyper
     P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
-    print("Guessing neighbors for Hyperwalk")
-    ### GUESS NEIGHBORS FOR HYPERWALK ###
-
-    """
-    # --------------------- Example outer loop with progress + storage --------------------- #
-    hyper_trials_over_k = {}
-    for K in range(1,2):  
-        hyperwalk_guesses = {}
-        for em in tqdm(Em, desc="Guessing neighbors", unit="edge"):
-            key = edge_key(em, ordered=False)  # hashable key (frozenset)
-            trials_hyper, duplicates_count = guess_neighbors_refine_all_trials(
-                em,
-                S_steps=S_steps_hyperwalk,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=trial_guess, 
-                alpha=alpha,
-                #lambda_retention=1,
-                n_passes=n_passes,
-                #L=L,
-                K=K,
-                seed=guess_trials_seeds,
-                #seed=42,
-
-            )
-            # Store list of trials for this edge
-            hyperwalk_guesses[key] = trials_hyper
-        # --------------------------------------------------------------------------------------- #
-        # Compute mean correct ratio for hyperwalk guesses
-        hyperwalk_global_summary = ratios_correct_over_theoretical(hyperwalk_guesses, Eo)
-        print('HYPERWALK SUMMARY', hyperwalk_global_summary)
-        trials_results_hyperwalk = per_trial_correct_from_Ems(hyperwalk_guesses, edge_key, Em)
-        
-        print('trials_results_hyperwalk',trials_results_hyperwalk)
-        hyper_trials_over_k[K] = hyperwalk_guesses
-    print('hyper_trials_over_k', hyper_trials_over_k)
     
-    # --------------------------------------------------------------------------------------- #
-    ### EDVW HYPERGRAPH WALK ###
-    print("Computing Scores for EDVW hypergraph Walk")
-    P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
-    P_EDVW_Hyper = sp.csr_matrix(P_EDVW_Hyper)
-    # Compute scores for EDVW hypergraph Walk
-    S_steps_EDVW_hyper, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
-    print("Guessing neighbors for EDVW hypergraph Walk")
-    EDVW_hypergraph_guesses = {}
-    for em in tqdm(Em, desc="Guessing neighbors", unit="edge"):
-        key = edge_key(em, ordered=False)  # hashable key (frozenset)
-        trials, duplicates_count = guess_neighbors_refine_all_trials(
-            em,
-            S_steps=S_steps_EDVW_hyper,
-            Vpool=list(node_map.keys()),
-            node_map=node_map,
-            trial=trial_guess,        # e.g., run 3 trials per edge
-            alpha=alpha,
-            n_passes=n_passes,
-            seed=guess_trials_seeds,
-        )
-        # Store list of trials for this edge
-        EDVW_hypergraph_guesses[key] = trials
 
-    EDVW_hypergraph_global_summary = ratios_correct_over_theoretical(EDVW_hypergraph_guesses, Eo)
-    print('EDVW HYPERGRAPH SUMMARY', EDVW_hypergraph_global_summary)
-
-    trials_results_edvw_hypergraph = per_trial_correct_from_Ems(EDVW_hypergraph_guesses, edge_key, Em)
-    
-    print('trials_results_edvw_hypergraph',trials_results_edvw_hypergraph)
-    """
-
-
+    print('Computing EDVW transition matrices')
     ### EDVW HYPERGRAPH ### 
     P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
     P_EDVW_Hyper = sp.csr_matrix(P_EDVW_Hyper)
-    # Compute scores for EDVW hypergraph Walk
-    
+
+    print('Computing EDVW CLIQUE transition matrices')
     ### EDVW CLIQUE GRAPH ###
     P_EDVW_clique = compute_clique_P(R,W)
     P_EDVW_clique = sp.csr_matrix(P_EDVW_clique)
@@ -736,787 +649,179 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K=10, size_range=(2, 5), s
     hyper_trials_over_k = {}
     records_per_K = {}
 
-    for K in [100]:
 
+    ############# SCORE MATRICES #############
 
-
+    if cfg['experiments'][experiment_type]['similarity_type'] == 'similarity':
         ### SCORES OF HYPERWALK & CLIQUE ###   
-        V_pool = list(node_map.keys())
         S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method,K_range=K)
         S_steps_EDVW_clique, _ = steps_score_walk_matrix(P_EDVW_clique, K=K, method=similarity_method)
         #S_steps_hyperwalk, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
-
+    if cfg['experiments'][experiment_type]['similarity_type'] == 'propflow':
         # 1) Build PropFlow score tensor
-        #S_steps_EDVW_clique, _ = steps_score_propflow(P_EDVW_clique, K)
-        #S_steps_hyperwalk = score_steps_matrixes_NMC_RW_propflow(S_steps= P_steps_hyper, method="cumsum",K_range=K)
-        EDVW_clique_guesses = {}
-        EDVW_hypergraph_guesses = {}
-        all_trials = []   # will hold trials for BOTH models over ALL Em
-        ### LIKEHOOD GUESSING ###
-        Vpool = list(node_map.keys())
-
-        """
-        #### MAIN GRID SEARCH CALL ####
-        search_result = grid_search_K_ranges_for_sources(
-            Em_list=Em,
-            Vpool=Vpool,
-            node_map=node_map,
-            models={"Hyperwalk": S_steps_hyperwalk, "Clique": S_steps_EDVW_clique},
-            K_max=K,
-
-            candidate_starts=(20,30),
-            candidate_lengths=(1,5,10,15,20,30,40),
-
-            sources=("topN","consecutive","intersection"),
-
-            N_top=100, alpha=alpha, n_trials=1, method="js_generalized", seed=123,
-            rerank_topN=100, rerank_pool_from_bars=True,
-
-            do_greedy_baseline=True, K_greedy=3,
-
-            verbose=True,                         # ← prints every job with flush
-            write_log_path="grid_progress.csv",   # ← optional: tail -f this file
-        )
-
-        from pprint import pprint
-        print("\n=== BEST RANGES PER MODEL & SOURCE ===")
-        pprint(search_result["best"])
-        """
-        
-        ### SUPERVISED GRID SEARCH FOR BEST K COMBO FOR EACH EDGE ###
-
-        summary = summarize_best_K_combo_over_edges(
-            Em_list=Em,
-            Vpool=Vpool,
-            node_map=node_map,
-            S_steps_hyperwalk=S_steps_hyperwalk,
-            S_steps_clique=S_steps_EDVW_clique,
-            method="js_generalized",
-            alpha=0.5,
-            seed=42,
-            K_candidates=range(1,100),
-            normalize="rank",
-            agg="mean",
-            search="exhaustive",          # or "exhaustive" if K small
-            combo_sizes=(1,2,3,4,6,8,10,20,30,50),
-            beam_width=25,
-            N_top_mode="missing",   # Top-|missing| per edge
-            candidate_pool=None,
-            verbose_edges=False,    # set True if you still want per-edge prints
-        )
-
-
-        ## ANALYSE RESULTS ## 
-        interpret_K_combo_summary(summary)
-        print('Best K hist Hyperwalk',summary["summary"]["Hyperwalk"]["best_K_hist"])
-        print('Best K hist Clique',summary["summary"]["Clique"]["best_K_hist"])
-
-        ## SUPERVISED GRID SEARCH FOR BEST K COMBO OVER ALL Edges ##
-        # --- Hyperwalk ---
-        sum_h = summarize_best_K_combo_over_edges_parallel(
-            Em_list=Em,
-            S_steps=S_steps_hyperwalk,
-            Vpool=Vpool,
-            node_map=node_map,
-            method="js_generalized",
-            alpha=0.5, seed=42,
-            K_candidates=range(1,50),
-            normalize="rank", agg="mean",
-            search="beam", beam_width=25,
-            combo_sizes=(1,2,3),
-            global_objective="micro_f1",
-            N_top_mode="missing",
-            n_jobs=8,
-            use_fast=True,
-            pool_topM_perK=200,
-            prune_upper_bound=True,
-            do_global_search=True,
-            global_beam_width=15,
-            global_combo_sizes=(1,2,3),
-            show_progress=True,
-            progress_desc="Per-edge K-combo search (Hyperwalk)"
-        )
-
-        # --- Clique ---
-        sum_c = summarize_best_K_combo_over_edges_parallel(
-            Em_list=Em,
-            S_steps=S_steps_EDVW_clique,
-            Vpool=Vpool,
-            node_map=node_map,
-            method="js_generalized",
-            alpha=0.5, seed=42,
-            K_candidates=range(1,50),
-            normalize="rank", agg="mean",
-            search="beam", beam_width=25,
-            combo_sizes=(1,2,3),
-            global_objective="micro_f1",
-            N_top_mode="missing",
-            n_jobs=8,
-            use_fast=True,
-            pool_topM_perK=200,
-            prune_upper_bound=True,
-            do_global_search=True,
-            global_beam_width=15,
-            global_combo_sizes=(1,2,3),
-            show_progress=True,
-            progress_desc="Per-edge K-combo search (Hyperwalk)"
-        )
-
-
-        ## RESULTS 
-
-        print_model_summary("Hyperwalk", sum_h)
-        print_model_summary("Clique",    sum_c)
-
-        for name, summary in [("Hyperwalk", sum_h), ("Clique", sum_c)]:
-            meanF1, lo, hi = bootstrap_ci_over_edges(summary, metric="micro_f1", B=1000)
-            print(f"{name} bootstrap mean micro-F1 = {meanF1:.3f} (95% CI [{lo:.3f}, {hi:.3f}])")
-
-
-        ### UNSUPERVISED SELECTION OF K RANGES + CONSENSUS TOP-N ###
-
-        # Hyperwalk (unsupervised)
-        unsup_h = unsupervised_select_Ks_and_consensus_topN(
-            Em, S_steps_hyperwalk, Vpool, node_map,
-            method="js_generalized",
-            alpha=0.5, seed=42,
-            K_candidates=range(1,51),   # or None for all
-            normalize="rank",
-            select_budget=5,            # choose up to 5 K’s
-            beta_diversity=0.7,         # encourage diversity across K
-            gamma_longwalk=0.3,         # bias toward longer walks
-            N_top=None                  # default: |missing| inferred from alpha
-        )
-
-        # Clique (unsupervised)
-        unsup_c = unsupervised_select_Ks_and_consensus_topN(
-            Em, S_steps_EDVW_clique, Vpool, node_map,
-            method="js_generalized",
-            alpha=0.5, seed=42,
-            K_candidates=range(1,51),
-            normalize="rank",
-            select_budget=5,
-            beta_diversity=0.7,
-            gamma_longwalk=0.3,
-            N_top=None
-        )
-        
-        print("Hyperwalk  → Ks:", unsup_h["selected_Ks"], "weights:", unsup_h["weights"], "TopN:", unsup_h["topN"])
-        print("Clique     → Ks:", unsup_c["selected_Ks"], "weights:", unsup_c["weights"], "TopN:", unsup_c["topN"])
-        
-        for em in tqdm(Em, desc="Guessing neighbors (Hyperwalk + Clique)", unit="edge"):
-            key = edge_key(em, ordered=False)
-            print("Em being processed", em)
-            ### ANALYZE STABILITY + TOP-N OVER K FOR BOTH MODELS ###
-            results_perK = plot_topN_scored_perK_panels(
-            Em=em,
-            S_steps_models=[S_steps_hyperwalk, S_steps_EDVW_clique],
-            Vpool=list(node_map.keys()),
-            node_map=node_map,
-            labels=["Hyperwalk","Clique"],
-            N_top=2*len(em),
-            alpha=0.5,
-            seed=42,
-            method="js_generalized",
-            K_group_size=2,
-            do_plots=True,
-            )
-            ### FIND THE OPTIMAL K-RANGES FROM GRID SEARCH ###
-            # HYPERWALK
-            res_h = best_K_combo_for_true_nodes(
-                em, S_steps_hyperwalk, Vpool, node_map,
-                method="js_generalized",
-                alpha=0.5, seed=42,            # or pass missing_true_set=...
-                K_candidates=range(1, 51),     # try K=1..50
-                normalize="rank",
-                agg="mean",
-                search="exhaustive", beam_width=25,  # fast & strong; use "exhaustive" if K small
-                combo_sizes=(1,2,3,4,10,20,30,50),         # try sizes 1..4
-            )
-            ### PRINT BEST RESULTS ###
-            print("HYPERWALK best Ks:", res_h["best"]["Ks"],
-                "hits:", res_h["best"]["hits"],
-                "P/R/F1:", res_h["best"]["precision"], res_h["best"]["recall"], res_h["best"]["f1"])
-            print("Top-N under best combo:", res_h["best"]["topN"][:10])
-            # CLIQUE
-
-            res_c = best_K_combo_for_true_nodes(
-                em, S_steps_EDVW_clique, Vpool, node_map,
-                method="js_generalized",
-                alpha=0.5, seed=42,            # or pass missing_true_set=...
-                K_candidates=range(1, 51),     # try K=1..50
-                normalize="rank",
-                agg="mean",
-                search="exhaustive", beam_width=25,  # fast & strong; use "exhaustive" if K small
-                combo_sizes=(1,2,3,4,10,20,30,50),         # try sizes 1..4
-            )
-
-            print("CLIQUE best Ks:", res_c["best"]["Ks"],
-                "hits:", res_c["best"]["hits"],
-                "P/R/F1:", res_c["best"]["precision"], res_c["best"]["recall"], res_c["best"]["f1"])
-            print("Top-N under best combo:", res_c["best"]["topN"][:len(em)])
-
-
-            
-            """
-            # --- stability + Top-N info for BOTH models ---
-            results = plot_topN_stability_over_K_for_models(
-                em, [S_steps_hyperwalk, S_steps_EDVW_clique], Vpool, node_map,
-                N_top=50, n_trials=1,
-                common_nodes_source=['topN','consecutive','intersection'],
-                topN_range=(1,20),
-                consecutive_range=(1,40),
-                intersection_range=(1,20),
-                labels=['Hyperwalk','Clique'],
-                # Optional reranking:
-                rerank_topN=50,
-                rerank_pool_from_bars=True,
-                alpha=alpha,
-                seed=42,
-                # Restrictive feature:
-                do_restrictive_plots=False,
-                restrictive_sources=['topN','consecutive','intersection'],
-                restrictive_K_range=(90,100),  # e.g., compare full vs K=3..5
-                restrictive_topN=20,        # compare Top-20 vs Top-20
-                restrictive_pool_from_bars=True,
-            )
-
-            
-
-            model_label = "Hyperwalk"   # or "Clique"
-            source = "topn"             # "topn" | "consecutive" | "intersection" (lowercase)
-            # restrictive analysis for Clique model
-            topN_nodes = results["topN_nodes"][model_label]
-
-
-
-            rr = results["reranked_topN"][model_label][source]   # ← this is a list of dicts
-            stable_pool = [d["node"] for d in rr]
-            print("size stable pool", len(stable_pool))
-            print('number of trials missing true sets', len(results["missing_true_sets"]))
-            res = plot_subset_evolution_over_K(
-                em,
-                topN_nodes,
-                alpha=alpha,
-                n_trials=len(results["missing_true_sets"]),
-                subset_size=4,
-                subset_N_limit=15,
-                max_subsets_to_show=None,
-                label=model_label,
-                do_plots=False,  # or False if you don’t want per-edge plots
-                node_pool=stable_pool,
-                missing_true_per_trial=results["missing_true_sets"],
-            )
-            
-            # ---- store per-edge results ----
-            subset_pred_results[key] = {
-                "Em": em,
-                "predicted_nodes_k1": res["predicted_nodes_k1"],
-                "precision_micro":   res["precision_k1_micro"],
-                "recall_micro":      res["recall_k1_micro"],
-                "f1_micro":          res["f1_k1_micro"],
-                "precision_macro":   res["precision_k1_macro"],
-                "recall_macro":      res["recall_k1_macro"],
-                "f1_macro":          res["f1_k1_macro"],
-            }
-
-            print("predicted_nodes_k1 =", res["predicted_nodes_k1"])
-            print(
-                "precision_micro, recall_micro, f1_micro =",
-                res["precision_k1_micro"],
-                res["recall_k1_micro"],
-                res["f1_k1_micro"],
-            )
-            
-            # collect metrics for averages (skip None)
-            if res["precision_k1_micro"] is not None:
-                prec_micro_list.append(res["precision_k1_micro"])
-            if res["recall_k1_micro"] is not None:
-                rec_micro_list.append(res["recall_k1_micro"])
-            if res["f1_k1_micro"] is not None:
-                f1_micro_list.append(res["f1_k1_micro"])
-
-            if res["precision_k1_macro"] is not None:
-                prec_macro_list.append(res["precision_k1_macro"])
-            if res["recall_k1_macro"] is not None:
-                rec_macro_list.append(res["recall_k1_macro"])
-            if res["f1_k1_macro"] is not None:
-                f1_macro_list.append(res["f1_k1_macro"])
-            
-            # after you run plot_topN_stability_over_K_for_models(...):
-            #det_hyper = identify_true_nodes_entropy_pairs_from_results(results, label="Hyperwalk", do_plots=True)
-            #det_clique = identify_true_nodes_entropy_pairs_from_results(results, label="Clique", do_plots=True)
-
-            #print("Hyperwalk selected nodes:", det_hyper["selected_nodes"])
-            #print("Clique selected nodes:", det_clique["selected_nodes"])
-            """
-        # ---- after the loop: show average values ----
-
-        def safe_mean(xs):
-            return float(np.mean(xs)) if xs else float("nan")
-
-        avg_prec_micro = safe_mean(prec_micro_list)
-        avg_rec_micro  = safe_mean(rec_micro_list)
-        avg_f1_micro   = safe_mean(f1_micro_list)
-
-        avg_prec_macro = safe_mean(prec_macro_list)
-        avg_rec_macro  = safe_mean(rec_macro_list)
-        avg_f1_macro   = safe_mean(f1_macro_list)
-
-        print("\n=== AVERAGE METRICS OVER ALL Em (Clique, K=1-based predictor) ===")
-        print(f"Micro  – precision: {avg_prec_micro:.4f}, "
-            f"recall: {avg_rec_micro:.4f}, "
-            f"F1: {avg_f1_micro:.4f}")
-        print(f"Macro  – precision: {avg_prec_macro:.4f}, "
-            f"recall: {avg_rec_macro:.4f}, "
-            f"F1: {avg_f1_macro:.4f}")
-
-        """
-            # helper: build candidate pool from Top-N(K) across K
-            def build_candidate_pool(topN_nodes_dict, M_prefilter=20):
-                freq = Counter()
-                for K_val, lists_at_K in topN_nodes_dict.items():
-                    for topN_list in lists_at_K:   # works for n_trials >= 1
-                        freq.update(topN_list)
-                sorted_nodes = [node for node, _ in freq.most_common()]
-                return sorted_nodes[:M_prefilter]
-
-            # --- 1) candidate pools for each model ---
-            topN_nodes_clique   = results["topN_nodes"]["Clique"]
-            topN_nodes_hyper    = results["topN_nodes"]["Hyperwalk"]
-
-            M_prefilter = 20  # or max(5 * num_missing, 20)
-            candidate_pool_clique  = build_candidate_pool(topN_nodes_clique,  M_prefilter)
-            candidate_pool_hyper   = build_candidate_pool(topN_nodes_hyper,   M_prefilter)
-
-            # --- 2) preserved / missing split (shared across models) ---
-            Em_list = list(em)
-            m = len(Em_list)
-            alpha = 0.5
-            num_preserve = max(1, int(alpha * m))
-            num_missing = m - num_preserve
-
-            rng = random.Random(seed)
-            preserved = rng.sample(Em_list, num_preserve)
-            target_missing = [u for u in Em_list if u not in preserved]
-
-            # don’t try to guess preserved nodes
-            cand_clique_eff = [j for j in candidate_pool_clique if j not in preserved]
-            cand_hyper_eff  = [j for j in candidate_pool_hyper  if j not in preserved]
-
-            # --- 3) set-based prediction for Clique ---
-            guessed_clique, score_clique = choose_best_subset_exhaustive(
-                preserved=preserved,
-                candidate_pool=cand_clique_eff,
-                num_missing=num_missing,
-                S_last=S_steps_EDVW_clique[-1],
-                node_map=node_map,
-            )
-            completed_clique = preserved + guessed_clique
-            correct_clique = [g for g in guessed_clique if g in target_missing]
-            correct_ratio_clique = len(correct_clique) / len(target_missing)
-
-            # --- 4) set-based prediction for Hyperwalk ---
-            guessed_hyper, score_hyper = choose_best_subset_exhaustive(
-                preserved=preserved,
-                candidate_pool=cand_hyper_eff,
-                num_missing=num_missing,
-                S_last=S_steps_hyperwalk[-1],
-                node_map=node_map,
-            )
-            completed_hyper = preserved + guessed_hyper
-            correct_hyper = [g for g in guessed_hyper if g in target_missing]
-            correct_ratio_hyper = len(correct_hyper) / len(target_missing)
-
-            # here you can store / print both ratios to compare:
-            print(
-                f"Em={em} | Clique correct_ratio={correct_ratio_clique:.2f}, "
-                f"Hyperwalk correct_ratio={correct_ratio_hyper:.2f}"
-            )
-            # (or accumulate them in lists/dicts for later summary)
-        """
-        """
-            print("Greedy guessing neighbors – Hyperwalk & Clique (all modes)")
-
-            trials_by_model = {}
-
-            # --- Hyperwalk ---
-
-            # Baseline single-K (K=1)
-            trials_hyp_single, dup = guess_neighbors_pipeline(
-                em, S_steps_hyperwalk, Vpool, node_map,
-                trial=1,
-                K=1,
-                alpha=0.2,
-                seed=123,
-                multiK_mode="singleK",   # original behaviour
-                recompute_ranking_each_step = False,             # use K=1..5 steps internally
-            )
-            trials_by_model["Hyperwalk singleK K=1"] = trials_hyp_single
-
-            # Multi-K variants: "topN", "intersection", "common"
-            for mode in ["topN", "intersection", "common", 'consecutive']:
-                print(f"  Hyperwalk multiK mode = {mode}")
-                trials_mode, dup_mode = guess_neighbors_pipeline(
-                    em, S_steps_hyperwalk, Vpool, node_map,
-                    trial=1,              # you can keep trial=1 if you prefer
-                    K=50,                 # large K; actually capped by max_K below
-                    alpha=0.2,
-                    seed=123,
-                    multiK_mode=mode,
-                    N_top_per_K=50,
-                    max_K=50,
-                    recompute_ranking_each_step = False,             # use K=1..5 steps internally
-                )
-                label = f"Hyperwalk multiK={mode}"
-                trials_by_model[label] = trials_mode
-
-            # --- EDVW Clique ---
-
-            # Baseline single-K (K=1)
-            trials_clique_single, dup = guess_neighbors_pipeline(
-                em, S_steps_EDVW_clique, Vpool, node_map,
-                trial=1,
-                K=1,
-                alpha=0.2,
-                seed=123,
-                multiK_mode="singleK",
-                recompute_ranking_each_step = False,             # use K=1..5 steps internally
-
-            )
-            trials_by_model["Clique singleK K=1"] = trials_clique_single
-
-            # Multi-K variants: "topN", "intersection", "common"
-            for mode in ["topN", "intersection", "common", "consecutive"]:
-                print(f"  Clique multiK mode = {mode}")
-                trials_mode, dup_mode = guess_neighbors_pipeline(
-                    em, S_steps_EDVW_clique, Vpool, node_map,
-                    trial=1,
-                    K=50,
-                    alpha=0.2,
-                    seed=123,
-                    multiK_mode=mode,
-                    N_top_per_K=50,
-                    max_K=50,
-                    recompute_ranking_each_step = False,             # use K=1..5 steps internally
-                )
-                label = f"Clique multiK={mode}"
-                trials_by_model[label] = trials_mode
-
-            # --- Plot & summarize for this edge ---
-
-            summary_edge = plot_greedy_summary_for_edge(
-                em,
-                trials_by_model,
-                title_prefix=f"|Em|={len(em)}",
-                show=True,
-            )
-            all_edge_summaries.append(summary_edge)
-            """
-            
-        # AFTER THE LOOP: global summary over all edges
-        global_summary = aggregate_greedy_summaries_all_edges(all_edge_summaries)
-
-        """
-            trials, dup = guess_neighbors_likehood_topN_compare(
-                Em=em,
-                S_steps=S_steps_EDVW_clique,          # still required, but S_steps_list overrides main if provided
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=1,
-                K=K,
-                alpha=alpha,
-                S_steps_list=[S_steps_EDVW_clique, S_steps_hyperwalk],
-                model_labels=["Clique", "Hyperwalk"],
-                plot_gap_vs_rank=True,
-                plot_gap_topN=200,
-            )
-            
-            trials_clique, duplicates_count = guess_neighbors_consistency_based_topN(
-                Em=em,
-                S_steps=S_steps_EDVW_clique,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=trial_guess,
-                K=K,
-                alpha=alpha,
-                seed=guess_trials_seeds,
-                n_passes=n_passes,
-                pivot_strategy="cycle",
-                early_stop=True,
-                patience=1,
-                report_trace=True,
-                dedupe_by="set",
-                metascore_model=None,  # or None if you don't use likelihood
-                method="js_generalized",
-                topN=50, 
-                plot_gap_vs_rank=False,
-            )   
-            EDVW_clique_guesses[key] = trials_clique
-            print("Guessing neighbors (EDVW Hyperwalk)")
-            trials_hyper, dup = guess_neighbors_consistency_based_topN(
-                Em=em,
-                S_steps=S_steps_hyperwalk,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=trial_guess,
-                K=K,
-                alpha=alpha,
-                seed=guess_trials_seeds,
-                n_passes=n_passes,
-                pivot_strategy="cycle",
-                early_stop=True,
-                patience=1,
-                report_trace=True,
-                dedupe_by="set",
-                metascore_model=None,  # or None if you don't use likelihood
-                method="js_generalized",
-                topN=50,
-                plot_gap_vs_rank=False,
-            )
-            EDVW_hypergraph_guesses[key] = trials_hyper
-            """
-        # e.g. look at ranks up to 5
-        summary_hyper = analyze_topN_guesses_over_all_Em(EDVW_hypergraph_guesses,max_rank=50)
-        summary_clique = analyze_topN_guesses_over_all_Em(EDVW_clique_guesses,max_rank=50)
-
-        print("Hyperwalk cumulative:")
-        for R, stats in summary_hyper["cumulative"].items():
-            print(
-                f"R≤{R}: "
-                f"hit_any={stats['hit_any_rate']:.3f}, "
-                f"exact_any={stats['exact_any_rate']:.3f}, "
-                f"best_ratio={stats['mean_best_correct_ratio']:.3f}"
-            )
-
-        print("\nClique cumulative:")
-        for R, stats in summary_clique["cumulative"].items():
-            print(
-                f"R≤{R}: "
-                f"hit_any={stats['hit_any_rate']:.3f}, "
-                f"exact_any={stats['exact_any_rate']:.3f}, "
-                f"best_ratio={stats['mean_best_correct_ratio']:.3f}"
-            )
-        """
-        #### INFOMAP PARTITIONING ####
-
-        # node_map already defined as {node: i for i, node in enumerate(nodes_sorted)}
-        partition = infomap_partition_from_transition(P_steps_hyper[5], node_map, num_trials=20)
-        print('Infomap Partition:', partition)
-
-        #summary = compare_partition_with_hyperedges(partition, Em)
-        print('Infomap Partition vs Em Summary:')
-        print(summary)
-        # Some useful numbers:
-        summary["pure_fraction"]
-        summary["mean_majority_fraction"]
-        summary["edges"][0]["module_counts"]
-        
-        # Clique
-        print("Computing average true and best-K1 ranks for Clique")
-        results_true_clique, results_bestK1_clique = \
-            compute_avg_true_and_bestK1_rank_among_negatives_over_K(
-                Em_all=Em,
-                S_steps=S_steps_EDVW_clique,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                completion_sizes=[1,2,3,4,5,6,7,8],
-                n_trials_per_edge=1,
-                seed=123,
-            )
-
-        # Hyperwalk
-        print("Computing average true and best-K1 ranks for Hyperwalk")
-        results_true_hyper, results_bestK1_hyper = \
-            compute_avg_true_and_bestK1_rank_among_negatives_over_K(
-                Em_all=Em,
-                S_steps=S_steps_hyperwalk,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                completion_sizes=[1,2,3,4,5,6,7,8],
-                n_trials_per_edge=1,
-                seed=123,
-            )
-
-        # Two figures: true-tiny vs fakes, and best-K1 fake vs fakes
-        plot_avg_true_and_bestK1_rank_clique_vs_hyper(
-            results_true_clique,
-            results_true_hyper,
-            results_bestK1_clique,
-            results_bestK1_hyper,
-        )
-        """
-
-        """
-        for em in tqdm(Em, desc="Guessing neighbors", unit="edge"):
-            key = edge_key(em, ordered=False)
-            trials_clique, dup_c = greedy_simple(
-                Em=em,
-                S_steps=S_steps_EDVW_clique,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=trial_guess,
-                alpha=alpha,
-                k_select=1,
-                model_label="Clique",
-            )
-
-            trials_hyper, dup_h = greedy_simple(
-                Em=em,
-                S_steps=S_steps_hyperwalk,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                trial=trial_guess,
-                alpha=alpha,
-                k_select=10,
-                model_label="Hyperwalk",
-            )
-
-            EDVW_hypergraph_guesses[key] = trials_hyper
-            
+        S_steps_EDVW_clique, _ = steps_score_propflow_weighted(P_EDVW_clique, K)
+        S_steps_hyperwalk = score_steps_matrixes_NMC_RW_propflow(S_steps= P_steps_hyper, method="cumsum",K_range=K)
     
-        summary = summarize_greedy_models(EDVW_clique_guesses, EDVW_hypergraph_guesses)
-        print('Greedy Model Summary:', summary)
-
-
-        
-            trials_out, dup_h = greedy_based_guessing(
-            Em=em,                      # nodes of the true hyperedge
-            S_steps=S_steps_EDVW_clique,
-            Vpool=list(node_map.keys()),
-            node_map=node_map,
-            trial=trial_guess,
-            K=K,
-            alpha=alpha,
-            topN=10,
-            model_label="Clique",
-            )
-            
-            trials_out, num_dup = ranking_gap_based_guessing(
-                em=em,
-                Em_all=Em,
-                Eo_all=Eo,
-                S_steps_clique=S_steps_EDVW_clique,
-                S_steps_hyper=S_steps_hyperwalk,
-                Vpool=list(node_map.keys()),
-                node_map=node_map,
-                method="js_generalized",
-                preserved=None,
-                max_candidates=4000,
-                sample_mode="exhaustive_if_small",
-                topN_to_show=300,
-                seed=123,
-                lambda_score=1,
-                alpha=alpha,
-                draw_plots=False,
-            )
-            
-            # optional: keep track of which true edge this trial came from
-            for t in trials_out:
-                t["edge_key"] = key
-            
-            all_trials.extend(trials_out)
-            """
-        metrics_topK = compute_classic_topK_node_metrics(
-            all_trials,
-            ks=(1, 3, 5, 10),
-        )
-        print('TopK Metrics:')
-        metrics_topK["overall"]["Hyperwalk"][5]   # hits@5, prec@5, recall@5, F1@5 for Hyperwalk
-        metrics_topK["overall"]["Clique"][5]      # same for Clique
-
-        metrics_rank = compute_classic_ranking_metrics(
-            all_trials,
-            ks=(3, 5, 10),
-        )
-        print('Ranking Metrics:')
-        metrics_rank["per_model"]["Hyperwalk"]["MRR"]
-        metrics_rank["per_model"]["Clique"]["MRR"]
-
-        metrics_rank["per_model"]["Hyperwalk"]["MAP"]
-        metrics_rank["per_model"]["Clique"]["MAP"]
-
-        metrics_rank["per_model"]["Hyperwalk"]["NDCG"][5]
-        metrics_rank["per_model"]["Clique"]["NDCG"][5]
-        
-        """
-            #### RETENTION ###
-            ### CLIQUE ###
-            print('CLIQUE GUESSING FOR EDGE WITH RETENTION')
-            trials_clique, dups = guess_neighbors_retention_all_trials_TopN(
-            Em=em,
-            S_steps=S_steps_EDVW_clique,
-            Vpool=list(node_map.keys()),
-            node_map=node_map,
-            trial=8,
-            alpha=0.5,
-            L=K,
-            lambda_retention=0.9,
-            retention_k_min=3,
-            retention_k_max=K,
-            topN=50,
-            )
-            EDVW_clique_guesses[key] = trials_clique
-            #out_clique = plot_true_and_topN_ranks(trials_clique, max_trials_strip=10)
-
-            ### HYPERWALK ###
-            print('HYPERWALK GUESSING FOR EDGE WITH RETENTION')
-            trials_hyper, dups = guess_neighbors_retention_all_trials_TopN(
-            Em=em,
-            S_steps=S_steps_hyperwalk,
-            Vpool=list(node_map.keys()),
-            node_map=node_map,
-            trial=8,
-            alpha=0.5,
-            L=K,
-            lambda_retention=0.9,
-            retention_k_min=3,
-            retention_k_max=K,
-            topN=50,
-            )
-            EDVW_hypergraph_guesses[key] = trials_hyper
-            #out_hyper = plot_true_and_topN_ranks(trials_hyper, max_trials_strip=10)
+    EDVW_clique_guesses = {}
+    EDVW_hypergraph_guesses = {}
+    all_trials = []   # will hold trials for BOTH models over ALL Em
+    ### LIKEHOOD GUESSING ###
+    Vpool = list(node_map.keys())
     
+    ### SUPERVISED GRID SEARCH FOR BEST K COMBO FOR EACH EDGE ###
+    summary = summarize_best_K_combo_over_edges(
+        Em_list=Em,
+        Vpool=Vpool,
+        node_map=node_map,
+        S_steps_hyperwalk=S_steps_hyperwalk,
+        S_steps_clique=S_steps_EDVW_clique,
+        method="js_generalized",
+        alpha = cfg['experiments'][experiment_type]['params']['alpha'], # Portion of nodes to retain from the original hyperedge when guessing
+        seed=cfg['experiments'][experiment_type]['params']['Combo_K_search']['seed'],
+        K_candidates=range(cfg['experiments'][experiment_type]['params']['Combo_K_search']['K_candidates'][0],cfg['experiments'][experiment_type]['params']['Combo_K_search']['K_candidates'][1]),
+        normalize=cfg['experiments'][experiment_type]['params']['Combo_K_search']['normalize'],
+        agg=cfg['experiments'][experiment_type]['params']['Combo_K_search']['agg'],
+        search=cfg['experiments'][experiment_type]['params']['Combo_K_search']['search'],         # or "exhaustive" if K small
+        combo_sizes=cfg['experiments'][experiment_type]['params']['Combo_K_search']['combo_sizes'],
+        beam_width=cfg['experiments'][experiment_type]['params']['Combo_K_search']['beam_width'],
+        N_top_mode=cfg['experiments'][experiment_type]['params']['Combo_K_search']['N_top_mode'],
+        candidate_pool=None,
+        verbose_edges=False,    # set True if you still want per-edge prints
+        MAX_COMBOS_PER_EM=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_COMBOS_PER_EM'],
+        include_greedy_baseline = cfg['experiments'][experiment_type]['params']['greedy_baseline']['include_greedy_baseline'],
+        K_greedy_hyperwalk = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_hyperwalk'],
+        K_greedy_clique = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_clique'],
+        greedy_passes = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_passes'],
+        greedy_pivot = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_pivot'],
+        greedy_early_stop = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_early_stop'],
+        greedy_patience = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_patience'],
+        greedy_dedupe_by = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_dedupe_by'],
+        #stats_mode="prediction_only",
+    )
+    save_summary_as_json(summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/email-eu/summary_run_" + str(trial) + str(size_range[0]) + "_" + str(size_range[0]) +  ".json")
 
+
+    ## ANALYSE RESULTS ## 
+    interpret_K_combo_summary(summary)
+    print('Best K hist Hyperwalk',summary["summary"]["Hyperwalk"]["best_K_hist"])
+    print('Best K hist Clique',summary["summary"]["Clique"]["best_K_hist"])
+
+
+    cmp = compare_combo_regimes(summary, Eo=Eo)   # or Eo=None to skip overlap
+
+    print("\n=== Group A: Hyperwalk multi-K, Clique single-K ===")
+    print(cmp["groupA_Hmulti_Csingle"]["summary"])
+
+    print("\n=== Group B: both single-K ===")
+    print(cmp["groupB_both_single"]["summary"])
+
+    # Peek a couple of rows if you want
+    for rec in cmp["groupA_Hmulti_Csingle"]["rows"][:3]:
+        em_nodes, _ = _split_key(rec["edge"])
+        print(f"- Em size={len(em_nodes)} | H_Ks={rec['H_Ks']} | C_Ks={rec['C_Ks']} "
+            f"| ΔF1={rec['D_f1']:.3f} | ΔP={rec['D_prec']:.3f} | ΔR={rec['D_rec']:.3f}")
+
+    print("EM overlaps for multi-K Hyperwalk")
+    out_multi_H = analyze_em_overlap_from_summary(
+        summary, Eo,
+        only_multi=True,
+        overlap_mode="preserved+correct",
+        model_for_correct="H",              # or "C"
+    )
+    print(out_multi_H['summary'])   
+    print("EM overlaps for multi-K Clique")
+    out_multi_C = analyze_em_overlap_from_summary(
+        summary, Eo,
+        only_multi=True,
+        overlap_mode="preserved+correct",
+        model_for_correct="C",              # or "C"
+    )
+    print(out_multi_C['summary'])
+    print("EM overlaps for single-K Hyperwalk")
+    out_multi_H = analyze_em_overlap_from_summary(
+        summary, Eo,
+        only_multi=False,
+        overlap_mode="preserved+correct",
+        model_for_correct="H",              # or "C"
+    )
+    print(out_multi_H['summary'])
+    print("EM overlaps for single-K Clique")
+    out_multi_C = analyze_em_overlap_from_summary(
+        summary, Eo,
+        only_multi=False,
+        overlap_mode="preserved+correct",
+        model_for_correct="C",              # or "C"
+    )
+    print(out_multi_C['summary'])
     
-        clique_trials_over_k[K] = EDVW_clique_guesses
-        hyper_trials_over_k[K] = EDVW_hypergraph_guesses
-        
-        """
-    ## Compute summaries
-    report_clique = compute_topN_ranking_report(clique_trials_over_k, topNs=[1,3,5,10])
-    print('report_clique', report_clique)
-    report_hyper = compute_topN_ranking_report(hyper_trials_over_k, topNs=[1,3,5,10])
-    print('report_hyper', report_hyper)
+    ############# DIAGNOSTICS #############
+    div = edge_participation_diversity_diagnostic(summary, Eo)
+    print("Group A summary:", div["groupA_Hmulti_Csingle"]["summary"])
+    print("Group B summary:", div["groupB_both_single"]["summary"])
 
-    ## COMPARE EFFECTIVE REPORTS OVER K
+    print("\n=== Degree diagnostic hyperwalk true missing vs shared ones ===")
 
-    comparison_report = compare_effective_reports_over_K(report_clique, report_hyper, label1="EDVW Clique", label2="Hyperwalk")
-    ## save to file
+    res_deg = compare_degree_h_only_corrects_vs_others_W(
+        summary=summary,          # output of summarize_best_K_combo_over_edges (or (out,...) tuple)
+        W1=W1,
+        node_map=node_map,
+        better_metric="f1",
+        others_mode="shared", # compare H-only vs shared corrects
+        plot=True,
+        bins=50,
+    )
+    print(res_deg["counts"])
+    print(res_deg["summary"])
+    print(res_deg["top_nodes_by_frequency"]["H_only_corrects"][:10])
+    """
 
-    print('Comparison Report',comparison_report)
+    diag = linegraph_distance_diagnostic(summary, Eo, mode="unweighted")
+    print("Group A:", diag["groupA_Hmulti_Csingle"]["summary"])
+    print("Group B:", diag["groupB_both_single"]["summary"])
+
+    diag_w = linegraph_distance_diagnostic(summary, Eo, mode="jaccard")
+    print("Group A (Jaccard-weighted):", diag_w["groupA_Hmulti_Csingle"]["summary"])
+    print("Group B (Jaccard-weighted):", diag_w["groupB_both_single"]["summary"])
+    """
+    # show 3 from A and 3 from B, deterministic order
+    show_example_Em_with_sets(summary, nA=10, nB=10)
 
 
-    print("Computing scores for Random Guesser")
-    random_guesses = {}
-    for em in tqdm(Em, desc="Guessing neighbors", unit="edge"):
-        key = edge_key(em, ordered=False)
 
-        # Option A: keep duplicate count, but store only trials
-        trials_out, _dupes = guess_neighbors_random(
-            em,
-            Vpool=list(node_map.keys()),
-            trial=trial_guess,
-            alpha=alpha,
-            seed=guess_trials_seeds,
-            report_duplicates=True,   # default; explicit for clarity
-        )
-        random_guesses[key] = trials_out
-    random_global_summary = ratios_correct_over_theoretical(random_guesses, Eo)
+    ### PAIRS CO-OCCURENCE ### 
 
-    trials_results_random = per_trial_correct_from_Ems(random_guesses, edge_key, Em)
-    print('mean_ratrials_results_randomtio_random',trials_results_random) 
-    
+    pair_rep = pair_cooccurrence_missing_preserved_by_group(
+    summary=summary,
+    Eo=Eo,                 # can be your xgi Hypergraph or a list of edges
+    top_pairs=25,
+    )
+
+    print("Group A stats:", pair_rep["groupA"]["summary"])
+    print("Group B stats:", pair_rep["groupB"]["summary"])
+
+    print("\nTop pairs Group A:")
+    for d in pair_rep["groupA"]["top_pairs"][:10]:
+        print(d)
+
+    print("\nTop pairs Group B:")
+    for d in pair_rep["groupB"]["top_pairs"][:10]:
+        print(d)
+
+
+    flip_res_full = find_edges_whose_permutations_flip_group_full(summary)
+
+    metrics = separation_metrics_A_vs_B(summary, W1, node_map)
+    print(metrics["PDI"])
+    print(metrics["CV"])
+
+    txt = render_flip_report_text(
+        flip_res_full,
+        show_max_rows_per_group=None,   # <- ALL rows
+        W1=W1, node_map=node_map,       # optional but useful
+        degree_on="preserved",
+    ) 
+
+    export_flip_reports_jsonl(flip_res_full, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/flips.jsonl")
 
     try:
         supra_results = {}
@@ -9321,18 +8626,19 @@ def guess_neighbors_random(Em, Vpool, trial, alpha=0.5, seed=42, report_duplicat
 
 
 
-def run_hyperedge_prediction(H, edge_role_mapping, cfg,
-                                                        k_range=20, k_step=2,
-                                                        num_trials=1,
-                                                        ratio_split=0.1,
-                                                        size_bins=[(2, 2), (3, 5), (6, 9), (10, float('inf'))], seeds=List):
-    import matplotlib.pyplot as plt
-    import numpy as np
-    from collections import defaultdict
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+def run_hyperedge_prediction(
+    H, 
+    edge_role_mapping, 
+    cfg,
+    K, 
+    num_folds,
+    ratio_split,
+    size_bins: Optional[List[Tuple[int, int]]] = None,  # <- safe default
+    seeds: Optional[List[int]] = None
+    ):
 
     ### Generate Eo and Em splits for each trial ###
-    splits = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=ratio_split,seeds=seeds,cfg=cfg)
+    splits = generate_connected_Em_Eo_split_from_H_old(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
 
     results_by_bin = defaultdict(list)
     all_results = []
@@ -9350,19 +8656,15 @@ def run_hyperedge_prediction(H, edge_role_mapping, cfg,
         # RESET per-bin trials
         trial_supras = []
 
-        # (Optional but recommended) derive per-bin seeds for determinism
-        # from numpy.random import SeedSequence
-        # bin_seed = int(SeedSequence(seed).spawn(len(size_bins))[bin_idx].entropy)
         bin_seed = seeds  # keep your seed if you prefer
 
         with ProcessPoolExecutor() as executor:
             futures = [
                 executor.submit(
                     single_trial_pred, Eo, Em,
-                    edge_role_mapping, cfg, k_range,
-                    size_range,           # << pass the bin
-                    seed=bin_seed,         # << seed per bin/trial if desired
-                    trial=trial
+                    edge_role_mapping, cfg, K,
+                    size_range,           
+                    trial=trial           
                 )
                 for trial, (Eo, Em) in enumerate(splits)
             ]

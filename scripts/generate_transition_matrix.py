@@ -26,7 +26,7 @@ def main(cfg: DictConfig):
 
     
     compute_transition_matrix(
-    H, edge_role_mapping, cfg, num_trials=cfg['experiments'][experiment_type]['params']['num_trials'],seeds = cfg['experiments'][experiment_type]['params']['trials_seeds'],
+    H, edge_role_mapping, cfg, num_folds=cfg['experiments'][experiment_type]['params']['num_folds'],seeds = cfg['experiments'][experiment_type]['params']['folds_seeds'],
     )
     
 if __name__ == "__main__":
