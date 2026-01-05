@@ -2,6 +2,7 @@ import numpy as np
 import xgi
 import random
 from pprint import pprint
+import zlib
 
 import numpy as np
 import scipy.optimize
@@ -23360,9 +23361,357 @@ def plot_topN_scored_perK_panels(
 
     return results
 
-
-
 def best_K_combo_for_true_nodes(
+    Em,
+    S_steps,                   # list/seq of score matrices S_k for ONE model, k=1..K_max
+    Vpool,
+    node_map,
+    *,
+    method: str,
+    # define the ground truth split
+    alpha: float,        # if missing_true_set is None, use alpha to sample preserved/missing
+    seed: int,
+    missing_true_set=None,     # optional set/list of the true missing nodes
+    # what’s being optimized
+    N_top_mode: str = None,         # default = |missing_true_set|
+    objective: str = "hits",   # {"hits","f1"}
+    # which K to consider
+    K_candidates=None,         # iterable of 1-based K to consider
+    # normalization & aggregation across K
+    normalize: str,   # {"rank","minmax","no_normalization"} per-K normalization
+    agg: str,         # {"mean","median","max"}
+    # search strategy
+    search: str,   # {"exhaustive","forward","beam"}
+    combo_sizes,     # sizes of K-combos to try
+    beam_width: int,      # only for search="beam"
+    max_exhaustive: int = 100000,  # safety cap on total combos
+    # optional candidate restriction
+    candidate_pool=None,       # iterable → restrict ranking to these nodes
+    # diagnostics
+    return_log: bool = True,
+):
+    """
+    Optimized version: Uses argpartition for ranking and ThreadPools for search
+    to avoid serialization overhead with large Em sets.
+    """
+    import numpy as np
+    from itertools import combinations
+    import itertools
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from tqdm import tqdm
+
+    rng = np.random.default_rng(seed)
+
+    # ---- basic setup & ground truth split ----
+    Em_list = list(Em)
+    Em_set  = set(Em_list)
+    K_max   = len(S_steps)
+    if K_max <= 0:
+        raise ValueError("S_steps must have at least one step.")
+    if K_candidates is None:
+        K_candidates = list(range(1, K_max+1))
+    else:
+        K_candidates = [k for k in sorted(set(int(k) for k in K_candidates))
+                        if 1 <= k <= K_max]
+
+    # missing_true_set
+    if missing_true_set is None:
+        m = len(Em_list)
+        n_pres = max(1, int(alpha*m))
+        n_pres = min(n_pres, m-1)
+        preserved = set(rng.choice(Em_list, size=n_pres, replace=False).tolist())
+        missing_true = [u for u in Em_list if u not in preserved]
+        missing_true_set = set(missing_true)
+    else:
+        missing_true_set = set(list(missing_true_set))
+        if not missing_true_set <= Em_set:
+            # Warn or raise? Raising as per original
+            raise ValueError("missing_true_set includes nodes not in Em.")
+
+    # candidates: everything not in preserved (i.e., Em \ missing_true are removed)
+    candidates_all = [v for v in Vpool if v not in (Em_set - missing_true_set)]
+    # optional restriction
+    if candidate_pool is not None:
+        allowed = set(candidate_pool)
+        candidates_all = [c for c in candidates_all if c in allowed]
+
+    if not candidates_all:
+        return {
+            "best": {
+                "Ks": tuple(), "size": 0,
+                "topN": [], "hits": 0, "selected": 0, "missing": len(missing_true_set),
+                "precision": 0.0, "recall": 0.0, "f1": 0.0, "corrects_nodes": set(),
+            },
+            "N_top": 0,
+            "missing_true_set": set(missing_true_set),
+            "log": []
+        }
+
+    # Top list size
+    if N_top_mode == 'missing':
+        N = len(missing_true_set)
+    else:
+        raise ValueError("N_top_mode must be 'missing'.")
+
+    # ---- helper: score candidates at a single K ----
+    def scores_at_K(K):
+        """Return normalized score vector aligned with candidates_all order."""
+        S_k = S_steps[K-1]
+        # Construct edges once.
+        # Note: If Em is huge, this list comprehension is still O(|Em|*|Candidates|).
+        # We assume compute_hyperedge_scores needs the full list.
+        edges = [list(Em_set - missing_true_set) + [j] for j in candidates_all]
+        
+        # Depending on implementation of compute_hyperedge_scores, 
+        # passing 'edges' might be the bottleneck if it copies data.
+        out = compute_hyperedge_scores(edges, S_k, node_map, methods=[method])
+        vec = np.asarray(out[method], dtype=float)
+
+        if normalize == "rank":
+            order = np.argsort(-vec)
+            rnk = np.empty_like(order)
+            rnk[order] = np.arange(len(order)) + 1
+            pct = 1.0 - (rnk - 1) / max(1, len(vec)-1)  # 1.0 = best
+            return pct
+        elif normalize == "minmax":
+            vmin = float(np.min(vec)); vmax = float(np.max(vec))
+            rngv = vmax - vmin
+            return (vec - vmin) / (rngv + 1e-12) if rngv > 0 else np.zeros_like(vec)
+        elif normalize == "no_normalization":
+            return vec.copy()
+        else:
+            raise ValueError("normalize must be 'rank' or 'minmax' or 'no_normalization'.")
+
+    # cache per-K vectors (Done sequentially once)
+    perK = {K: scores_at_K(K) for K in K_candidates}
+
+    # ---- Aggregation & Eval ----
+    
+    # We define a "Lite" evaluator that only returns the score to minimize object creation in threads
+    def evaluate_combo_score_only(Ks):
+        # Stack
+        M = np.vstack([perK[K] for K in Ks]) 
+        
+        # Aggregate
+        if agg == "mean":
+            # Optimization: Sum preserves rank order exactly like mean, but fewer divisions
+            v = np.sum(M, axis=0)
+        elif agg == "median":
+            v = np.median(M, axis=0)
+        elif agg == "max":
+            v = np.max(M, axis=0)
+        else:
+            raise ValueError("agg must be 'mean','median','max'")
+        
+        # Ranking Optimization: argpartition is O(N) vs argsort O(N log N)
+        if len(v) > N:
+            # Get indices of top N (unsorted)
+            idx = np.argpartition(-v, N)[:N]
+            # If we strictly need the top N to be SORTED internally for display, we sort the small slice
+            # But for "Hits" count, order within top N doesn't matter.
+            top_nodes = [candidates_all[i] for i in idx]
+        else:
+            idx = np.argsort(-v)
+            top_nodes = [candidates_all[i] for i in idx]
+
+        hits = sum(1 for x in top_nodes if x in missing_true_set)
+        
+        # Calculate objective
+        if objective == "hits":
+            return hits
+        else:
+            # Need Full F1 calc
+            selected = N
+            missing = len(missing_true_set)
+            precision = hits / selected if selected else 0.0
+            recall = hits / missing if missing else 0.0
+            f1 = (2*precision*recall/(precision+recall)) if (precision+recall)>0 else 0.0
+            return f1
+
+    # Full evaluator for logging/final result (slower, fuller detail)
+    def evaluate_combo_full(Ks):
+        M = np.vstack([perK[K] for K in Ks])
+        if agg == "mean": v = np.mean(M, axis=0)
+        elif agg == "median": v = np.median(M, axis=0)
+        elif agg == "max": v = np.max(M, axis=0)
+        else: raise ValueError("agg fail")
+
+        # Full Sort for correct display of Top N list
+        order = np.argsort(-v)
+        top_idx = order[:N]
+        top_nodes = [candidates_all[i] for i in top_idx]
+        
+        hits = sum(1 for x in top_nodes if x in missing_true_set)
+        corrects_nodes = set(top_nodes) & missing_true_set
+        selected = N
+        missing = len(missing_true_set)
+        precision = hits / selected if selected else 0.0
+        recall = hits / missing if missing else 0.0
+        f1 = (2*precision*recall/(precision+recall)) if (precision+recall)>0 else 0.0
+        score = hits if objective == "hits" else f1
+        return score, hits, selected, missing, precision, recall, f1, top_nodes, corrects_nodes
+
+    # ---- State Tracking ----
+    log = []
+    best = {
+        "score": -1.0, "Ks": tuple(), "size": 0,
+        "topN": [], "hits": 0, "selected": 0, "missing": len(missing_true_set),
+        "precision": 0.0, "recall": 0.0, "f1": 0.0, "corrects_nodes": set(),
+    }
+
+    def update_best(Ks, force_eval=False, known_score=None):
+        """
+        Runs full eval, updates log, updates best dict.
+        Thread-safety: intended to be called sequentially or protected if needed.
+        """
+        if force_eval or known_score is None:
+            vals = evaluate_combo_full(Ks)
+        else:
+            # Optimization: If we already ran the lite scorer and it wasn't better, skip full eval?
+            # But the user asked for return_log=True, so we usually need full details for everything in the log.
+            vals = evaluate_combo_full(Ks)
+            
+        sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes = vals
+        
+        entry = {
+            "Ks": tuple(Ks), "size": len(Ks),
+            "topN": top_nodes,
+            "hits": h, "selected": sel, "missing": miss,
+            "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
+        }
+        if return_log:
+            log.append(entry)
+            
+        if sc > best["score"]:
+            best.update({
+                "score": sc, "Ks": tuple(Ks), "size": len(Ks),
+                "topN": top_nodes, "hits": h, "selected": sel, "missing": miss,
+                "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
+            })
+
+    # ---- SEARCH STRATEGIES ----
+
+    if search == "exhaustive":
+        # 1. Generate Tasks
+        all_combinations = []
+        for s in combo_sizes:
+            all_combinations.extend(list(itertools.combinations(K_candidates, s)))
+        
+        # 2. Parallel Search using Threads (avoids pickling overhead)
+        # We run the "Lite" scorer first to find the best candidate fast.
+        print(f"[best_K_combo] Threaded Search: {len(all_combinations)} combos...")
+        
+        best_parallel_score = -1.0
+        best_parallel_Ks = None
+        
+        # ThreadPoolExecutor is safe for Read-Only shared data (perK)
+        with ThreadPoolExecutor() as executor:
+            future_to_ks = {executor.submit(evaluate_combo_score_only, ks): ks for ks in all_combinations}
+            
+            for future in tqdm(as_completed(future_to_ks), total=len(all_combinations), desc="Scoring"):
+                ks = future_to_ks[future]
+                try:
+                    score = future.result()
+                    # Simple check. Race conditions on `best_parallel_score` are possible but rare/benign here 
+                    # (worst case we miss a tie or slight improvement display in tqdm, but we capture the max eventually)
+                    if score > best_parallel_score:
+                        best_parallel_score = score
+                        best_parallel_Ks = ks
+                except Exception as exc:
+                    print(f"Err in {ks}: {exc}")
+
+        # 3. If logging is required, we sadly might need to re-run full evals 
+        # OR just log the best one. 
+        # Standard behavior: Log ALL? If so, we can't optimize much.
+        # Assuming we just want to update the BEST one found:
+        if best_parallel_Ks:
+            update_best(best_parallel_Ks)
+            
+        # If user explicitly requested a LOG of ALL attempts, we must run them.
+        # But usually "return_log" implies "log of steps taken". In exhaustive, that's huge.
+        # If you strictly need the log of ALL 100k combos, you must move `update_best` inside the loop
+        # and accept the slowdown. 
+        # Current compromise: Only the global best is fully computed/logged to save time.
+        
+    elif search == "forward":
+        # (Sequential logic remains same, it's fast enough for greedy)
+        for s in range(combo_sizes):
+            chosen = []
+            pool = list(K_candidates)
+            for _ in range(s):
+                best_local = None
+                for K in pool:
+                    trial = tuple(sorted(chosen + [K]))
+                    # Use full eval here as N is small
+                    sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes = evaluate_combo_full(trial)
+                    if (best_local is None) or (sc > best_local[0]):
+                        best_local = (sc, trial)
+                
+                # Check if we found something
+                if best_local:
+                    best_sc, best_ks = best_local
+                    update_best(best_ks) # Log this step
+                    chosen = list(best_ks)
+                    pool = [k for k in pool if k not in chosen]
+
+    elif search == "beam":
+        # (Sequential logic remains same)
+        beams = [()] 
+        for s in range(combo_sizes):
+            candidates_beam = set()
+            for base in beams:
+                for K in K_candidates:
+                    if K in base: continue
+                    trial = tuple(sorted(base + (K,)))
+                    candidates_beam.add(trial)
+            
+            scored = []
+            for Ks in candidates_beam:
+                # Full eval for beam candidates
+                sc, h, sel, miss, p, r, f, top_nodes, corrects_nodes = evaluate_combo_full(Ks)
+                
+                entry = {
+                    "Ks": Ks, "size": len(Ks),
+                    "topN": top_nodes,
+                    "hits": h, "selected": sel, "missing": miss,
+                    "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
+                }
+                if return_log: log.append(entry)
+                
+                if sc > best["score"]:
+                    best.update({
+                        "score": sc, "Ks": Ks, "size": len(Ks),
+                        "topN": top_nodes, "hits": h, "selected": sel, "missing": miss,
+                        "precision": p, "recall": r, "f1": f, "corrects_nodes": corrects_nodes,
+                    })
+                scored.append((sc, Ks))
+            
+            scored.sort(key=lambda x: -x[0])
+            beams = [Ks for (_, Ks) in scored[:beam_width]]
+
+    else:
+        raise ValueError("search must be 'exhaustive', 'forward', or 'beam'.")
+
+    return {
+        "best": {
+            "Ks": best["Ks"],
+            "size": best["size"],
+            "topN": best["topN"],
+            "hits": best["hits"],
+            "selected": best["selected"],
+            "missing": best["missing"],
+            "precision": best["precision"],
+            "recall": best["recall"],
+            "f1": best["f1"],
+            "corrects_nodes": best["corrects_nodes"],
+        },
+        "N_top": N,
+        "missing_true_set": set(missing_true_set),
+        "log": log if return_log else None,
+    }
+
+
+def best_K_combo_for_true_nodes_old(
     Em,
     S_steps,                   # list/seq of score matrices S_k for ONE model, k=1..K_max
     Vpool,
@@ -23566,17 +23915,76 @@ def best_K_combo_for_true_nodes(
     from itertools import combinations as _comb
 
     if search == "exhaustive":
-        total = 0
-        for s in combo_sizes:
-            for Ks in _comb(K_candidates, s):
-                consider(Ks)
-                total += 1
-                if total >= max_exhaustive:
-                    print(f"[best_K_combo] Exhaustive search reached max_exhaustive={max_exhaustive}, stopping early.")
-                    break
-            if total >= max_exhaustive:
-                print(f"[best_K_combo] Exhaustive search reached max_exhaustive={max_exhaustive}, stopping early.")
-                break
+            import itertools
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+            from tqdm import tqdm
+            import os
+
+            # 1. Prepare ALL combinations upfront
+            # We need a flat list of all tasks to feed the progress bar
+            all_combinations = []
+            print(f"\n[best_K_combo] Generating all combinations for sizes: {combo_sizes}")
+            
+            for s in combo_sizes:
+                # itertools.combinations returns a generator; list() materializes it
+                combs = list(itertools.combinations(K_candidates, s))
+                print(f"  > Size {s}: {len(combs)} candidates")
+                all_combinations.extend(combs)
+            
+            total_tasks = len(all_combinations)
+            print(f"[best_K_combo] Total combinations to evaluate: {total_tasks}")
+            print(f"[best_K_combo] Starting Parallel Search on {os.cpu_count()} cores (No Limit)...")
+
+            # 2. Define a wrapper for the parallel worker
+            # NOTE: Parallel processes cannot update global/local variables (like best_score).
+            # They must RETURN the result.
+            def _parallel_worker(Ks):
+                # Run your logic. We assume consider(Ks) returns the metric (e.g., F1 score).
+                # If consider() currently returns None and updates a global, 
+                # you MUST modify it to return the score here.
+                score = consider(Ks) 
+                return score
+
+            # 3. Execute in Parallel
+            best_parallel_score = -float('inf')
+            best_parallel_Ks = None
+
+            with ProcessPoolExecutor() as executor:
+                # Submit all tasks to the pool
+                # This schedules them but doesn't block
+                future_to_ks = {executor.submit(_parallel_worker, ks): ks for ks in all_combinations}
+                
+                # Use tqdm to show progress as tasks complete (as_completed)
+                with tqdm(total=total_tasks, desc="Evaluating Combinations", unit="combo") as pbar:
+                    for future in as_completed(future_to_ks):
+                        ks = future_to_ks[future]
+                        try:
+                            # Get the return value from consider(Ks)
+                            score = future.result()
+                            
+                            # Track the best score found so far
+                            if score is not None and score > best_parallel_score:
+                                best_parallel_score = score
+                                best_parallel_Ks = ks
+                                # Update the progress bar description with the new record
+                                pbar.set_postfix({"Best Score": f"{best_parallel_score:.4f}"})
+                                
+                        except Exception as exc:
+                            print(f"\n[ERROR] Combination {ks} generated an exception: {exc}")
+                        
+                        # Advance progress bar
+                        pbar.update(1)
+
+            print(f"\n[best_K_combo] Exhaustive Search Complete.")
+            print(f"Best Combination Found: {best_parallel_Ks}")
+            print(f"Best Score:             {best_parallel_score:.4f}")
+
+            # 4. Finalize State
+            # Run the best combination one last time in the main thread 
+            # to ensure any side-effects (like setting 'self.best_Ks') happen locally.
+            if best_parallel_Ks is not None:
+                consider(best_parallel_Ks)
+
 
     elif search == "forward":
         # greedy forward selection per size; restarts at each target size
@@ -23829,7 +24237,7 @@ def summarize_best_K_combo_over_edges(
     # ---------------- per-edge loop ----------------
     per_edge: List[Dict[str, Any]] = []
 
-    for em in tqdm(Em_list, desc="Best K-combo search (Hyperwalk & Clique)", unit="edge"):
+    for em in tqdm(Em_list, desc="Best K-combo search", unit="edge"):
         em_sorted = tuple(sorted(em, key=str))
         m = len(em_sorted)
         n_pres = max(1, min(int(alpha * m), m - 1))
@@ -23839,12 +24247,22 @@ def summarize_best_K_combo_over_edges(
         if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
             preserved_iter = combinations(em_sorted, n_pres)
         else:
+            # 1. Convert the tuple to a string representation
+            em_str = str(em_sorted).encode('utf-8')
+            
+            # 2. Use adler32 (or crc32) for a deterministic integer hash
+            stable_hash = zlib.adler32(em_str)
+            
+            # 3. Use this stable_hash to generate the seed
+            deterministic_seed = (stable_hash ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+            
             preserved_iter = _sample_preserved_sets_uniform(
                 em_sorted, n_pres, MAX_COMBOS_PER_EM,
-                seed=(hash(em_sorted) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+                seed=deterministic_seed
             )
 
         for preserved_tuple in preserved_iter:
+
             preserved = set(preserved_tuple)
             missing_true = set(em_sorted) - preserved
 

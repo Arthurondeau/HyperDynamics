@@ -1,4 +1,6 @@
 import pandas as pd
+from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
+import os
 
 def edge_participation_diversity_diagnostic(
     res,
@@ -4245,7 +4247,7 @@ def global_structural_summary(per_edge_data, node_map, edge_map, R, W, Eo_list):
     return df, summary_stats
 
 
-import os
+
 import re
 import pandas as pd
 import numpy as np
@@ -4688,7 +4690,7 @@ def compute_structural_diagnostics_combined(V_pres, node_map, R, W, Eo_list):
         "n_incident": n_incident
     }
 
-import os
+
 import re
 import pandas as pd
 import numpy as np
@@ -4747,6 +4749,518 @@ def extract_hybrid_features(V_pres, node_map, R, W, Eo_list):
         'unique_neighbor_count': len(set().union(*edge_sets))
     }
 
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+from scipy.stats import mannwhitneyu
+from itertools import combinations
+import random
+from tqdm import tqdm
+
+def calculate_jaccard_redundancy(V_pres, node_map, W, Eo_list, max_pairs=100):
+    """
+    Calculates the average Jaccard similarity between all pairs of 
+    training hyperedges incident to the preserved nodes.
+    """
+    # 1. Map nodes to indices
+    pres_indices = []
+    for v in V_pres:
+        for fmt in [v, str(v), int(v) if str(v).isdigit() else None]:
+            if fmt in node_map:
+                pres_indices.append(node_map[fmt])
+                break
+    if not pres_indices:
+        return None
+
+    # 2. Identify unique incident hyperedges in training set Eo
+    incident_edge_indices = set()
+    for idx in pres_indices:
+        row_data = W[idx, :]
+        if sp.issparse(W):
+            _, cols = row_data.nonzero()
+        else:
+            cols = np.flatnonzero(row_data)
+        incident_edge_indices.update(cols)
+    
+    unique_e = list(incident_edge_indices)
+    if len(unique_e) < 2:
+        return 1.0 # If only one edge exists, it is perfectly redundant with itself
+
+    # 3. Calculate Pairwise Jaccard
+    edge_sets = [set(Eo_list[i]) for i in unique_e]
+    overlaps = []
+    
+    # If neighborhood is massive, sample pairs to maintain speed
+    if len(edge_sets) > 25:
+        # Randomly sample pairs
+        for _ in range(max_pairs):
+            s1, s2 = random.sample(edge_sets, 2)
+            intersection = len(s1.intersection(s2))
+            union = len(s1.union(s2))
+            overlaps.append(intersection / union if union > 0 else 0)
+    else:
+        # Compute all combinations for smaller neighborhoods
+        for s1, s2 in combinations(edge_sets, 2):
+            intersection = len(s1.intersection(s2))
+            union = len(s1.union(s2))
+            overlaps.append(intersection / union if union > 0 else 0)
+
+    return np.mean(overlaps) if overlaps else 1.0
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+from scipy.stats import mannwhitneyu
+from tqdm import tqdm
+
+def calculate_isd(V_pres, node_map, S_k_local, S_k_global):
+    """
+    Measures the Jensen-Shannon Divergence between the local (K=1) 
+    and global (K=max) probability distributions.
+    """
+    # 1. Map nodes to indices
+    pres_indices = []
+    for v in V_pres:
+        for fmt in [v, str(v), int(v) if str(v).isdigit() else None]:
+            if fmt in node_map:
+                pres_indices.append(node_map[fmt])
+                break
+    if not pres_indices:
+        return None
+
+    # 2. Extract and Normalize Local Distribution (K=1)
+    # Average the similarities of all preserved nodes
+    p_local_raw = S_k_local[pres_indices, :].mean(axis=0)
+    p_local = p_local_raw / (np.sum(p_local_raw) + 1e-12)
+    
+    # 3. Extract and Normalize Global Distribution (K=max)
+    p_global_raw = S_k_global[pres_indices, :].mean(axis=0)
+    p_global = p_global_raw / (np.sum(p_global_raw) + 1e-12)
+    
+    # 4. Compute Jensen-Shannon Divergence
+    # JSD(P || Q) = 0.5 * KL(P || M) + 0.5 * KL(Q || M) where M = 0.5*(P+Q)
+    epsilon = 1e-12
+    m = 0.5 * (p_local + p_global)
+    
+    kl_pm = np.sum(p_local * np.log((p_local + epsilon) / (m + epsilon)))
+    kl_qm = np.sum(p_global * np.log((p_global + epsilon) / (m + epsilon)))
+    
+    jsd = 0.5 * kl_pm + 0.5 * kl_qm
+    return float(jsd)
+
+
+import numpy as np
+import pandas as pd
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+from tqdm import tqdm
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+def plot_exclusive_hits_degree_distribution(summary_folder, splits, cfg):
+    """
+    Plots the degree distribution of nodes correctly guessed by Hyperwalk 
+    but missed by Clique, deriving the missing set from em_nodes and preserved.
+    """
+    h_only_degrees = []
+    c_only_degrees = []
+    all_target_degrees = [] # Baseline: All true missing nodes
+
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+
+    print("Analyzing degree distributions for exclusive hits...")
+
+    for trial_idx, (Eo, Em) in enumerate(splits):
+        filename = f"summary_run_{trial_idx}.json"
+        summary_path = os.path.join(summary_folder, filename)
+        if not os.path.exists(summary_path): continue
+        
+        # Load JSON summary for this trial
+        summary = load_summary_json(summary_path) 
+        
+        # Load structural data for this trial
+        trial_dir = os.path.join(base_path, f"trial_00{trial_idx}")
+        try:
+            W = np.load(os.path.join(trial_dir, "W.npy"))
+            node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            # Calculate node degrees: W is |V| x |E|, sum over axis 1
+            deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+        except Exception as e:
+            print(f"Skipping trial {trial_idx} due to load error: {e}")
+            continue
+
+        for edge in summary['per_edge']:
+            # 1. Derive the ground truth missing set
+            em_nodes = set(edge['em_nodes'])
+            preserved = set(edge['preserved'])
+            missing_true = em_nodes - preserved # The actual targets
+
+            # 2. Get correct guesses
+            h_correct = set(edge['H_corrects_nodes'])
+            c_correct = set(edge['C_corrects_nodes'])
+
+            # 3. Filter for EXCLUSIVE hits
+            h_only_nodes = h_correct - c_correct
+            c_only_nodes = c_correct - h_correct
+            
+            # 4. Lookup degrees for these nodes
+            def get_degs(node_list):
+                res = []
+                for node in node_list:
+                    # Check if node exists in map (robust to type mismatches)
+                    idx = None
+                    if node in node_map: idx = node_map[node]
+                    elif str(node) in node_map: idx = node_map[str(node)]
+                    
+                    if idx is not None:
+                        res.append(deg_v[idx])
+                return res
+
+            h_only_degrees.extend(get_degs(h_only_nodes))
+            c_only_degrees.extend(get_degs(c_only_nodes))
+            all_target_degrees.extend(get_degs(missing_true))
+
+    # --- 5. Visualization ---
+    plt.figure(figsize=(12, 6))
+    sns.set_context("paper", font_scale=1.4)
+    
+    # Use log scale if degrees are very skewed (common in email-eu)
+    plot_data = []
+    if h_only_degrees:
+        for d in h_only_degrees: plot_data.append({'Degree': d, 'Model': 'Hyperwalk Exclusive'})
+    if c_only_degrees:
+        for d in c_only_degrees: plot_data.append({'Degree': d, 'Model': 'Clique Exclusive'})
+    
+    if not plot_data:
+        print("No exclusive hits found to plot.")
+        return
+
+    df_plot = pd.DataFrame(plot_data)
+
+    # Main Plot
+    ax = sns.kdeplot(data=df_plot, x='Degree', hue='Model', fill=True, common_norm=False, palette=['blue', 'red'], alpha=0.4, linewidth=2)
+    
+    # Overlay the baseline (All missing nodes) as a dashed line
+    if all_target_degrees:
+        sns.kdeplot(all_target_degrees, color='black', label='All Targets (Baseline)', linestyle='--', ax=ax)
+
+    plt.title("Degree Distribution of Exclusive Correct Guesses", fontsize=16)
+    plt.xlabel("Node Degree in Training Data ($E_o$)", fontsize=14)
+    plt.ylabel("Density", fontsize=14)
+    
+    # Stats for the Ph.D. report
+    print("\n" + "="*50)
+    print("STRUCTURAL PROFILE OF EXCLUSIVE HITS")
+    print("="*50)
+    print(f"HW-Only Hits: {len(h_only_degrees)} | Median Degree: {np.median(h_only_degrees):.1f}")
+    print(f"CQ-Only Hits: {len(c_only_degrees)}  | Median Degree: {np.median(c_only_degrees):.1f}")
+    print(f"All Targets:  {len(all_target_degrees)} | Median Degree: {np.median(all_target_degrees):.1f}")
+    
+    # Statistical check: Kolmogorov-Smirnov test (Do the distributions differ?)
+    from scipy.stats import ks_2samp
+    if h_only_degrees and c_only_degrees:
+        stat, p_ks = ks_2samp(h_only_degrees, c_only_degrees)
+        print(f"\nK-S Test (Distribution Difference): p={p_ks:.2e}")
+        if p_ks < 0.05:
+            print("The structural 'Preference' of the two models is statistically DIFFERENT.")
+    
+    plt.legend()
+    plt.show()
+
+    return df_plot
+
+
+
+
+import json
+import re
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+from scipy.stats import skew
+
+import json
+import re
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg') # Force headless mode for servers
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+from scipy.stats import ks_2samp
+
+import json
+import re
+import numpy as np
+import pandas as pd
+import matplotlib
+# Force headless backend to prevent "no display name" errors on servers/headless environments
+matplotlib.use('Agg') 
+import matplotlib.pyplot as plt
+import seaborn as sns # Used for consistent styling, but basic hist is plt.hist
+from tqdm import tqdm
+from scipy.stats import skew
+
+import json
+import re
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+
+def analyze_hub_contribution_to_advantage(summary_folder: str, cfg: dict):
+    """
+    1. Aggregates Edge Results across the corpus.
+    2. Computes Strict Symmetric Hub Ablation metrics.
+    3. Returns the DataFrame without generating any plots.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return None
+
+    # --- Step 1: File Discovery ---
+    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    def extract_trial_idx(fname):
+        match = re.search(r"summary_run_(\d)", fname)
+        return int(match.group(1)) if match else -1
+
+    files.sort(key=extract_trial_idx)
+    print(f"Found {len(files)} summary files. Starting Statistical Analysis...")
+
+    global_raw_edges = []
+    
+    # --- Step 2: Global Data Collection ---
+    with tqdm(files, desc="Aggregating Corpus") as pbar:
+        for filename in pbar:
+            trial_idx = extract_trial_idx(filename)
+            if trial_idx == -1: continue
+
+            # Robust Path Resolution
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None: continue
+
+            # Load Data
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                with open(os.path.join(summary_folder, filename), 'r') as f:
+                    summary_data = json.load(f)
+            except Exception:
+                continue
+
+            # --- DEGREE CALCULATION ---
+            deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            if len(deg_v) == 0: continue
+            
+            # Define Hubs (Top 5% for this specific trial)
+            d_95 = np.percentile(deg_v, 96.5)
+            hub_nodes_trial = {node for node, idx in node_map.items() if deg_v[idx] >= d_95}
+
+            if 'per_edge' not in summary_data: continue
+
+            # --- PROCESS EDGES ---
+            for edge in summary_data['per_edge']:
+                m_true = edge['m_true']
+                if m_true == 0: continue
+
+                h_correct = set(edge['H_corrects_nodes'])
+                c_correct = set(edge['C_corrects_nodes'])
+
+                # Identify Hub Hits
+                h_hub_hits = h_correct.intersection(hub_nodes_trial)
+                c_hub_hits = c_correct.intersection(hub_nodes_trial)
+
+                # Identify Exclusive Hits
+                h_excl = h_correct - c_correct
+                h_excl_hubs = h_excl.intersection(hub_nodes_trial)
+                
+                c_excl = c_correct - h_correct
+                c_excl_hubs = c_excl.intersection(hub_nodes_trial)
+
+                global_raw_edges.append({
+                    'trial_idx': trial_idx,
+                    'm_true': m_true,
+                    'h_hits': len(h_correct),
+                    'c_hits': len(c_correct),
+                    'h_hub_hits': len(h_hub_hits),
+                    'c_hub_hits': len(c_hub_hits),
+                    'h_excl': len(h_excl),
+                    'h_excl_hubs': len(h_excl_hubs),
+                    'c_excl': len(c_excl),
+                    'c_excl_hubs': len(c_excl_hubs)
+                })
+            
+            pbar.set_postfix({"edges": len(global_raw_edges)})
+
+    # --- Step 3: Global Statistics ---
+    print("\nProcessing Global Statistics...")
+    
+    df = pd.DataFrame(global_raw_edges)
+    if df.empty:
+        print("No valid edges found.")
+        return None
+
+    # --- METRICS CALCULATION ---
+    # 1. Original F1 (Recall @ m_true)
+    df['h_f1'] = df['h_hits'] / df['m_true']
+    df['c_f1'] = df['c_hits'] / df['m_true']
+
+    # 2. Strict Ablated F1 (Hits - HubHits) / m_true
+    df['h_abl_f1'] = (df['h_hits'] - df['h_hub_hits']) / df['m_true']
+    df['c_abl_f1'] = (df['c_hits'] - df['c_hub_hits']) / df['m_true']
+
+    # Aggregation
+    mean_h_f1 = df['h_f1'].mean()
+    mean_c_f1 = df['c_f1'].mean()
+    mean_h_abl_f1 = df['h_abl_f1'].mean()
+    mean_c_abl_f1 = df['c_abl_f1'].mean()
+
+    # Gap Analysis
+    original_gap = mean_h_f1 - mean_c_f1
+    ablated_gap = mean_h_abl_f1 - mean_c_abl_f1
+    lead_retention = ablated_gap / original_gap if original_gap > 0 else 0.0
+
+    # 3. Exclusive Profiles
+    total_h_excl = df['h_excl'].sum()
+    total_h_excl_hubs = df['h_excl_hubs'].sum()
+    h_excl_hub_ratio = (total_h_excl_hubs / total_h_excl) if total_h_excl > 0 else 0.0
+    
+    total_c_excl = df['c_excl'].sum()
+    total_c_excl_hubs = df['c_excl_hubs'].sum()
+    c_excl_hub_ratio = (total_c_excl_hubs / total_c_excl) if total_c_excl > 0 else 0.0
+
+    # --- FINAL REPORT ---
+    print("\n" + "="*70)
+    print(f"STRICT HUB ABLATION REPORT (No Plot)")
+    print("="*70)
+    print(f"{'Metric':<25} | {'Hyperwalk':<10} | {'Clique':<10} | {'Gap (H-C)':<10}")
+    print("-" * 65)
+    print(f"{'Original F1':<25} | {mean_h_f1:.4f}     | {mean_c_f1:.4f}     | {original_gap:+.4f}")
+    print(f"{'Strict Non-Hub Contr.':<25} | {mean_h_abl_f1:.4f}     | {mean_c_abl_f1:.4f}     | {ablated_gap:+.4f}")
+    print("-" * 65)
+    print(f"Advantage Retained (Non-Hubs): {lead_retention:.2%}")
+
+    print("\n" + "="*70)
+    print(f"EXCLUSIVE WINS PROFILE")
+    print("="*70)
+    print(f"Hyperwalk Exclusive Hits: {total_h_excl}")
+    print(f"  > Hubs involved:        {total_h_excl_hubs} ({h_excl_hub_ratio:.2%})")
+    print(f"\nClique Exclusive Hits:    {total_c_excl}")
+    print(f"  > Hubs involved:        {total_c_excl_hubs} ({c_excl_hub_ratio:.2%})")
+
+    return df
+
+def run_isd_significance_check(summary_folder, splits, cfg):
+    """
+    Tests if the divergence between local and global scales (ISD)
+    is the driver for Multi-K strategy selection.
+    """
+    isd_results = []
+    
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    sim_method = cfg['experiments'][experiment_type]['similarity_method']
+    
+    # Identify the K candidates from config
+    k_cand_cfg = cfg['experiments'][experiment_type]['params']['Combo_K_search']['K_candidates']
+    k_min, k_max = k_cand_cfg[0], k_cand_cfg[1]
+
+    print(f"Analyzing Inter-Scale Divergence (K={k_min} vs K={k_max-1})...")
+
+    for trial_idx, (Eo, Em) in enumerate(splits):
+        trial_dir = os.path.join(base_path, f"trial_00{trial_idx}")
+        summary_path = os.path.join(summary_folder, f"summary_run_{trial_idx}.json")
+        
+        if not os.path.exists(summary_path): continue
+            
+        try:
+            # Load the Pre-calculated non-Markovian matrix
+            P_steps_hyper = np.load(os.path.join(trial_dir, 'matrix.npy'))
+            node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            
+            # Compute S for the two extreme scales
+            # K_range is 1-indexed. S_steps is 0-indexed.
+            S_k_local = score_steps_matrixes_NMC_RW(P_steps_hyper, method=sim_method, K_range=k_min)[0]
+            S_k_global = score_steps_matrixes_NMC_RW(P_steps_hyper, method=sim_method, K_range=k_max-1)[0]
+            
+            if sp.issparse(S_k_local): S_k_local = S_k_local.toarray()
+            if sp.issparse(S_k_global): S_k_global = S_k_global.toarray()
+            
+            summary = load_summary_json(summary_path) 
+        except Exception as e:
+            print(f"Skipping trial {trial_idx} due to error: {e}")
+            continue
+
+        for edge_entry in summary['per_edge']:
+            # Calculate Divergence
+            isd_val = calculate_isd(edge_entry['preserved'], node_map, S_k_local, S_k_global)
+            
+            if isd_val is not None:
+                is_multi = 1 if len(edge_entry['H_Ks']) > 1 else 0
+                isd_results.append({
+                    'isd': isd_val,
+                    'is_multi_k': is_multi,
+                    'h_f1': edge_entry['H_f1'],
+                    'f1_gain': edge_entry['H_f1'] - edge_entry['C_f1']
+                })
+
+    df = pd.DataFrame(isd_results)
+    if df.empty: return None, 1.0
+
+    # Grouping
+    multi_isd = df[df['is_multi_k'] == 1]['isd']
+    single_isd = df[df['is_multi_k'] == 0]['isd']
+    
+    # Statistical Test
+    u_stat, p_val = mannwhitneyu(multi_isd, single_isd, alternative='two-sided')
+    n1, n2 = len(multi_isd), len(single_isd)
+    rank_biserial = 1 - (2 * u_stat) / (n1 * n2)
+
+    print("\n" + "="*60)
+    print("INTER-SCALE DIVERGENCE (ISD) REPORT")
+    print("="*60)
+    print(f"Mean ISD (Multi-K):  {multi_isd.mean():.6f}")
+    print(f"Mean ISD (Single-K): {single_isd.mean():.6f}")
+    print("-" * 30)
+    print(f"P-Value:             {p_val:.2e}")
+    print(f"Effect Size (Corr):  {rank_biserial:.4f}")
+
+    if p_val < 0.05:
+        direction = "higher" if multi_isd.mean() > single_isd.mean() else "lower"
+        print(f"\nRESULT: STATISTICALLY SIGNIFICANT.")
+        print(f"Multi-K is triggered when the local and global walk distributions are {direction}.")
+    else:
+        print("\nRESULT: NOT SIGNIFICANT.")
+        
+    return df, p_val
 
 def run_automated_structural_discovery(summary_folder, splits, cfg):
     all_data = []
@@ -4852,7 +5366,7 @@ def evaluate_structural_signal(df, gain_threshold=0.01): # Lowered threshold to 
 
 
 
-import os
+
 import pandas as pd
 import numpy as np
 import scipy.sparse as sp
@@ -5160,3 +5674,1054 @@ def analyze_strategy_utility_correlation(df):
         print("The decision to use Multi-K does not improve the odds of beating the Clique model.")
 
     return contingency, phi_corr
+
+
+
+
+
+import json
+import numpy as np
+from collections import Counter
+from tqdm import tqdm
+from typing import List, Dict, Any
+
+# ==============================================================================
+# 1. STATISTICAL ENGINE (Re-implementing the internal logic)
+# ==============================================================================
+
+def _bootstrap_ci_mean(data, alpha=0.05, n_boot=3000, seed=42):
+    if len(data) == 0: return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    boot_means = [np.mean(rng.choice(data, size=len(data), replace=True)) for _ in range(n_boot)]
+    return float(np.quantile(boot_means, alpha / 2)), float(np.quantile(boot_means, 1 - alpha / 2))
+
+def _wilson_ci_for_rate(k, n):
+    if n == 0: return (np.nan, np.nan)
+    z = 1.96
+    p = k / n
+    denom = 1 + z**2 / n
+    center = (p + z**2 / (2 * n)) / denom
+    half = (z / denom) * np.sqrt((p * (1 - p) / n) + (z**2 / (4 * n**2)))
+    return max(0.0, center - half), min(1.0, center + half)
+
+def _estimate_size_or_power(D, ci_func, B=3000, alpha_nominal=0.05, seed_local=42, shift=0.0):
+    n = len(D)
+    if n == 0: return {"rate": np.nan}
+    D_arr = np.asarray(D, dtype=float)
+    rng = np.random.default_rng(seed_local)
+    rejections = 0
+    for _ in range(B):
+        idx = rng.integers(0, n, size=n)
+        sample = D_arr[idx]
+        signs = rng.choice([-1.0, 1.0], size=n)
+        draw = signs * sample + shift
+        lo, hi = ci_func(draw, alpha=alpha_nominal)
+        if not (lo <= 0.0 <= hi):
+            rejections += 1
+    return {"rate": rejections / B, "rate_CI_95": _wilson_ci_for_rate(rejections, B)}
+
+# ==============================================================================
+# 2. LOAD AND AGGREGATE FUNCTION
+# ==============================================================================
+
+import json
+import numpy as np
+from collections import Counter
+from tqdm import tqdm # Ensure tqdm is imported
+
+def compute_corpus_summary(summary_folder: str, stats_mode="full"):
+    """
+    Loads all summary_run_#.json files and computes a global statistical summary.
+    """
+    all_per_edge = []
+    
+    # List files
+    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    print(f"Found {len(files)} summary files in {summary_folder}")
+
+    # --- MODIFICATION 1: Enhanced Loading Progress ---
+    # We assign the tqdm object to a variable 'pbar' so we can update the description/postfix
+    with tqdm(files, desc="Loading Summaries") as pbar:
+        for filename in pbar:
+            with open(os.path.join(summary_folder, filename), 'r') as f:
+                data = json.load(f)
+                all_per_edge.extend(data['per_edge'])
+            
+            # Update the progress bar to show how many samples have been accumulated so far
+            pbar.set_postfix({"total_samples": len(all_per_edge)})
+
+    print(f"Total hyperedge samples in corpus: {len(all_per_edge)}")
+
+    # ---------------- 3. Metrics Aggregation ----------------
+    print("Aggregating metrics...") # Progress indicator
+    
+    def _safe_mean(xs):
+        return float(np.mean(xs)) if len(xs) > 0 else 0.0
+    
+    # Extract metric lists
+    H_f1 = [r["H_f1"] for r in all_per_edge]
+    C_f1 = [r["C_f1"] for r in all_per_edge]
+    D_f1 = [h - c for h, c in zip(H_f1, C_f1)]
+    
+    H_hits = [r["H_hits"] for r in all_per_edge]
+    C_hits = [r["C_hits"] for r in all_per_edge]
+    
+    # K usage histograms
+    H_K_list = [k for r in all_per_edge for k in r["H_Ks"]]
+    C_K_list = [k for r in all_per_edge for k in r["C_Ks"]]
+    H_K_hist = dict(sorted(Counter(H_K_list).items()))
+    C_K_hist = dict(sorted(Counter(C_K_list).items()))
+
+    # Global Calculations
+    h_macro_f1 = _safe_mean(H_f1)
+    c_macro_f1 = _safe_mean(C_f1)
+    
+    total_m_true = sum(r["m_true"] for r in all_per_edge)
+    h_micro_f1 = sum(H_hits) / total_m_true if total_m_true > 0 else 0.0
+    c_micro_f1 = sum(C_hits) / total_m_true if total_m_true > 0 else 0.0
+
+    summary = {
+        "n_samples": len(all_per_edge),
+        "Hyperwalk": {
+            "macro_f1": h_macro_f1,
+            "micro_f1": h_micro_f1,
+            "hits_total": int(sum(H_hits)),
+            "best_K_hist": H_K_hist
+        },
+        "Clique": {
+            "macro_f1": c_macro_f1,
+            "micro_f1": c_micro_f1,
+            "hits_total": int(sum(C_hits)),
+            "best_K_hist": C_K_hist
+        },
+        "Difference (H - C)": {
+            "mean_f1_diff": float(np.mean(D_f1)),
+            "win_rate_f1": sum(h > c for h, c in zip(H_f1, C_f1)) / len(all_per_edge)
+        }
+    }
+
+    # ---------------- 4. Statistical Suite ----------------
+    if stats_mode == "full":
+        print("-" * 30)
+        print("Starting Statistical Suite...")
+        
+        # Note: Since _bootstrap_ci_mean is likely a single function call, 
+        # we can't add a progress bar *inside* it without modifying that function directly.
+        # We print immediately before it runs.
+        print(">> [1/3] Running Bootstrap Confidence Interval (n=3000)...")
+        summary["Difference (H - C)"]["f1_ci_95"] = _bootstrap_ci_mean(D_f1)
+        """
+        print(">> [2/3] Running Size Check (Calibration)...")
+        summary["size_check"] = _estimate_size_or_power(D_f1, _bootstrap_ci_mean, shift=0.0)
+
+        print(">> [3/3] Running Power Probes (Effect Sensitivity)...")
+        power_results = {}
+        
+        
+        # --- MODIFICATION 2: Progress Bar for Power Probes ---
+        effects = [0.02, 0.05, 0.10]
+        # We wrap the loop in tqdm to see progress through the 3 probes
+        for effect in tqdm(effects, desc="Power Probes"):
+            power_results[str(effect)] = _estimate_size_or_power(D_f1, _bootstrap_ci_mean, shift=effect)
+            
+        summary["power_probe"] = power_results
+        """
+    # ---------------- 5. Print Results ----------------
+    print("\n" + "="*60)
+    print("CORPUS GLOBAL SUMMARY REPORT")
+    print("="*60)
+    print(f"Hyperwalk Macro F1: {h_macro_f1:.4f}")
+    print(f"Clique    Macro F1: {c_macro_f1:.4f}")
+    print(f"Mean Difference:    {summary['Difference (H - C)']['mean_f1_diff']:.4f}")
+    if "f1_ci_95" in summary["Difference (H - C)"]:
+        ci = summary["Difference (H - C)"]["f1_ci_95"]
+        print(f"95% Bootstrap CI:   [{ci[0]:.4f}, {ci[1]:.4f}]")
+    
+    print(f"Win Rate (H > C):   {summary['Difference (H - C)']['win_rate_f1']:.2%}")
+    
+    if "size_check" in summary:
+        sc = summary["size_check"]
+        print(f"Size Check Alpha:   {sc['rate']:.4f} (Expected ~0.05)")
+
+    return summary
+
+
+
+import re
+import numpy as np
+import matplotlib
+# Try to force a GUI backend to fix the "UserWarning: Matplotlib is currently using agg"
+try:
+    matplotlib.use('TkAgg') 
+except:
+    pass
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+def plot_corpus_degree_distribution(summary_folder: str, cfg: dict):
+    """
+    Plots the raw degree distribution of ALL nodes across the corpus based on W.
+    - Linear Scale.
+    - Shows the 95th Percentile (Top 5% Hub Threshold).
+    - Forces a window pop-up (GUI) to display the plot.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return
+
+    # --- Step 1: File Discovery ---
+    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    def extract_trial_idx(fname):
+        match = re.search(r"summary_run_(\d)", fname)
+        return int(match.group(1)) if match else -1
+
+    files.sort(key=extract_trial_idx)
+    print(f"Found {len(files)} summaries. Loading W matrices to compute degrees...")
+
+    all_degrees = []
+
+    # --- Step 2: Load W and Compute Degrees ---
+    with tqdm(files, desc="Reading Matrices") as pbar:
+        for filename in pbar:
+            trial_idx = extract_trial_idx(filename)
+            if trial_idx == -1: continue
+
+            # Resolve Path
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None: continue
+
+            try:
+                # Load W (Adjacency/Transition Matrix)
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                # Compute Degree (Weighted Sum of Rows)
+                degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                all_degrees.extend(degrees)
+            except Exception:
+                continue
+
+    if not all_degrees:
+        print("No degrees collected. Check paths.")
+        return
+
+    # --- Step 3: Calculation ---
+    all_degrees = np.array(all_degrees)
+    
+    # Calculate the exact 95th percentile
+    p95 = np.percentile(all_degrees, 95)
+    mean_deg = np.mean(all_degrees)
+
+    # --- Step 4: Plotting ---
+    print(f"\nPlotting distribution for {len(all_degrees)} nodes...")
+    
+    # Force the backend switch just before plotting to ensure window opens
+    try:
+        plt.switch_backend('TkAgg')
+    except ImportError:
+        try:
+            plt.switch_backend('MacOSX')
+        except:
+            print("Warning: Could not switch to GUI backend. Plot might not show.")
+
+    plt.figure(figsize=(12, 7))
+    sns.set_style("whitegrid")
+    
+    # Histogram + KDE
+    sns.histplot(all_degrees, kde=True, color="#4c72b0", bins=50, alpha=0.6, line_kws={'linewidth': 2})
+    
+    # Add Threshold Lines
+    plt.axvline(x=p95, color='red', linestyle='--', linewidth=2.5, 
+                label=f'Top 5% Threshold (Hubs)\nDegree > {p95:.1f}')
+    
+    plt.axvline(x=mean_deg, color='green', linestyle=':', linewidth=2, 
+                label=f'Mean Degree\n~{mean_deg:.1f}')
+
+    # Labels
+    plt.title("Aggregate Degree Distribution & Hub Threshold", fontsize=14)
+    plt.xlabel("Weighted Degree (W sum)", fontsize=12)
+    plt.ylabel("Count", fontsize=12)
+    plt.legend(loc='upper right', frameon=True, fontsize=11)
+    
+    # Stats
+    print("\n" + "="*40)
+    print("DEGREE STATISTICS")
+    print("="*40)
+    print(f"Total Nodes:    {len(all_degrees)}")
+    print(f"Mean Degree:    {mean_deg:.2f}")
+    print(f"Median Degree:  {np.median(all_degrees):.2f}")
+    print(f"Hub Threshold (Top 5%): {p95:.2f}")
+    print(f"Max Degree:     {np.max(all_degrees):.2f}")
+
+    # Show Plot
+    plt.show()
+
+
+from scipy.stats import pearsonr
+from collections import defaultdict
+from tqdm import tqdm
+
+def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict):
+    """
+    Analyzes if the selection of 'K' (Diffusion Steps) is correlated with 
+    the presence of Hubs in the target missing set, broken down by Edge Size bins.
+    
+    ROBUST FIX: Correctly parses trial IDs (0-9) from filenames like 'summary_run_615_...'.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    # Define Size Bins (Min inclusive, Max exclusive)
+    SIZE_BINS = [
+        (3, 10),
+        (10, 20),
+        (20, 31)
+    ]
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return None
+
+    # --- Step 1: Robust File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    # REGEX UPDATE: Capture exactly ONE digit (the trial ID 0-9)
+    # This ignores any subsequent digits (like start/end sizes) that might be attached.
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    print(f"Found {len(all_files)} summary files. Grouping by Trial (0-9)...")
+    
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            t_idx = int(match.group(1))
+            files_by_trial[t_idx].append(fname)
+        else:
+            print(f"Skipping malformed filename: {fname}")
+            
+    # Container: bin_label -> list of records
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+
+    # --- Step 2: Data Collection ---
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Mining K-Hub Correlations") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+
+            # A. Load Trial Matrices (Once per trial)
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None:
+                print(f"Warning: Matrix folder for Trial {trial_idx} not found. Skipping files.")
+                continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            except Exception as e:
+                print(f"Error loading matrices for Trial {trial_idx}: {e}")
+                continue
+
+            # B. Define Hubs for this Trial
+            # Calculate degrees
+            deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            if len(deg_v) == 0: continue
+            
+            # Use 95th Percentile as Hub Definition
+            d_95 = np.percentile(deg_v, 95)
+            hub_ids_trial = {idx for node, idx in node_map.items() if deg_v[idx] >= d_95}
+
+            # C. Process Files
+            for filename in trial_files:
+                fpath = os.path.join(summary_folder, filename)
+                try:
+                    with open(fpath, 'r') as f:
+                        summary_data = json.load(f)
+                except Exception:
+                    continue
+
+                if 'per_edge' not in summary_data: continue
+
+                # D. Process Edges
+                for edge in summary_data['per_edge']:
+                    if 'em_nodes' not in edge: continue
+                    
+                    # 1. Determine Bin
+                    edge_size = len(edge['em_nodes'])
+                    target_bin = None
+                    for (low, high) in SIZE_BINS:
+                        if low <= edge_size < high:
+                            target_bin = f"{low}-{high}"
+                            break
+                    if not target_bin: continue
+
+                    # 2. Identify Target Nodes (Missing Set)
+                    targets = []
+                    if 'missing' in edge:
+                        targets = edge['missing']
+                    elif 'preserved' in edge:
+                        targets = list(set(edge['em_nodes']) - set(edge['preserved']))
+                    
+                    if not targets: continue
+
+                    # 3. Calculate Hub Density in Target Set
+                    hub_count = 0
+                    for t_node in targets:
+                        tid = node_map.get(t_node)
+                        if tid is None and str(t_node) in node_map:
+                            tid = node_map[str(t_node)]
+                        
+                        if tid in hub_ids_trial:
+                            hub_count += 1
+                    
+                    hub_density = hub_count / len(targets)
+
+                    # 4. Analyze K Selection
+                    ks = edge.get('H_Ks', [])
+                    if not ks: continue
+                    
+                    min_k = min(ks)
+                    max_k = max(ks)
+                    
+                    uses_short = any(k <= 2 for k in ks)
+                    uses_long = any(k >= 10 for k in ks)
+
+                    binned_data[target_bin].append({
+                        "hub_density": hub_density,
+                        "min_k": min_k,
+                        "max_k": max_k,
+                        "uses_short": uses_short,
+                        "uses_long": uses_long,
+                        "is_multi": len(ks) > 1
+                    })
+
+    # --- Step 3: Reporting per Bin ---
+    print("\n" + "="*80)
+    print("MULTI-K vs. HUB DENSITY: ANALYSIS BY EDGE SIZE")
+    print("="*80)
+
+    for bin_label, data in binned_data.items():
+        if not data:
+            print(f"\nBin [{bin_label}]: No data found.")
+            continue
+
+        df = pd.DataFrame(data)
+        
+        # Categorize
+        def categorize(density):
+            if density == 0.0: return "Pure Structural (0% Hubs)"
+            if density < 0.5:  return "Mixed (<50% Hubs)"
+            return "Hub-Dominant (>50% Hubs)"
+
+        df['category'] = df['hub_density'].apply(categorize)
+
+        print(f"\n>>> SIZE BIN [{bin_label}] (N={len(df)})")
+        print("-" * 80)
+
+        # Group Statistics
+        grouped = df.groupby('category').agg({
+            'min_k': 'mean',
+            'max_k': 'mean',
+            'uses_short': 'mean',
+            'uses_long': 'mean',
+            'is_multi': 'count'
+        }).rename(columns={'is_multi': 'count'})
+
+        # Print Table
+        print(f"{'Target Category':<25} | {'Count':<6} | {'AvgMinK':<7} | {'AvgMaxK':<7} | {'Short%':<6} | {'Long%':<6}")
+        print("-" * 80)
+        
+        order = ["Hub-Dominant (>50% Hubs)", "Mixed (<50% Hubs)", "Pure Structural (0% Hubs)"]
+        for cat in order:
+            if cat in grouped.index:
+                row = grouped.loc[cat]
+                print(f"{cat:<25} | {int(row['count']):<6} | {row['min_k']:<7.2f} | {row['max_k']:<7.2f} | {row['uses_short']:.0%}   | {row['uses_long']:.0%}")
+
+        # Correlation
+        if len(df) > 5 and df['hub_density'].std() > 0:
+            corr_min, p_min = pearsonr(df['hub_density'], df['min_k'])
+            corr_max, p_max = pearsonr(df['hub_density'], df['max_k'])
+            
+            print("-" * 80)
+            print(f"Correlation (Hub Density vs Min K): r={corr_min:+.3f} (p={p_min:.1e})")
+            
+            if corr_min < -0.1 and p_min < 0.05:
+                print(">> INTERPRETATION: More Hubs -> Shorter Walks (As Expected)")
+            elif corr_min > 0.1 and p_min < 0.05:
+                print(">> INTERPRETATION: More Hubs -> Longer Walks (Unexpected)")
+            else:
+                print(">> INTERPRETATION: No significant linear correlation.")
+        else:
+            print("\n(Insufficient variance for correlation analysis)")
+
+    print("\n" + "="*80)
+    return binned_data
+from scipy.stats import ttest_ind
+from collections import defaultdict
+from tqdm import tqdm
+
+def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
+    """
+    Splits edges into 'Single-K' and 'Multi-K' strategies within specific Size Bins.
+    Compares F1, Target Hub Density, and Single-K choices.
+    
+    ROBUST FIX: Correctly parses trial IDs (0-9) from filenames like 'summary_run_615_...'.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    # Define Size Bins
+    SIZE_BINS = [
+        (3, 10),
+        (10, 20),
+        (20, 31)
+    ]
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return None
+
+    # --- Step 1: Robust File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    # REGEX UPDATE: Capture exactly ONE digit (the trial ID 0-9)
+    # This ignores any subsequent digits that might be part of the size limit (e.g., '15' in '615')
+    name_pattern = re.compile(r"summary_run_(\d)")
+    
+    print(f"Found {len(all_files)} summary files. Grouping by Trial (0-9)...")
+    
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            t_idx = int(match.group(1))
+            files_by_trial[t_idx].append(fname)
+        else:
+            print(f"Skipping malformed filename: {fname}")
+            
+    # Container: bin_label -> list of records
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+
+    # --- Step 2: Data Collection ---
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Analyzing Strategies") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # A. Load Trial Matrices (Once per trial)
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None:
+                print(f"Warning: Matrix folder for Trial {trial_idx} not found. Skipping files.")
+                continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            except Exception as e:
+                print(f"Error loading matrices for Trial {trial_idx}: {e}")
+                continue
+
+            # B. Define Hubs
+            deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            if len(deg_v) == 0: continue
+            d_95 = np.percentile(deg_v, 95)
+            hub_ids = {idx for node, idx in node_map.items() if deg_v[idx] >= d_95}
+
+            # C. Process Files
+            for filename in trial_files:
+                fpath = os.path.join(summary_folder, filename)
+                try:
+                    with open(fpath, 'r') as f:
+                        summary_data = json.load(f)
+                except Exception:
+                    continue
+
+                if 'per_edge' not in summary_data: continue
+
+                # D. Process Edges
+                for edge in summary_data['per_edge']:
+                    if 'H_Ks' not in edge: continue
+                    if 'em_nodes' not in edge: continue
+                    
+                    # 1. Determine Bin
+                    edge_size = len(edge['em_nodes'])
+                    target_bin = None
+                    for (low, high) in SIZE_BINS:
+                        if low <= edge_size < high:
+                            target_bin = f"{low}-{high}"
+                            break
+                    if not target_bin: continue
+
+                    ks = edge['H_Ks']
+                    strategy = "Single-K" if len(ks) == 1 else "Multi-K"
+                    f1 = edge.get('H_f1', 0.0)
+                    
+                    # 2. Hub Density of Targets
+                    targets = []
+                    if 'missing' in edge: targets = edge['missing']
+                    elif 'preserved' in edge:
+                        targets = list(set(edge['em_nodes']) - set(edge['preserved']))
+                    
+                    hub_density = 0.0
+                    if targets:
+                        hub_count = 0
+                        for t_node in targets:
+                            tid = node_map.get(t_node)
+                            if tid is None and str(t_node) in node_map:
+                                tid = node_map[str(t_node)]
+                            if tid in hub_ids:
+                                hub_count += 1
+                        hub_density = hub_count / len(targets)
+
+                    # Store
+                    binned_data[target_bin].append({
+                        "strategy": strategy,
+                        "num_k": len(ks),
+                        "ks": tuple(ks),
+                        "f1": f1,
+                        "hub_density": hub_density
+                    })
+
+    # --- Step 3: Reporting per Bin ---
+    print("\n" + "="*80)
+    print("SINGLE-K vs. MULTI-K IMPACT: ANALYSIS BY EDGE SIZE")
+    print("="*80)
+
+    for bin_label, data in binned_data.items():
+        if not data:
+            print(f"\nBin [{bin_label}]: No data found.")
+            continue
+            
+        df = pd.DataFrame(data)
+        single = df[df['strategy'] == "Single-K"]
+        multi = df[df['strategy'] == "Multi-K"]
+        
+        n_single = len(single)
+        n_multi = len(multi)
+        total = len(df)
+        
+        print(f"\n>>> SIZE BIN [{bin_label}] (Total Edges: {total})")
+        print("-" * 80)
+        
+        if n_single == 0 or n_multi == 0:
+            print(f"   Insufficient data split: Single={n_single}, Multi={n_multi}")
+            continue
+
+        # 1. Prevalence
+        print(f"   Prevalence: Single-K: {n_single/total:.1%} | Multi-K: {n_multi/total:.1%}")
+
+        # 2. Performance (F1)
+        m_f1_s = single['f1'].mean()
+        m_f1_m = multi['f1'].mean()
+        t_f1, p_f1 = ttest_ind(single['f1'], multi['f1'], equal_var=False)
+        sig_f1 = "**" if p_f1 < 0.01 else ("*" if p_f1 < 0.05 else "")
+        
+        print(f"   Mean F1:    Single: {m_f1_s:.4f}  | Multi: {m_f1_m:.4f}  | p={p_f1:.1e} {sig_f1}")
+        
+        # 3. Hub Density
+        m_hub_s = single['hub_density'].mean()
+        m_hub_m = multi['hub_density'].mean()
+        t_hub, p_hub = ttest_ind(single['hub_density'], multi['hub_density'], equal_var=False)
+        sig_hub = "**" if p_hub < 0.01 else ("*" if p_hub < 0.05 else "")
+        
+        print(f"   Hub Dens:   Single: {m_hub_s:.1%}     | Multi: {m_hub_m:.1%}     | p={p_hub:.1e} {sig_hub}")
+
+        # 4. Single-K Breakdown (Short vs Long)
+        single_values = single['ks'].apply(lambda x: x[0])
+        short_use = (single_values <= 5).sum()
+        long_use = (single_values > 5).sum()
+        pct_short = short_use / len(single) if len(single) > 0 else 0
+        
+        print(f"   Single-K Split: {pct_short:.0%} Short (<=5) vs {1-pct_short:.0%} Long (>5)")
+        
+        # Interpretation Snippet
+        if p_f1 < 0.05 and m_f1_m > m_f1_s:
+            print("   >> RESULT: Multi-K significantly improves F1 for this size.")
+        elif p_f1 < 0.05 and m_f1_s > m_f1_m:
+            print("   >> RESULT: Single-K is actually better here (Overfitting risk in Multi?)")
+            
+        if p_hub < 0.05 and m_hub_s > m_hub_m:
+            print("   >> DRIVER: Single-K correlates with higher Hub density (Easy targets).")
+
+    print("\n" + "="*80)
+    return binned_data
+
+import os
+import re
+import json
+import numpy as np
+import pandas as pd
+from scipy.stats import ttest_ind
+from collections import defaultdict
+from tqdm import tqdm
+
+def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
+    """
+    Investigates structural differences (Context Heterogeneity) driving Multi-K vs Single-K.
+    
+    FILE NAMING FIX: 
+    Assumes the first digit after 'summary_run_' is the Trial ID (0-9).
+    Everything following that digit (underscores, size limits) is ignored for grouping.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    # Define Size Bins (Min inclusive, Max exclusive)
+    SIZE_BINS = [
+        (3, 10),
+        (10, 20),
+        (20, 31)
+    ]
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return None
+
+    # --- Step 1: Robust File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    # REGEX UPDATE: capture exactly ONE digit immediately after summary_run_
+    # This handles "summary_run_03..." -> 0 and "summary_run_615..." -> 6
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    print(f"Found {len(all_files)} summary files. Grouping by Trial (0-9)...")
+    
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            # We strictly take the first digit found
+            t_idx = int(match.group(1))
+            files_by_trial[t_idx].append(fname)
+        else:
+            print(f"Skipping malformed filename: {fname}")
+
+    # Container: bin_label -> list of records
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+
+    # --- Step 2: Data Collection ---
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Processing Trials") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # A. Load Trial Matrices (Once per trial)
+            # We look for folders like 'trial_006', 'trial_6', 'trial_06'
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None:
+                print(f"Warning: Matrix folder for Trial {trial_idx} not found. Skipping {len(trial_files)} files.")
+                continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                all_degs = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            except Exception as e:
+                print(f"Error loading matrices for Trial {trial_idx}: {e}")
+                continue
+
+            # B. Process all summaries for this trial
+            for filename in trial_files:
+                fpath = os.path.join(summary_folder, filename)
+                try:
+                    with open(fpath, 'r') as f:
+                        summary_data = json.load(f)
+                except Exception:
+                    continue
+
+                if 'per_edge' not in summary_data: continue
+
+                # C. Analyze Each Edge
+                for edge in summary_data['per_edge']:
+                    if 'H_Ks' not in edge: continue
+                    if 'em_nodes' not in edge: continue
+
+                    # 1. Determine Edge Size & Bin
+                    edge_size = len(edge['em_nodes'])
+                    
+                    target_bin = None
+                    for (low, high) in SIZE_BINS:
+                        if low <= edge_size < high:
+                            target_bin = f"{low}-{high}"
+                            break
+                    if not target_bin: continue
+
+                    # 2. Strategy
+                    ks = edge['H_Ks']
+                    strategy = "Single-K" if len(ks) == 1 else "Multi-K"
+
+                    # 3. Context Nodes
+                    context_nodes = edge.get('preserved', [])
+                    if not context_nodes: continue
+
+                    # 4. Context Degrees
+                    context_degs = []
+                    for node in context_nodes:
+                        tid = node_map.get(node)
+                        if tid is None and str(node) in node_map:
+                            tid = node_map[str(node)]
+                        
+                        if tid is not None:
+                            context_degs.append(all_degs[tid])
+
+                    if not context_degs: continue
+
+                    # 5. Metrics
+                    c_mean = np.mean(context_degs)
+                    c_std = np.std(context_degs)
+                    c_cv = (c_std / c_mean) if c_mean > 0 else 0.0
+
+                    binned_data[target_bin].append({
+                        "strategy": strategy,
+                        "ctx_mean": c_mean,
+                        "ctx_std": c_std,
+                        "ctx_cv": c_cv
+                    })
+
+    # --- Step 3: Statistical Analysis per Bin ---
+    print("\n" + "="*80)
+    print("STRUCTURAL DRIVERS OF MULTI-K: ANALYSIS BY EDGE SIZE")
+    print("="*80)
+
+    for bin_label, data in binned_data.items():
+        if not data:
+            print(f"\nBin [{bin_label}]: No data found.")
+            continue
+            
+        df = pd.DataFrame(data)
+        single = df[df['strategy'] == "Single-K"]
+        multi = df[df['strategy'] == "Multi-K"]
+        
+        n_single = len(single)
+        n_multi = len(multi)
+        
+        print(f"\n>>> SIZE BIN [{bin_label}] (N={len(df)} | S={n_single}, M={n_multi})")
+        print("-" * 80)
+        
+        if n_single < 2 or n_multi < 2:
+            print("   Not enough samples for T-Test.")
+            continue
+
+        def report_metric(col, title):
+            m_s = single[col].mean()
+            m_m = multi[col].mean()
+            t, p = ttest_ind(single[col], multi[col], equal_var=False)
+            sig = "**" if p < 0.01 else ("*" if p < 0.05 else "")
+            
+            diff = m_m - m_s
+            note = ""
+            if p < 0.05:
+                if diff > 0: note = "(Multi is higher)"
+                else:        note = "(Single is higher)"
+            
+            print(f"{title:<20} | S: {m_s:<8.2f} | M: {m_m:<8.2f} | p={p:.1e} {sig:<3} {note}")
+
+        report_metric("ctx_mean", "Mean Degree")
+        report_metric("ctx_std", "Heterogeneity (Std)")
+        report_metric("ctx_cv", "Coeff. Variation")
+
+    print("\n" + "="*80)
+    return binned_data
+
+
+
+from datetime import datetime
+
+def write_comprehensive_report(struct_data, hub_data, impact_data, output_file="Multi_K_Report.txt"):
+    """
+    Synthesizes results from Structure, Hub, and Impact analyses into a single 
+    scientific report grouped by edge size.
+    
+    Args:
+        struct_data (dict): Result from analyze_structural_drivers_of_multi_k
+        hub_data (dict): Result from analyze_k_selection_vs_hub_density
+        impact_data (dict): Result from analyze_single_vs_multi_k_impact
+        output_file (str): Path to save the report.
+    """
+    
+    # Define the bins we expect
+    bins = ["3-10", "10-20", "20-31"]
+    
+    lines = []
+    lines.append("=" * 80)
+    lines.append(f"HYPER-DYNAMICS: MULTI-K STRATEGY COMPREHENSIVE REPORT")
+    lines.append(f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    lines.append("=" * 80)
+    lines.append("\n")
+
+    # --- HELPER: Safe Stats ---
+    def get_stats(data_list, group_col, target_col, group_a="Single-K", group_b="Multi-K"):
+        """Returns mean_a, mean_b, p_value, and significance string."""
+        if not data_list: return 0, 0, 1.0, "N/A"
+        df = pd.DataFrame(data_list)
+        if df.empty or group_col not in df.columns: return 0, 0, 1.0, "N/A"
+        
+        a = df[df[group_col] == group_a][target_col]
+        b = df[df[group_col] == group_b][target_col]
+        
+        if len(a) < 2 or len(b) < 2: return a.mean(), b.mean(), 1.0, "ns"
+        
+        t, p = ttest_ind(a, b, equal_var=False)
+        sig = "**" if p < 0.01 else ("*" if p < 0.05 else "ns")
+        return a.mean(), b.mean(), p, sig
+
+    # --- SECTION 1: GLOBAL PREVALENCE ---
+    lines.append("1. GLOBAL STRATEGY PREVALENCE")
+    lines.append("-" * 80)
+    total_edges = 0
+    total_multi = 0
+    
+    # Aggregate from impact_data as it contains the basic split
+    for bin_label in bins:
+        data = impact_data.get(bin_label, [])
+        if not data: continue
+        n = len(data)
+        n_multi = sum(1 for d in data if d['strategy'] == "Multi-K")
+        total_edges += n
+        total_multi += n_multi
+        lines.append(f"   Bin {bin_label:<6}: {n_multi}/{n} edges used Multi-K ({n_multi/n:.1%})")
+    
+    if total_edges > 0:
+        lines.append(f"\n   OVERALL: {total_multi}/{total_edges} edges ({total_multi/total_edges:.1%}) required Multi-K.")
+    lines.append("\n")
+
+    # --- SECTION 2: BIN-WISE DEEP DIVE ---
+    lines.append("2. DETAILED ANALYSIS BY SIZE BIN")
+    lines.append("=" * 80)
+
+    for bin_label in bins:
+        lines.append(f"\n>>> SIZE BIN [{bin_label}]")
+        lines.append("-" * 40)
+        
+        # 1. Structural Drivers (Context Heterogeneity)
+        s_data = struct_data.get(bin_label, [])
+        lines.append("   A. STRUCTURAL DRIVERS (Context Heterogeneity):")
+        if s_data:
+            m_s, m_m, p, sig = get_stats(s_data, 'strategy', 'ctx_cv')
+            lines.append(f"      - CV (Single): {m_s:.3f} | CV (Multi): {m_m:.3f}")
+            lines.append(f"      - Diff Sig:    p={p:.1e} ({sig})")
+            if p < 0.05 and m_m > m_s:
+                lines.append("      -> INTERP: Multi-K is driven by HETEROGENEOUS contexts (mix of Hubs/Leaves).")
+            elif p < 0.05 and m_s > m_m:
+                lines.append("      -> INTERP: Single-K works for heterogeneous contexts; Multi needed for uniform ones.")
+            else:
+                lines.append("      -> INTERP: No structural difference detected.")
+        else:
+            lines.append("      (No Data)")
+
+        # 2. Hub Correlation (When do we select K?)
+        h_data = hub_data.get(bin_label, [])
+        lines.append("\n   B. HUB DENSITY & K-SELECTION:")
+        if h_data:
+            df_h = pd.DataFrame(h_data)
+            if len(df_h) > 5 and df_h['hub_density'].std() > 0:
+                r, p_corr = pearsonr(df_h['hub_density'], df_h['min_k'])
+                sig_corr = "**" if p_corr < 0.01 else ("*" if p_corr < 0.05 else "ns")
+                lines.append(f"      - Corr(Hubs, Min_K): r={r:+.3f} (p={p_corr:.1e} {sig_corr})")
+                
+                if r < -0.1 and p_corr < 0.05:
+                    lines.append("      -> INTERP: More Hubs = Shorter Walks (Efficient detection).")
+                elif r > 0.1 and p_corr < 0.05:
+                    lines.append("      -> INTERP: More Hubs = Longer Walks (Unexpected).")
+                else:
+                    lines.append("      -> INTERP: K-selection is independent of Hub presence.")
+            else:
+                lines.append("      (Insufficient variance for correlation)")
+        else:
+             lines.append("      (No Data)")
+
+        # 3. Impact & Performance
+        i_data = impact_data.get(bin_label, [])
+        lines.append("\n   C. STRATEGY IMPACT (F1 Score):")
+        if i_data:
+            m_s, m_m, p, sig = get_stats(i_data, 'strategy', 'f1')
+            lines.append(f"      - F1 (Single): {m_s:.4f} | F1 (Multi): {m_m:.4f}")
+            lines.append(f"      - Diff Sig:    p={p:.1e} ({sig})")
+            
+            if p < 0.05 and m_m > m_s:
+                lines.append("      -> VERDICT: COMPLEXITY PAYS OFF. Multi-K significantly improves recovery.")
+            elif p < 0.05 and m_s > m_m:
+                lines.append("      -> VERDICT: OVERKILL. Single-K outperformed Multi-K (possible overfitting).")
+            else:
+                lines.append("      -> VERDICT: NEUTRAL. No significant gain from Multi-K.")
+        else:
+            lines.append("      (No Data)")
+        
+        lines.append("\n")
+
+    # --- SECTION 3: EXECUTIVE SUMMARY ---
+    lines.append("3. SCIENTIFIC SYNTHESIS")
+    lines.append("=" * 80)
+    
+    # Logic to aggregate findings for the summary
+    # Check if Multi-K generally wins on F1
+    wins = 0
+    total_bins = 0
+    for bin_label in bins:
+        i_data = impact_data.get(bin_label, [])
+        if i_data:
+            m_s, m_m, p, _ = get_stats(i_data, 'strategy', 'f1')
+            if p < 0.05 and m_m > m_s: wins += 1
+            if len(i_data) > 0: total_bins += 1
+            
+    lines.append(f"Summary: Multi-K provided a statistically significant benefit in {wins}/{total_bins} size regimes.")
+    
+    if wins == total_bins and total_bins > 0:
+        lines.append("CONCLUSION: The Multi-K strategy is universally beneficial across all scales.")
+    elif wins == 0 and total_bins > 0:
+        lines.append("CONCLUSION: The Multi-K strategy did not provide significant gains. Single-K is sufficient.")
+    else:
+        lines.append("CONCLUSION: The benefit of Multi-K is SCALE-DEPENDENT. Check detailed sections above.")
+
+    # Write file
+    try:
+        with open(output_file, "w") as f:
+            f.write("\n".join(lines))
+        print(f"\n[Success] Comprehensive report written to: {output_file}")
+    except Exception as e:
+        print(f"[Error] Could not write report: {e}")
+
+    # Return the text for immediate viewing if needed
+    return "\n".join(lines)

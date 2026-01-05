@@ -112,7 +112,7 @@ from src.utils.MC_utils import (
     is_row_stochastic,
     
 )
-from src.utils.edge_pred_diagnostic import run_automated_structural_discovery, analyze_strategy_utility_correlation
+from src.utils.edge_pred_diagnostic import run_automated_structural_discovery, analyze_strategy_utility_correlation, analyze_hub_contribution_to_advantage, plot_exclusive_hits_degree_distribution, compute_corpus_summary, plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report
 
 from src.utils.sampling_utils import (guess_neighbors_partition,mean_correct_ratio_from_Ems, correct_ratios_from_Ems, all_correct_ratios_from_Ems)
 from collections import defaultdict
@@ -559,15 +559,29 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
 
 def diagnostic(splits, edge_role_mapping, cfg, K, size_range):
 
+    plot_corpus_degree_distribution("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",cfg)
     ### Setup experiment scoring parameters ###
-    df = run_automated_structural_discovery(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/11-11-10duplicates/",
-        splits=splits,
-        cfg=cfg
+    res_struct = analyze_structural_drivers_of_multi_k(
+        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+        cfg=cfg,
+    )
+    res_hub = analyze_k_selection_vs_hub_density(
+        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+        cfg=cfg,
+    )
+    res_impact = analyze_single_vs_multi_k_impact(
+        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+        cfg=cfg,
     )
 
-    # 2. Run the Correlation Test on that dataframe
-    contingency, correlation = analyze_strategy_utility_correlation(df)
+    # 2. Generate the Report
+    write_comprehensive_report(
+        res_struct, 
+        res_hub, 
+        res_impact, 
+        output_file="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/TASK2_senate_bills_Report.txt"
+    )
+
     """
     final_df, final_summary = analyze_k_strategy_per_trial(
         summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/11-11-10duplicates",

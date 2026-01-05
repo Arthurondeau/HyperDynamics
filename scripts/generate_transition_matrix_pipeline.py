@@ -110,7 +110,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
     max_workers = max(1, (os.cpu_count() or 2) - 1)  # leave 1 core free
     max_inflight = max_workers * 2                    # small queue to bound memory
 
-    trial_counter = 1
+    trial_counter = 7
     inflight = set()
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:

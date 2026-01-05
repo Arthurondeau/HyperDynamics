@@ -666,12 +666,28 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
     EDVW_hypergraph_guesses = {}
     all_trials = []   # will hold trials for BOTH models over ALL Em
     ### LIKEHOOD GUESSING ###
-    Vpool = list(node_map.keys())
+    # 1. Calculate node degrees from W1 (|V| x |E|)
+    # W1 contains the cardinality/weights of hyperedges incident to each node
+    deg_v = np.asarray(W1.sum(axis=1), dtype=float).ravel()
+
+    # 2. Find the 95th percentile threshold (values above this are the top 5%)
+    degree_threshold = np.percentile(deg_v, 95)
+    print(f"Degree threshold for top 5% hubs: {degree_threshold}")
+    # 3. Filter Vpool: Remove labels whose degree index is in the top 5%
+    # We use node_map[label] to get the index corresponding to the degree array
+    Vpool_full = list(node_map.keys())
+    
+    Vpool = [
+        node for node in Vpool_full 
+        if deg_v[node_map[node]] < degree_threshold
+    ]
+
+    print(f"Vpool filtered: {len(Vpool_full)} -> {len(Vpool)} nodes (Removed top 5% hubs).")
     
     ### SUPERVISED GRID SEARCH FOR BEST K COMBO FOR EACH EDGE ###
     summary = summarize_best_K_combo_over_edges(
         Em_list=Em,
-        Vpool=Vpool,
+        Vpool=Vpool_full,
         node_map=node_map,
         S_steps_hyperwalk=S_steps_hyperwalk,
         S_steps_clique=S_steps_EDVW_clique,
@@ -698,9 +714,9 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
         greedy_dedupe_by = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_dedupe_by'],
         #stats_mode="prediction_only",
     )
-    save_summary_as_json(summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/email-eu/summary_run_" + str(trial) + str(size_range[0]) + "_" + str(size_range[0]) +  ".json")
+    save_summary_as_json(summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/beaming_deterministic/summary_run_" + str(trial) + str(size_range[0]) + "_" + str(size_range[1]) +  ".json")
 
-
+    """
     ## ANALYSE RESULTS ## 
     interpret_K_combo_summary(summary)
     print('Best K hist Hyperwalk',summary["summary"]["Hyperwalk"]["best_K_hist"])
@@ -774,14 +790,6 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
     print(res_deg["summary"])
     print(res_deg["top_nodes_by_frequency"]["H_only_corrects"][:10])
     """
-
-    diag = linegraph_distance_diagnostic(summary, Eo, mode="unweighted")
-    print("Group A:", diag["groupA_Hmulti_Csingle"]["summary"])
-    print("Group B:", diag["groupB_both_single"]["summary"])
-
-    diag_w = linegraph_distance_diagnostic(summary, Eo, mode="jaccard")
-    print("Group A (Jaccard-weighted):", diag_w["groupA_Hmulti_Csingle"]["summary"])
-    print("Group B (Jaccard-weighted):", diag_w["groupB_both_single"]["summary"])
     """
     # show 3 from A and 3 from B, deterministic order
     show_example_Em_with_sets(summary, nA=10, nB=10)
@@ -822,7 +830,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
     ) 
 
     export_flip_reports_jsonl(flip_res_full, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/flips.jsonl")
-
+    """
     try:
         supra_results = {}
 
