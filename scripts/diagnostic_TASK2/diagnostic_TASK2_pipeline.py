@@ -112,7 +112,7 @@ from src.utils.MC_utils import (
     is_row_stochastic,
     
 )
-from src.utils.edge_pred_diagnostic import run_automated_structural_discovery, analyze_strategy_utility_correlation, analyze_hub_contribution_to_advantage, plot_exclusive_hits_degree_distribution, compute_corpus_summary, plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report
+from src.utils.edge_pred_diagnostic import run_automated_structural_discovery, analyze_strategy_utility_correlation, analyze_hub_contribution_to_advantage, plot_exclusive_hits_degree_distribution, compute_corpus_summary, plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report, summarize_performances
 
 from src.utils.sampling_utils import (guess_neighbors_partition,mean_correct_ratio_from_Ems, correct_ratios_from_Ems, all_correct_ratios_from_Ems)
 from collections import defaultdict
@@ -573,7 +573,10 @@ def diagnostic(splits, edge_role_mapping, cfg, K, size_range):
         summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
         cfg=cfg,
     )
-
+    df_results = summarize_performances(
+        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/test/"
+    )
+    
     # 2. Generate the Report
     write_comprehensive_report(
         res_struct, 

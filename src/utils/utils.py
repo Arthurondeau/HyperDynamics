@@ -23361,6 +23361,191 @@ def plot_topN_scored_perK_panels(
 
     return results
 
+
+def best_K_combo_for_true_nodes_gradient(
+    Em,
+    S_steps,                   # list/seq of score matrices S_k for ONE model
+    Vpool,
+    node_map,
+    *,
+    method: str,
+    alpha: float,
+    seed: int,
+    missing_true_set=None,
+    N_top_mode: str = None,
+    # Optimization Hyperparameters
+    learning_rate: float = 0.05,   # Slightly higher LR for sigmoid slopes
+    epochs: int = 200,            # More epochs needed for ranking
+    temperature: float = 0.01,    # Controls the "hardness" of the rank (lower = harder)
+    l1_reg: float = 0.001,        # Sparsity
+    return_log: bool = True,
+    **kwargs 
+):
+    """
+    Optimizes Linear Combination of K-walks using Soft-Rank Loss.
+    Directly minimizes the rank of true nodes within the candidate pool.
+    """
+    import numpy as np
+    import torch
+    import torch.optim as optim
+
+    rng = np.random.default_rng(seed)
+
+    # ---- 1. Setup & Ground Truth ----
+    Em_list = list(Em)
+    Em_set  = set(Em_list)
+    K_max   = len(S_steps)
+    
+    # Use all K steps available 0..K_max-1
+    K_indices = list(range(K_max)) 
+
+    if missing_true_set is None:
+        m = len(Em_list)
+        n_pres = max(1, int(alpha*m))
+        n_pres = min(n_pres, m-1)
+        preserved = set(rng.choice(Em_list, size=n_pres, replace=False).tolist())
+        missing_true = [u for u in Em_list if u not in preserved]
+        missing_true_set = set(missing_true)
+    else:
+        missing_true_set = set(list(missing_true_set))
+
+    # Candidates: All nodes in pool excluding the known preserved ones
+    candidates_all = [v for v in Vpool if v not in (Em_set - missing_true_set)]
+    
+    if not candidates_all:
+        return {"best": {"Ks": [], "hits": 0}, "N_top": 0}
+
+    # Indices of POSITIVES (True Missing) and ALL candidates
+    pos_indices = [i for i, x in enumerate(candidates_all) if x in missing_true_set]
+    
+    if N_top_mode == 'missing':
+        N = len(missing_true_set)
+    else:
+        raise ValueError("N_top_mode must be 'missing'.")
+
+    # ---- 2. Pre-calculate Score Matrix (Tensor) ----
+    raw_scores_list = []
+    edges = [list(Em_set - missing_true_set) + [j] for j in candidates_all]
+
+    for k_idx in K_indices:
+        S_k = S_steps[k_idx]
+        out = compute_hyperedge_scores(edges, S_k, node_map, methods=[method])
+        vec = np.asarray(out[method], dtype=float)
+        
+        # MinMax Normalization is crucial for Sigmoid stability
+        vmin, vmax = vec.min(), vec.max()
+        denom = vmax - vmin + 1e-12
+        vec = (vec - vmin) / denom
+        
+        raw_scores_list.append(vec)
+
+    # X: (Num_Candidates, Num_Ks)
+    feature_matrix = np.stack(raw_scores_list, axis=1)
+    
+    # Convert to PyTorch
+    X = torch.tensor(feature_matrix, dtype=torch.float32)
+    # We need indices of positive samples to calculate their specific ranks
+    pos_idx_t = torch.tensor(pos_indices, dtype=torch.long)
+
+    # ---- 3. Optimization Model ----
+    # Initialize weights uniformly
+    w = torch.ones(len(K_indices), requires_grad=True, dtype=torch.float32)
+    with torch.no_grad():
+        w /= len(K_indices)
+        w.requires_grad = True
+
+    optimizer = optim.Adam([w], lr=learning_rate)
+
+    # ---- 4. Training Loop (Soft Rank) ----
+    
+    log = []
+    
+    for epoch in range(epochs):
+        optimizer.zero_grad()
+        
+        # A. Compute Scores
+        # scores: (Num_Candidates,)
+        scores = torch.mv(X, w) 
+        
+        # B. Compute Soft Rank Loss
+        # We only need the ranks of the POSITIVE nodes.
+        # Rank(p) = sum(sigmoid((score_others - score_p) / temp))
+        
+        # 1. Extract scores of positive nodes: (Num_Pos,)
+        pos_scores = scores[pos_idx_t]
+        
+        # 2. Pairwise differences: 
+        # We want to compare every positive against ALL candidates.
+        # Shape: (Num_Pos, Num_Candidates)
+        # diffs[i, j] = scores[j] - pos_scores[i]
+        diffs = scores.unsqueeze(0) - pos_scores.unsqueeze(1)
+        
+        # 3. Soft Counting (Sigmoid)
+        # If score[j] > score[p], diff is positive -> sigmoid ~ 1 (Rank increases)
+        # If score[j] < score[p], diff is negative -> sigmoid ~ 0 (Rank doesn't increase)
+        # temp controls steepness. Lower temp = closer to real rank.
+        sigmoid_diffs = torch.sigmoid(diffs / temperature)
+        
+        # 4. Sum rows to get Soft Rank for each positive node
+        soft_ranks = torch.sum(sigmoid_diffs, dim=1) 
+        # Note: This includes the node comparing to itself (sigmoid(0)=0.5), effectively +0.5 offset. 
+        # This is constant and fine for optimization.
+        
+        # C. Loss Function
+        # We want the True Nodes to be in the Top N.
+        # Ideally, their ranks should be 0, 1, 2... N.
+        # Minimizing the Sum of Ranks pushes them all to the top.
+        rank_loss = torch.mean(soft_ranks)
+        
+        # L1 Reg (Sparsity)
+        reg_loss = l1_reg * torch.norm(w, 1)
+        
+        loss = rank_loss + reg_loss
+        
+        loss.backward()
+        optimizer.step()
+        
+        # Enforce Non-Negativity (Hyperwalk probabilities shouldn't be negative)
+        with torch.no_grad():
+            w.clamp_(min=0.0)
+
+    # ---- 5. Final Output ----
+    
+    best_weights = w.detach().numpy()
+    final_scores_np = feature_matrix @ best_weights
+    
+    # Deterministic Evaluation
+    order = np.argsort(-final_scores_np)
+    top_idx = order[:N]
+    top_nodes = [candidates_all[i] for i in top_idx]
+    
+    hits = sum(1 for x in top_nodes if x in missing_true_set)
+    selected = N
+    missing = len(missing_true_set)
+    
+    # Calculate standard metrics
+    precision = hits / selected if selected else 0.0
+    recall = hits / missing if missing else 0.0
+    f1 = (2*precision*recall/(precision+recall)) if (precision+recall)>0 else 0.0
+
+    return {
+        "best": {
+            "Ks": best_weights.tolist(), # The learned coefficients
+            "size": np.count_nonzero(best_weights > 1e-4),
+            "topN": top_nodes,
+            "hits": hits,
+            "selected": selected,
+            "missing": missing,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "corrects_nodes": set(top_nodes) & missing_true_set,
+        },
+        "N_top": N,
+        "missing_true_set": set(missing_true_set),
+        "log": log if return_log else None,
+    }
+    
 def best_K_combo_for_true_nodes(
     Em,
     S_steps,                   # list/seq of score matrices S_k for ONE model, k=1..K_max
@@ -24119,7 +24304,459 @@ import numpy as np
 from itertools import combinations
 from math import comb
 
+
 def summarize_best_K_combo_over_edges(
+    Em_list: Iterable[Iterable[Any]],
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+
+    # --- greedy baselines ---
+    include_greedy_baseline: bool = False,
+    K_greedy_hyperwalk: int = 1,
+    K_greedy_clique: int = 1,
+    K_greedy_edvw: int = 1,                  # <--- NEW PARAM
+    greedy_trials: int = 1,
+    greedy_passes: int = 1,
+    greedy_pivot: str = "cycle",
+    greedy_early_stop: bool = True,
+    greedy_patience: int = 10,
+    greedy_dedupe_by: str = "node",
+
+    # --- stats controls ---
+    stats_mode: str = "full",            # {"full","prediction_only"}
+    print_summary: bool = True,
+
+    # kept for API compatibility; ignored if stats_mode="prediction_only"
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+    """
+    Evaluates Best-K Combinations for THREE models: 
+    Hyperwalk (H), Clique (C), and EDVW Hypergraph (EDVW_H).
+    """
+    from collections import Counter
+    from tqdm import tqdm
+    import numpy as np
+    from itertools import combinations
+    from math import comb
+    import zlib
+
+    stats_mode = (stats_mode or "full").strip().lower()
+    do_stats = (stats_mode == "full")
+
+    # ---------------- helpers ----------------
+
+    def _safe_mean(xs: Sequence[float]) -> float:
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p: float, r: float) -> float:
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
+    def _normalize_trials(trials):
+        if trials is None: return []
+        if isinstance(trials, dict): return [trials]
+        if isinstance(trials, (list, tuple)): return [t for t in trials if isinstance(t, dict)]
+        return []
+
+    def _pick_best_trial(trials):
+        trials_norm = _normalize_trials(trials)
+        if not trials_norm: return None
+        return max(trials_norm, key=lambda t: (t.get("correct_count", 0), t.get("score", float("-inf"))))
+
+    def _as_hits_prec_rec_f1(best_trial: Optional[Dict[str, Any]]) -> Tuple[int, int, int, float, float, float]:
+        if best_trial is None: return 0, 0, 0, 0.0, 0.0, 0.0
+        hits = int(best_trial.get("correct_count", 0))
+        true_m = len(best_trial.get("target_missing", ()))
+        selected = true_m
+        prec = hits / selected if selected > 0 else 0.0
+        rec = hits / true_m if true_m > 0 else 0.0
+        return hits, selected, true_m, prec, rec, _f1(prec, rec)
+
+    def _combo_size_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    # ---------------- per-edge loop ----------------
+    per_edge: List[Dict[str, Any]] = []
+
+    for em in tqdm(Em_list, desc="Best K-combo search", unit="edge"):
+        em_sorted = tuple(sorted(em, key=str))
+        m = len(em_sorted)
+        n_pres = max(1, min(int(alpha * m), m - 1))
+
+        total_c = comb(m, n_pres)
+
+        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+            preserved_iter = combinations(em_sorted, n_pres)
+        else:
+            em_str = str(em_sorted).encode('utf-8')
+            stable_hash = zlib.adler32(em_str)
+            deterministic_seed = (stable_hash ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+            preserved_iter = _sample_preserved_sets_uniform(
+                em_sorted, n_pres, MAX_COMBOS_PER_EM, seed=deterministic_seed
+            )
+
+        for preserved_tuple in preserved_iter:
+            preserved = set(preserved_tuple)
+            missing_true = set(em_sorted) - preserved
+
+            key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
+            seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+
+            # 1. Hyperwalk Search
+            res_h = best_K_combo_for_true_nodes_gradient(
+                em, S_steps_hyperwalk, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+            # 2. Clique Search
+            res_c = best_K_combo_for_true_nodes_gradient(
+                em, S_steps_clique, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+            # 3. EDVW Hypergraph Search
+            res_edvw = best_K_combo_for_true_nodes_gradient(
+                em, S_steps_edvw_hypergraph, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+
+            # --- Greedy Baselines ---
+            if include_greedy_baseline:
+                # Hyperwalk Greedy
+                trials_h, _ = guess_neighbors_K_greedy(
+                    Em=em, S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
+                    K=K_greedy_hyperwalk, alpha=alpha, seed=seeded,
+                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                    early_stop=greedy_early_stop, patience=greedy_patience,
+                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
+                )
+                best_h = _pick_best_trial(trials_h)
+                H_g_hits, _, _, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
+
+                # Clique Greedy
+                trials_c, _ = guess_neighbors_K_greedy(
+                    Em=em, S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
+                    K=K_greedy_clique, alpha=alpha, seed=seeded,
+                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                    early_stop=greedy_early_stop, patience=greedy_patience,
+                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
+                )
+                best_c = _pick_best_trial(trials_c)
+                C_g_hits, _, _, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
+
+                # EDVW Greedy
+                trials_edvw, _ = guess_neighbors_K_greedy(
+                    Em=em, S_steps=S_steps_edvw_hypergraph, Vpool=Vpool, node_map=node_map,
+                    K=K_greedy_edvw, alpha=alpha, seed=seeded,
+                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
+                    early_stop=greedy_early_stop, patience=greedy_patience,
+                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
+                )
+                best_edvw = _pick_best_trial(trials_edvw)
+                EDVW_g_hits, _, _, EDVW_g_prec, EDVW_g_rec, EDVW_g_f1 = _as_hits_prec_rec_f1(best_edvw)
+            else:
+                H_g_hits = H_g_prec = H_g_rec = H_g_f1 = 0.0
+                C_g_hits = C_g_prec = C_g_rec = C_g_f1 = 0.0
+                EDVW_g_hits = EDVW_g_prec = EDVW_g_rec = EDVW_g_f1 = 0.0
+
+            # --- Row Construction ---
+            row = {
+                "edge": key,
+                "em_nodes": em_sorted,
+                "missing": list(sorted(missing_true, key=str)),
+                "preserved": list(sorted(preserved, key=str)),
+                "m_true": len(res_h["missing_true_set"]),
+
+                # Hyperwalk Results
+                "H_Ks": tuple(res_h["best"]["Ks"]),
+                "H_hits": int(res_h["best"]["hits"]),
+                "H_prec": float(res_h["best"]["precision"]),
+                "H_rec":  float(res_h["best"]["recall"]),
+                "H_f1":   float(res_h["best"]["f1"]),
+                "H_TOP_N": list(res_h["best"]["topN"]),
+                "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+                "H_N":    int(res_h["N_top"]),
+
+                # Clique Results
+                "C_Ks": tuple(res_c["best"]["Ks"]),
+                "C_hits": int(res_c["best"]["hits"]),
+                "C_prec": float(res_c["best"]["precision"]),
+                "C_rec":  float(res_c["best"]["recall"]),
+                "C_f1":   float(res_c["best"]["f1"]),
+                "C_TOP_N": list(res_c["best"]["topN"]),
+                "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+                "C_N":    int(res_c["N_top"]),
+
+                # EDVW Hypergraph Results
+                "EDVW_H_Ks": tuple(res_edvw["best"]["Ks"]),
+                "EDVW_H_hits": int(res_edvw["best"]["hits"]),
+                "EDVW_H_prec": float(res_edvw["best"]["precision"]),
+                "EDVW_H_rec":  float(res_edvw["best"]["recall"]),
+                "EDVW_H_f1":   float(res_edvw["best"]["f1"]),
+                "EDVW_H_TOP_N": list(res_edvw["best"]["topN"]),
+                "EDVW_H_corrects_nodes": list(sorted(res_edvw["best"]["corrects_nodes"], key=str)),
+                "EDVW_H_N":    int(res_edvw["N_top"]),
+            }
+
+            if include_greedy_baseline:
+                row.update({
+                    "H_greedy_K": int(K_greedy_hyperwalk),
+                    "H_greedy_hits": int(H_g_hits),
+                    "H_greedy_prec": float(H_g_prec),
+                    "H_greedy_rec":  float(H_g_rec),
+                    "H_greedy_f1":   float(H_g_f1),
+
+                    "C_greedy_K": int(K_greedy_clique),
+                    "C_greedy_hits": int(C_g_hits),
+                    "C_greedy_prec": float(C_g_prec),
+                    "C_greedy_rec":  float(C_g_rec),
+                    "C_greedy_f1":   float(C_g_f1),
+
+                    "EDVW_H_greedy_K": int(K_greedy_edvw),
+                    "EDVW_H_greedy_hits": int(EDVW_g_hits),
+                    "EDVW_H_greedy_prec": float(EDVW_g_prec),
+                    "EDVW_H_greedy_rec":  float(EDVW_g_rec),
+                    "EDVW_H_greedy_f1":   float(EDVW_g_f1),
+                })
+
+            per_edge.append(row)
+
+            if verbose_edges:
+                print(f"\nEdge {key} (|missing|={row['m_true']})")
+                print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+                print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+                print(f"  EDVW-Hyper Ks={row['EDVW_H_Ks']} | hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
+                if include_greedy_baseline:
+                    print(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
+                    print(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
+                    print(f"  E-Greedy   K={row['EDVW_H_greedy_K']} | hits={row['EDVW_H_greedy_hits']} | P={row['EDVW_H_greedy_prec']:.3f} R={row['EDVW_H_greedy_rec']:.3f} F1={row['EDVW_H_greedy_f1']:.3f}")
+
+    # ---------------- aggregate (macro/micro) ----------------
+    # Hyperwalk
+    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
+    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
+    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+    
+    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
+    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
+    H_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
+    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
+    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+
+    # Clique
+    C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
+    C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
+    C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
+
+    C_hits_sum = int(sum(r["C_hits"] for r in per_edge))
+    C_sel_sum  = int(sum(r["C_N"]    for r in per_edge))
+    C_true_sum = int(sum(r["m_true"] for r in per_edge))
+    C_prec_micro = C_hits_sum / C_sel_sum if C_sel_sum > 0 else 0.0
+    C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
+    C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
+
+    # EDVW Hypergraph
+    EDVW_prec_macro = _safe_mean([r["EDVW_H_prec"] for r in per_edge])
+    EDVW_rec_macro  = _safe_mean([r["EDVW_H_rec"]  for r in per_edge])
+    EDVW_f1_macro   = _safe_mean([r["EDVW_H_f1"]   for r in per_edge])
+
+    EDVW_hits_sum = int(sum(r["EDVW_H_hits"] for r in per_edge))
+    EDVW_sel_sum  = int(sum(r["EDVW_H_N"]    for r in per_edge))
+    EDVW_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    EDVW_prec_micro = EDVW_hits_sum / EDVW_sel_sum if EDVW_sel_sum > 0 else 0.0
+    EDVW_rec_micro  = EDVW_hits_sum / EDVW_true_sum if EDVW_true_sum > 0 else 0.0
+    EDVW_f1_micro   = _f1(EDVW_prec_micro, EDVW_rec_micro)
+
+    # ---------------- paired per-edge diffs (H − C) AND (EDVW − C) ----------------
+    # 1. Hyperwalk - Clique
+    D_hits_H = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_H = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_H  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_H   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # 2. EDVW - Clique
+    D_hits_E = [r["EDVW_H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_E = [r["EDVW_H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_E  = [r["EDVW_H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_E   = [r["EDVW_H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # ---- stats (optional) ----
+    size_results = {}
+    power_results = {}
+    
+    if do_stats:
+        # Standardize helper functions if not in global scope
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0: return float("nan"), float("nan")
+            from math import sqrt
+            z = 1.959963984540054
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
+
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            return (ci[0] <= x) and (x <= ci[1])
+
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            return rng.choice([-1.0, 1.0], size=n) * D[idx] + shift
+
+        def _estimate_size_or_power(D, ci_func, *, B, alpha_nominal, seed_local, shift=0.0):
+            n = len(D)
+            if n == 0: return {"rate": float("nan"), "rate_CI_95": (float("nan"),float("nan"))}
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)): rejections += 1
+            return {"rate": rejections / B, "rate_CI_95": _wilson_ci_for_rate(rejections, B)}
+
+        # Size check (using Hyperwalk-Clique diffs as proxy, or you could do both)
+        if size_check:
+            sc_seed = (seed + 1) if size_seed is None else size_seed
+            def _ci_wrapper(vals, a): return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
+            # Just checking H-C diffs for calibration
+            for name, D in (("hits", D_hits_H), ("f1", D_f1_H)):
+                size_results[f"H-C_{name}"] = _estimate_size_or_power(
+                    D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha, seed_local=sc_seed
+                )
+
+        # Bootstrap CIs for mean diffs
+        # Hyperwalk - Clique
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = _bootstrap_ci_mean(D_hits_H)
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = _bootstrap_ci_mean(D_f1_H)
+        
+        # EDVW - Clique
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = _bootstrap_ci_mean(D_hits_E)
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = _bootstrap_ci_mean(D_f1_E)
+
+    else:
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = (float("nan"), float("nan"))
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = (float("nan"), float("nan"))
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = (float("nan"), float("nan"))
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = (float("nan"), float("nan"))
+
+    # Histograms
+    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
+    E_combo_sizes = _combo_size_hist(per_edge, "EDVW_H_Ks")
+    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    C_K_hist = _k_usage_hist(per_edge, "C_Ks")
+    E_K_hist = _k_usage_hist(per_edge, "EDVW_H_Ks")
+
+    n_edges = len(per_edge)
+
+    if print_summary:
+        print("\n================ SUMMARY: Best K-combo (no leakage) ================")
+        print(f"Edges evaluated: {n_edges}")
+        
+        print("\n--- Hyperwalk ---")
+        print(f"Macro F1={H_f1_macro:.3f} | Micro F1={H_f1_micro:.3f}")
+        
+        print("\n--- EDVW Hypergraph ---")
+        print(f"Macro F1={EDVW_f1_macro:.3f} | Micro F1={EDVW_f1_micro:.3f}")
+
+        print("\n--- Clique ---")
+        print(f"Macro F1={C_f1_macro:.3f} | Micro F1={C_f1_micro:.3f}")
+
+        if do_stats:
+            print("\n--- Paired Differences (Mean per-edge) ---")
+            print(f"Hyperwalk - Clique: ΔF1={DH_f1_m:.3f} [{DH_f1_ci[0]:.3f}, {DH_f1_ci[1]:.3f}]")
+            print(f"EDVW - Clique:      ΔF1={DE_f1_m:.3f} [{DE_f1_ci[0]:.3f}, {DE_f1_ci[1]:.3f}]")
+
+    # Final Output Dict
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": n_edges,
+            "Hyperwalk": {
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
+                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro},
+                "winning_combo_sizes": H_combo_sizes,
+                "best_K_hist": H_K_hist,
+            },
+            "Clique": {
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
+                "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro},
+                "winning_combo_sizes": C_combo_sizes,
+                "best_K_hist": C_K_hist,
+            },
+            "EDVW_Hypergraph": {
+                "macro": {"precision": EDVW_prec_macro, "recall": EDVW_rec_macro, "f1": EDVW_f1_macro},
+                "micro": {"precision": EDVW_prec_micro, "recall": EDVW_rec_micro, "f1": EDVW_f1_micro},
+                "winning_combo_sizes": E_combo_sizes,
+                "best_K_hist": E_K_hist,
+            },
+            "Diffs_Hyperwalk_Clique": {
+                "mean_f1_diff": DH_f1_m,
+                "f1_ci": DH_f1_ci,
+            },
+            "Diffs_EDVW_Clique": {
+                "mean_f1_diff": DE_f1_m,
+                "f1_ci": DE_f1_ci,
+            }
+        },
+    }
+
+    if include_greedy_baseline:
+        out["summary"]["Greedy"] = {"note": "Greedy metrics are stored per row."}
+    
+    if do_stats and size_results:
+        out["summary"]["size_check"] = size_results
+
+    return out
+
+
+
+def summarize_best_K_combo_over_edges_old(
     Em_list: Iterable[Iterable[Any]],
     Vpool: Sequence[Any],
     node_map: Mapping[Any, int],
@@ -24531,6 +25168,8 @@ def summarize_best_K_combo_over_edges(
         else:
             print(f"Δ(mean per-edge)  Hits={D_hits_mean:.3f}  P={D_prec_mean:.3f}  R={D_rec_mean:.3f}  F1={D_f1_mean:.3f}  (CIs skipped)")
 
+
+        """
         print(f"Win-rates  Hits={win_rate_hits:.3f}  P={win_rate_prec:.3f}  R={win_rate_rec:.3f}  F1={win_rate_f1:.3f}")
         print("\nWinning combo-size distribution:")
         print("  Hyperwalk:", H_combo_sizes)
@@ -24539,7 +25178,7 @@ def summarize_best_K_combo_over_edges(
         fmt = lambda h: ", ".join([f"K={k}:{v}" for k, v in h.items()]) if h else "(none)"
         print("  Hyperwalk:", fmt(H_K_hist))
         print("  Clique   :", fmt(C_K_hist))
-
+        """
     out: Dict[str, Any] = {
         "per_edge": per_edge,
         "summary": {
@@ -25149,8 +25788,8 @@ def summarize_best_K_combo_over_edges_parallel(
     print("\nPer-K usage (count of edges whose best combo includes K):")
     def _format_k_hist(h):
         return ", ".join([f"K={k}:{v}" for k, v in h.items()]) if h else "(none)"
-    print("  Hyperwalk:", _format_k_hist(H_K_hist))
-    print("  Clique   :", _format_k_hist(C_K_hist))
+    #print("  Hyperwalk:", _format_k_hist(H_K_hist))
+    #print("  Clique   :", _format_k_hist(C_K_hist))
 
     if include_greedy_baseline:
         print("\n--- Greedy baselines ---")
@@ -27957,3 +28596,75 @@ def interpret_K_combo_summary(
             plt.show()
 
     return report
+
+
+
+def best_K_combo_for_true_nodes_dummy(
+    Em,
+    S_steps,                   # list/seq of score matrices S_k for ONE model
+    Vpool,
+    node_map,
+    *,
+    method: str,
+    alpha: float,
+    seed: int,
+    missing_true_set=None,
+    N_top_mode: str = None,
+    # Optimization Hyperparameters (Ignored in dummy mode)
+    learning_rate: float = 0.5,   
+    epochs: int = 200,            
+    temperature: float = 0.01,    
+    l1_reg: float = 0.001,        
+    return_log: bool = True,
+    **kwargs 
+):
+    """
+    DUMMY VERSION: Skips all computation.
+    Returns a valid but empty result dictionary to satisfy pipeline requirements.
+    """
+    import numpy as np
+
+    # Minimal setup to determine 'missing' count for the dummy structure
+    Em_list = list(Em)
+    Em_set = set(Em_list)
+    K_max = len(S_steps)
+    
+    # Replicate basic set logic just to get the 'missing' count right (optional but safer)
+    rng = np.random.default_rng(seed)
+    if missing_true_set is None:
+        m = len(Em_list)
+        n_pres = max(1, int(alpha*m))
+        n_pres = min(n_pres, m-1)
+        preserved = set(rng.choice(Em_list, size=n_pres, replace=False).tolist())
+        missing_true = [u for u in Em_list if u not in preserved]
+        missing_true_set = set(missing_true)
+    else:
+        missing_true_set = set(list(missing_true_set))
+
+    if N_top_mode == 'missing':
+        N = len(missing_true_set)
+    else:
+        # Default fallback if N_top_mode logic is strict
+        N = len(missing_true_set)
+
+    # ---- Return Dummy Structure ----
+    # "Ks" is a list of zeros matching the number of steps provided
+    dummy_coeffs = [0.0] * K_max
+
+    return {
+        "best": {
+            "Ks": dummy_coeffs,        # List of 0.0 coefficients
+            "size": 0,                 # No active walks
+            "topN": [],                # Empty list of predicted nodes
+            "hits": 0,
+            "selected": N,
+            "missing": len(missing_true_set),
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "corrects_nodes": set(),   # Empty set
+        },
+        "N_top": N,
+        "missing_true_set": set(missing_true_set),
+        "log": [] if return_log else None,
+    }

@@ -93,7 +93,6 @@ from src.utils.utils import (
     make_results_for_edge,
     grid_search_K_ranges_for_sources,
     plot_topN_scored_perK_panels,
-    best_K_combo_for_true_nodes,
     summarize_best_K_combo_over_edges,
     unsupervised_select_Ks_and_consensus_topN,
     print_model_summary,
@@ -656,6 +655,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
         ### SCORES OF HYPERWALK & CLIQUE ###   
         S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method,K_range=K)
         S_steps_EDVW_clique, _ = steps_score_walk_matrix(P_EDVW_clique, K=K, method=similarity_method)
+        S_steps_EDVW_hypergraph, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
         #S_steps_hyperwalk, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
     if cfg['experiments'][experiment_type]['similarity_type'] == 'propflow':
         # 1) Build PropFlow score tensor
@@ -691,6 +691,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
         node_map=node_map,
         S_steps_hyperwalk=S_steps_hyperwalk,
         S_steps_clique=S_steps_EDVW_clique,
+        S_steps_edvw_hypergraph=S_steps_EDVW_hypergraph,
         method="js_generalized",
         alpha = cfg['experiments'][experiment_type]['params']['alpha'], # Portion of nodes to retain from the original hyperedge when guessing
         seed=cfg['experiments'][experiment_type]['params']['Combo_K_search']['seed'],
@@ -714,7 +715,7 @@ def single_trial_pred(Eo, Em, edge_role_mapping, cfg, K, size_range, trial):
         greedy_dedupe_by = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_dedupe_by'],
         #stats_mode="prediction_only",
     )
-    save_summary_as_json(summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/beaming_deterministic/summary_run_" + str(trial) + str(size_range[0]) + "_" + str(size_range[1]) +  ".json")
+    save_summary_as_json(summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/email-eu/no_hubs_removed/gradient/summary_run_" + str(trial) + str(size_range[0]) + "_" + str(size_range[1]) +  ".json")
 
     """
     ## ANALYSE RESULTS ## 

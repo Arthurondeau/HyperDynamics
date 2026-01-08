@@ -6725,3 +6725,308 @@ def write_comprehensive_report(struct_data, hub_data, impact_data, output_file="
 
     # Return the text for immediate viewing if needed
     return "\n".join(lines)
+
+
+
+
+
+def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
+    """
+    Splits edges into 'Single-K' and 'Multi-K' strategies within specific Size Bins.
+    Compares F1, Target Hub Density, and Single-K choices.
+    
+    ROBUST FIX: Correctly parses trial IDs (0-9) from filenames like 'summary_run_615_...'.
+    """
+    
+    # --- Configuration & Paths ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    # Define Size Bins
+    SIZE_BINS = [
+        (3, 10),
+        (10, 20),
+        (20, 31)
+    ]
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
+        return None
+
+    # --- Step 1: Robust File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    
+    # REGEX UPDATE: Capture exactly ONE digit (the trial ID 0-9)
+    # This ignores any subsequent digits that might be part of the size limit (e.g., '15' in '615')
+    name_pattern = re.compile(r"summary_run_(\d)")
+    
+    print(f"Found {len(all_files)} summary files. Grouping by Trial (0-9)...")
+    
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            t_idx = int(match.group(1))
+            files_by_trial[t_idx].append(fname)
+        else:
+            print(f"Skipping malformed filename: {fname}")
+            
+    # Container: bin_label -> list of records
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+
+    # --- Step 2: Data Collection ---
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Analyzing Strategies") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # A. Load Trial Matrices (Once per trial)
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = None
+            for name in possible_names:
+                candidate = os.path.join(base_path, name)
+                if os.path.exists(candidate):
+                    trial_dir = candidate
+                    break
+            
+            if trial_dir is None:
+                print(f"Warning: Matrix folder for Trial {trial_idx} not found. Skipping files.")
+                continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+            except Exception as e:
+                print(f"Error loading matrices for Trial {trial_idx}: {e}")
+                continue
+
+            # B. Define Hubs
+            deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            if len(deg_v) == 0: continue
+            d_95 = np.percentile(deg_v, 95)
+            hub_ids = {idx for node, idx in node_map.items() if deg_v[idx] >= d_95}
+
+            # C. Process Files
+            for filename in trial_files:
+                fpath = os.path.join(summary_folder, filename)
+                try:
+                    with open(fpath, 'r') as f:
+                        summary_data = json.load(f)
+                except Exception:
+                    continue
+
+                if 'per_edge' not in summary_data: continue
+
+                # D. Process Edges
+                for edge in summary_data['per_edge']:
+                    if 'H_Ks' not in edge: continue
+                    if 'em_nodes' not in edge: continue
+                    
+                    # 1. Determine Bin
+                    edge_size = len(edge['em_nodes'])
+                    target_bin = None
+                    for (low, high) in SIZE_BINS:
+                        if low <= edge_size < high:
+                            target_bin = f"{low}-{high}"
+                            break
+                    if not target_bin: continue
+
+                    ks = edge['H_Ks']
+                    strategy = "Single-K" if len(ks) == 1 else "Multi-K"
+                    f1 = edge.get('H_f1', 0.0)
+                    
+                    # 2. Hub Density of Targets
+                    targets = []
+                    if 'missing' in edge: targets = edge['missing']
+                    elif 'preserved' in edge:
+                        targets = list(set(edge['em_nodes']) - set(edge['preserved']))
+                    
+                    hub_density = 0.0
+                    if targets:
+                        hub_count = 0
+                        for t_node in targets:
+                            tid = node_map.get(t_node)
+                            if tid is None and str(t_node) in node_map:
+                                tid = node_map[str(t_node)]
+                            if tid in hub_ids:
+                                hub_count += 1
+                        hub_density = hub_count / len(targets)
+
+                    # Store
+                    binned_data[target_bin].append({
+                        "strategy": strategy,
+                        "num_k": len(ks),
+                        "ks": tuple(ks),
+                        "f1": f1,
+                        "hub_density": hub_density
+                    })
+
+    # --- Step 3: Reporting per Bin ---
+    print("\n" + "="*80)
+    print("SINGLE-K vs. MULTI-K IMPACT: ANALYSIS BY EDGE SIZE")
+    print("="*80)
+
+    for bin_label, data in binned_data.items():
+        if not data:
+            print(f"\nBin [{bin_label}]: No data found.")
+            continue
+            
+        df = pd.DataFrame(data)
+        single = df[df['strategy'] == "Single-K"]
+        multi = df[df['strategy'] == "Multi-K"]
+        
+        n_single = len(single)
+        n_multi = len(multi)
+        total = len(df)
+        
+        print(f"\n>>> SIZE BIN [{bin_label}] (Total Edges: {total})")
+        print("-" * 80)
+        
+        if n_single == 0 or n_multi == 0:
+            print(f"   Insufficient data split: Single={n_single}, Multi={n_multi}")
+            continue
+
+        # 1. Prevalence
+        print(f"   Prevalence: Single-K: {n_single/total:.1%} | Multi-K: {n_multi/total:.1%}")
+
+        # 2. Performance (F1)
+        m_f1_s = single['f1'].mean()
+        m_f1_m = multi['f1'].mean()
+        t_f1, p_f1 = ttest_ind(single['f1'], multi['f1'], equal_var=False)
+        sig_f1 = "**" if p_f1 < 0.01 else ("*" if p_f1 < 0.05 else "")
+        
+        print(f"   Mean F1:    Single: {m_f1_s:.4f}  | Multi: {m_f1_m:.4f}  | p={p_f1:.1e} {sig_f1}")
+        
+        # 3. Hub Density
+        m_hub_s = single['hub_density'].mean()
+        m_hub_m = multi['hub_density'].mean()
+        t_hub, p_hub = ttest_ind(single['hub_density'], multi['hub_density'], equal_var=False)
+        sig_hub = "**" if p_hub < 0.01 else ("*" if p_hub < 0.05 else "")
+        
+        print(f"   Hub Dens:   Single: {m_hub_s:.1%}     | Multi: {m_hub_m:.1%}     | p={p_hub:.1e} {sig_hub}")
+
+        # 4. Single-K Breakdown (Short vs Long)
+        single_values = single['ks'].apply(lambda x: x[0])
+        short_use = (single_values <= 5).sum()
+        long_use = (single_values > 5).sum()
+        pct_short = short_use / len(single) if len(single) > 0 else 0
+        
+        print(f"   Single-K Split: {pct_short:.0%} Short (<=5) vs {1-pct_short:.0%} Long (>5)")
+        
+        # Interpretation Snippet
+        if p_f1 < 0.05 and m_f1_m > m_f1_s:
+            print("   >> RESULT: Multi-K significantly improves F1 for this size.")
+        elif p_f1 < 0.05 and m_f1_s > m_f1_m:
+            print("   >> RESULT: Single-K is actually better here (Overfitting risk in Multi?)")
+            
+        if p_hub < 0.05 and m_hub_s > m_hub_m:
+            print("   >> DRIVER: Single-K correlates with higher Hub density (Easy targets).")
+
+    print("\n" + "="*80)
+    return binned_data
+
+
+
+
+def summarize_performances(summary_folder: str):
+    """
+    Parses summary files to produce a performance report comparing 
+    Hyperwalk (H_f1) vs Clique Baseline (C_f1), stratified by edge size.
+    """
+    
+    # Define Size Bins (Min inclusive, Max exclusive)
+    SIZE_BINS = [
+        (3, 10),
+        (10, 20),
+        (20, 31)
+    ]
+    
+    # --- 1. Collect Files ---
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    if not all_files:
+        print("No summary files found.")
+        return None
+
+    # --- 2. Data Collection ---
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+    
+    print(f"Processing {len(all_files)} files for performance summary...")
+    
+    for fname in tqdm(all_files, desc="Reading Logs"):
+        fpath = os.path.join(summary_folder, fname)
+        try:
+            with open(fpath, 'r') as f:
+                data = json.load(f)
+        except Exception:
+            continue
+            
+        if 'per_edge' not in data: continue
+        
+        for edge in data['per_edge']:
+            # We need the edge size to bin it
+            if 'em_nodes' not in edge: continue
+            size = len(edge['em_nodes'])
+            
+            # Find the right bin
+            target_bin = None
+            for (low, high) in SIZE_BINS:
+                if low <= size < high:
+                    target_bin = f"{low}-{high}"
+                    break
+            
+            if not target_bin: continue
+            
+            # Collect metrics (Default to 0.0 if missing, though they should exist)
+            h_f1 = edge.get('H_f1', 0.0)
+            c_f1 = edge.get('C_f1', 0.0)
+            
+            binned_data[target_bin].append({
+                'h_f1': h_f1,
+                'c_f1': c_f1
+            })
+
+    # --- 3. Generate Report ---
+    print("\n" + "="*80)
+    print("PERFORMANCE SUMMARY: HYPERWALK vs. CLIQUE BASELINE")
+    print("="*80)
+    print(f"{'Size Bin':<10} | {'Count':<6} | {'Hyperwalk F1':<12} | {'Clique F1':<12} | {'Diff':<7} | {'Sig'}")
+    print("-" * 80)
+    
+    results = []
+
+    for bin_label, records in binned_data.items():
+        if not records:
+            continue
+            
+        df = pd.DataFrame(records)
+        n = len(df)
+        
+        # Means
+        mean_h = df['h_f1'].mean()
+        mean_c = df['c_f1'].mean()
+        diff = mean_h - mean_c
+        
+        # Statistical Test
+        if n > 1:
+            t_stat, p_val = ttest_ind(df['h_f1'], df['c_f1'], equal_var=False)
+            sig = "**" if p_val < 0.01 else ("*" if p_val < 0.05 else "ns")
+        else:
+            p_val = 1.0
+            sig = "na"
+            
+        print(f"{bin_label:<10} | {n:<6} | {mean_h:<12.4f} | {mean_c:<12.4f} | {diff:+.4f}  | {sig}")
+        
+        results.append({
+            "bin": bin_label,
+            "n": n,
+            "hyperwalk_f1": mean_h,
+            "clique_f1": mean_c,
+            "p_value": p_val
+        })
+
+    print("-" * 80)
+    print("Key: (**) p < 0.01, (*) p < 0.05, (ns) not significant")
+    print("="*80)
+    
+    return pd.DataFrame(results)

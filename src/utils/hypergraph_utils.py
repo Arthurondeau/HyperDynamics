@@ -34,10 +34,19 @@ def filter_cables_by_year(cables, year_range_str):
 
 def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> xgi.Hypergraph:
 
-    if dataset_name == 'US_Cables' or dataset_name == 'WORLDREP' or dataset_name == 'US_Cables_Unclassified' or dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind' or dataset_name == 'US_Cables_Clean_Country' or dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City_test' or dataset_name == 'US_Cables_Clean_Country_Ind' or dataset_name == 'US_Cables_Clean_City_Ind':
+    allowed_datasets = {
+        'US_Cables', 'WORLDREP', 'US_Cables_Unclassified',
+        'US_Cables_Clean', 'US_Cables_Clean_Ind',
+        'US_Cables_Clean_Country', 'US_Cables_Clean_City',
+        'US_Cables_Clean_City_test', 'US_Cables_Clean_Country_Ind',
+        'US_Cables_Clean_City_Ind'
+    }
+
+    if dataset_name in allowed_datasets:
         csv_files = [f for f in os.listdir(path_folder) if f.endswith('.csv')]
+        
         if len(csv_files) != 1:
-            raise ValueError("The folder must contain exactly one CSV file.")
+            raise ValueError(f"The folder must contain exactly one CSV file, but found {len(csv_files)}.")
 
         file_path = os.path.join(path_folder, csv_files[0])
         dataframe = pd.read_csv(file_path)
@@ -1345,6 +1354,108 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
         return H, None, None, edge_roles_final, node_map, None
 
+    # --- LOGIC FOR SYNTHETIC DATASETS ---
+    elif dataset_name.startswith("synthetic_"):
+        
+        # 1. Parse the motif type from the string
+        # distinct part comes after "synthetic_"
+        motif_type = dataset_name.replace("synthetic_", "")
+        
+        # 2. Define settings based on the motif type (Nodes per motif, etc.)
+        # You can adjust 'num_motifs' to change the graph size
+        num_motifs = 20 
+        
+        if 'h3' in motif_type:
+            nodes_per_motif = 3
+        elif 'h4' in motif_type:
+            nodes_per_motif = 4
+        elif 'h10' in motif_type:
+            nodes_per_motif = 10
+        else:
+            # Default fallback if naming is unclear
+            print(f"Warning: Could not infer order from '{motif_type}'. Assuming order 3.")
+            nodes_per_motif = 3
+
+        # 3. Generate the motifs
+        current_node = 0
+        for _ in range(num_motifs):
+            nodes = list(range(current_node, current_node + nodes_per_motif))
+            
+            # --- MOTIF CONSTRUCTION RULES ---
+            
+            # H-3 (3 Nodes)
+            if motif_type == 'h3_wedge':
+                # A-B, B-C (Open chain)
+                H.add_edge((nodes[0], nodes[1]))
+                H.add_edge((nodes[1], nodes[2]))
+                
+            elif motif_type == 'h3_cycle':
+                # A-B, B-C, C-A (Triangle loop, no green face)
+                H.add_edge((nodes[0], nodes[1]))
+                H.add_edge((nodes[1], nodes[2]))
+                H.add_edge((nodes[2], nodes[0]))
+                
+            elif motif_type == 'h3_pure':
+                # Green face only
+                H.add_edge(tuple(nodes))
+                
+            elif motif_type == 'h3_supported_wedge':
+                # Green face + 2 edges
+                H.add_edge(tuple(nodes))
+                H.add_edge((nodes[0], nodes[1]))
+                H.add_edge((nodes[1], nodes[2]))
+                
+            elif motif_type == 'h3_full_simplex':
+                # Green face + 3 edges
+                H.add_edge(tuple(nodes))
+                H.add_edge((nodes[0], nodes[1]))
+                H.add_edge((nodes[1], nodes[2]))
+                H.add_edge((nodes[2], nodes[0]))
+
+            # H-4 (4 Nodes)
+            elif motif_type == 'h4_empty_tetrahedron':
+                # 4 Faces (Triangles), Empty Volume
+                H.add_edge((nodes[0], nodes[1], nodes[2]))
+                H.add_edge((nodes[0], nodes[1], nodes[3]))
+                H.add_edge((nodes[0], nodes[2], nodes[3]))
+                H.add_edge((nodes[1], nodes[2], nodes[3]))
+                
+            elif motif_type == 'h4_boss_subordinates':
+                # 1 Volume + 3 pairwise to node 0
+                H.add_edge(tuple(nodes))
+                H.add_edge((nodes[0], nodes[1]))
+                H.add_edge((nodes[0], nodes[2]))
+                H.add_edge((nodes[0], nodes[3]))
+
+            # H-10 (10 Nodes)
+            elif motif_type == 'h10_matryoshka':
+                # Nested: H10 contains two H5s
+                H.add_edge(tuple(nodes))        # The 10-node edge
+                H.add_edge(tuple(nodes[0:5]))   # First 5
+                H.add_edge(tuple(nodes[5:10]))  # Last 5
+                
+            else:
+                raise ValueError(f"Motif pattern '{motif_type}' is not implemented.")
+
+            current_node += nodes_per_motif
+            
+        print(f"Generated synthetic graph '{motif_type}': {H.num_nodes} nodes, {H.num_edges} edges.")
+        return H, None, None, None, None, None
+
+    # --- HANDLE REAL DATASET NAMES (Placeholder) ---
+    # Since there is no folder path allowed, we cannot load CSVs.
+    # We raise an error or return an empty/mock object if the user asks for 'US_Cables'.
+    valid_real_datasets = {
+        'US_Cables', 'WORLDREP', 'US_Cables_Unclassified', 'US_Cables_Clean'
+    }
+    
+    if dataset_name in valid_real_datasets or dataset_name.startswith('US_Cables'):
+        raise NotImplementedError(
+            f"Dataset '{dataset_name}' requires a file path to load, but no path_folder was provided."
+        )
+
+    else:
+        raise ValueError(f"Unknown dataset name: {dataset_name}")
 
 
 def extract_subgraph(H:xgi.Hypergraph, edge_roles_mapping: dict,  ratio: float) -> xgi.Hypergraph:
