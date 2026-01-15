@@ -110,7 +110,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
     max_workers = max(1, (os.cpu_count() or 2) - 1)  # leave 1 core free
     max_inflight = max_workers * 2                    # small queue to bound memory
 
-    trial_counter = 7
+    trial_counter = 0
     inflight = set()
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
@@ -163,8 +163,8 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
         _type_: _description_
     """
     import xgi
-    experiment_type = cfg.experiments.experiment_type
-
+    #experiment_type = cfg.experiments.experiment_type
+    experiment_type = 'Transition_Matrix_Generation'
     # Check that the subset Eo_raw is connected
     
     Heo = xgi.Hypergraph()
@@ -195,7 +195,6 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
     edge_map, node_map = build_maps(Eo_raw)
 
     if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
-
         # EDVW Hypergraph
         P_hyper, R, W  = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_map, cfg)         ## R and W are needed for the clique projection as well. Here they are un-normalized.
 

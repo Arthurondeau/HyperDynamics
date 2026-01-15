@@ -7030,3 +7030,183 @@ def summarize_performances(summary_folder: str):
     print("="*80)
     
     return pd.DataFrame(results)
+
+
+
+import os
+import json
+import yaml
+import numpy as np
+import pandas as pd
+import glob
+import re
+
+def summarize_hypergraph_performance(cfg, results_folder_path, output_path=None, plot_path=None):
+    """
+    Summarizes and plots the performance of different models (Hyperwalk, Clique, EDVW_Hypergraph)
+    across different hypergraph configurations.
+
+    Args:
+        cfg (ConfigFile): Configuration file (e.g., Hydra/OmegaConf object).
+        results_folder_path (str): Path to the folder containing the JSON result files.
+        output_path (str, optional): File path (or directory) to save the summary CSV. Defaults to None.
+        plot_path (str, optional): File path (or directory) to save the performance plot. Defaults to None.
+
+    Returns:
+        pandas.DataFrame: A DataFrame containing the summarized performance metrics.
+    """
+
+    # --- 1. Determine experiment type (probability vs size) and generate parameter range ---
+    dataset_name = cfg.networks.dataset_name 
+    param_values = []
+    param_name = ""
+    x_label = ""
+
+    if 'watts_strogatz_hypergraph_probability' in dataset_name:
+        p_range = cfg['networks'][dataset_name]['p']
+        nb_p = cfg['networks'][dataset_name]['nb_p_values']
+        param_values = np.linspace(p_range[0], p_range[1], nb_p).tolist()
+        param_name = "rewiring_probability_p"
+        x_label = "Rewiring Probability (p)"
+
+    elif 'watts_strogatz_hypergraph_size' in dataset_name:
+        d_range = cfg['networks'][dataset_name]['d']
+        nb_d = cfg['networks'][dataset_name]['nb_d_values']
+        param_values = np.linspace(d_range[0], d_range[1], nb_d)
+        if np.all(np.mod(param_values, 1) == 0):
+            param_values = param_values.astype(int).tolist()
+        else:
+            param_values = param_values.tolist()
+        param_name = "hyperedge_size_d"
+        x_label = "Hyperedge Size (d)"
+    
+    elif 'watts_strogatz_hypergraph_overlap' in dataset_name:
+        l_range = cfg['networks'][dataset_name]['l']
+        nb_l = cfg['networks'][dataset_name]['nb_l_values']
+        param_values = np.linspace(l_range[0], l_range[1], nb_l)
+        if np.all(np.mod(param_values, 1) == 0):
+            param_values = param_values.astype(int).tolist()
+        else:
+            param_values = param_values.tolist()
+        param_name = "hyperedge_size_l"
+        x_label = "Hyperedge Overlap (l)"
+    
+
+    else:
+        print("Error: Could not determine experiment type from config file.")
+        return None
+
+    # --- 2. Process Result Files ---
+    results_data = []
+    file_pattern = os.path.join(results_folder_path, "summary_run_*_split_*.json")
+    files = glob.glob(file_pattern)
+
+    if not files:
+        print(f"Error: No JSON files found in {results_folder_path}.")
+        return None
+
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+
+    for file_path in files:
+        filename = os.path.basename(file_path)
+        match = filename_regex.search(filename)
+        
+        if match:
+            fold = int(match.group(1))
+            split_index = int(match.group(2))
+            
+            if 0 <= split_index < len(param_values):
+                current_param_value = param_values[split_index]
+            else:
+                continue
+
+            try:
+                with open(file_path, 'r') as f:
+                    data = json.load(f)
+            except json.JSONDecodeError:
+                continue
+
+            summary = data.get('summary', {})
+            def get_macro_f1(model_key):
+                return summary.get(model_key, {}).get('macro', {}).get('f1', np.nan)
+
+            results_data.append({
+                'fold': fold,
+                'split_index': split_index,
+                param_name: current_param_value,
+                'Hyperwalk_F1': get_macro_f1('Hyperwalk'),
+                'Clique_F1': get_macro_f1('Clique'),
+                'EDVW_F1': get_macro_f1('EDVW_Hypergraph')
+            })
+
+    # --- 3. Aggregate Results ---
+    if not results_data:
+        print("Error: No valid data extracted.")
+        return None
+
+    df = pd.DataFrame(results_data)
+    summary_df = df.groupby(param_name)[[
+        'Hyperwalk_F1', 'Clique_F1', 'EDVW_F1'
+    ]].agg(['mean', 'std']).reset_index()
+
+    summary_df.columns = [
+        param_name, 
+        'Hyperwalk_Mean_F1', 'Hyperwalk_Std_F1',
+        'Clique_Mean_F1', 'Clique_Std_F1',
+        'EDVW_Mean_F1', 'EDVW_Std_F1'
+    ]
+
+    # --- 4. Save CSV Results ---
+    if output_path:
+        # Check if the provided path is a directory
+        if os.path.isdir(output_path):
+            output_path = os.path.join(output_path, "summary_performance.csv")
+            
+        summary_df.to_csv(output_path, index=False)
+        print(f"Saved CSV summary to: {output_path}")
+
+    # --- 5. Generate and Save Plot ---
+    if plot_path:
+        # Check if the provided path is a directory
+        if os.path.isdir(plot_path):
+            plot_path = os.path.join(plot_path, "performance_summary.png")
+
+        plt.figure(figsize=(10, 6))
+        
+        # Define styles for each model
+        models = [
+            {'name': 'Hyperwalk', 'color': 'blue', 'marker': 'o', 'linestyle': '-'},
+            {'name': 'Clique', 'color': 'red', 'marker': 's', 'linestyle': '--'},
+            {'name': 'EDVW', 'color': 'green', 'marker': '^', 'linestyle': '-.'}
+        ]
+
+        x = summary_df[param_name]
+
+        for model in models:
+            mean_col = f"{model['name']}_Mean_F1"
+            std_col = f"{model['name']}_Std_F1"
+            
+            y_mean = summary_df[mean_col]
+            y_std = summary_df[std_col].fillna(0) # Handle NaN std if only 1 fold
+
+            # Plot line
+            plt.plot(x, y_mean, label=f"{model['name']}", 
+                     color=model['color'], marker=model['marker'], linestyle=model['linestyle'])
+            
+            # Plot shaded error region (Mean +/- Std)
+            plt.fill_between(x, y_mean - y_std, y_mean + y_std, 
+                             color=model['color'], alpha=0.2)
+
+        plt.title(f"Model Performance vs. {x_label}", fontsize=14)
+        plt.xlabel(x_label, fontsize=12)
+        plt.ylabel("Macro F1 Score", fontsize=12)
+        plt.grid(True, linestyle='--', alpha=0.7)
+        plt.legend(loc='best')
+        
+        # Save plot
+        plt.tight_layout()
+        plt.savefig(plot_path, dpi=300)
+        print(f"Saved performance plot to: {plot_path}")
+        plt.close()
+
+    return summary_df

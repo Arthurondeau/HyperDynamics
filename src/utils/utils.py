@@ -13,13 +13,67 @@ import os
 from datasets import load_dataset
 from scipy.stats import mannwhitneyu
 import scipy.sparse as sp
-from typing import Union, Tuple
+from typing import Union, Tuple, List
 from tqdm import tqdm
 from src.utils.MC_utils import is_row_stochastic
 from collections import Counter, defaultdict
 import itertools
 import warnings
 from math import comb
+
+
+import time
+import os
+import functools
+
+# --- MANUAL PROFILING TOOLS START ---
+_PROFILE_STATS = {}
+
+def print_profile_stats():
+    """Call this to print timing table."""
+    pid = os.getpid()
+    print(f"\n[Process {pid}] --- Internal Timing Stats ---", flush=True)
+    sorted_stats = sorted(_PROFILE_STATS.items(), key=lambda item: item[1][0], reverse=True)
+    
+    print(f"{'Function':<40} | {'Total Time (s)':<15} | {'Calls':<8} | {'Avg (s)':<10}")
+    print("-" * 85)
+    for func_name, (total_time, count) in sorted_stats:
+        avg = total_time / count if count > 0 else 0
+        print(f"{func_name:<40} | {total_time:<15.4f} | {count:<8} | {avg:<10.6f}")
+    print("-" * 85, flush=True)
+
+def manual_profile(func):
+    """Decorator to measure total execution time."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            t1 = time.perf_counter()
+            dt = t1 - t0
+            name = func.__name__
+            if name not in _PROFILE_STATS: _PROFILE_STATS[name] = [0.0, 0]
+            _PROFILE_STATS[name][0] += dt
+            _PROFILE_STATS[name][1] += 1
+    return wrapper
+
+class SectionTimer:
+    """Context manager for specific blocks."""
+    def __init__(self, name):
+        self.name = name
+        self.t0 = 0.0
+    def __enter__(self):
+        self.t0 = time.perf_counter()
+        return self
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        dt = time.perf_counter() - self.t0
+        if self.name not in _PROFILE_STATS: _PROFILE_STATS[self.name] = [0.0, 0]
+        _PROFILE_STATS[self.name][0] += dt
+        _PROFILE_STATS[self.name][1] += 1
+# --- MANUAL PROFILING TOOLS END ---
+
+
 
 def EDVW_vertex_weights(H: xgi.Hypergraph, R_type: str) -> np.ndarray:
     """
@@ -1012,9 +1066,86 @@ def generalized_js_divergence_old(distributions, weights=None):
 
     return gjs
 
-
-
+@manual_profile
 def generalized_js_divergence(
+    distributions,
+    weights=None,
+    *,
+    base: float = 2.0
+) -> float:
+    """
+    FAST / UNSAFE Version of Generalized Jensen-Shannon Divergence.
+    
+    CRITICAL ASSUMPTIONS (Caller must ensure these):
+    1. 'distributions' is a 2D numpy array (float).
+    2. All rows sum strictly to 1.0 (no re-normalization performed).
+    3. No negative values or NaNs.
+    4. If 'weights' is provided, it must be normalized (sum to 1.0).
+    """
+    # 1. Direct access (No copies, no type checks if already array)
+    P = distributions 
+    t = P.shape[0]
+
+    # 2. Setup Log (Base 2 default optimized)
+    if base == 2.0:
+        log = np.log2
+        denom = 1.0
+    else:
+        log = np.log
+        denom = np.log(base)
+
+    # 3. Handle Weights & Mixture M
+    if weights is None:
+        # Optimization: Uniform weights -> Mixture is just the Mean
+        M = np.mean(P, axis=0) 
+        w_dot_H_P = None # Flag to calculate mean entropy later
+    else:
+        # Trusted weights (assumed normalized)
+        w = weights
+        # Mixture M = Weighted Sum
+        # reshape w to (t, 1) for broadcasting if not already
+        if w.ndim == 1:
+            M = (w[:, None] * P).sum(axis=0)
+        else:
+            M = (w * P).sum(axis=0)
+
+    # 4. Entropy Calculation Helper (Inlined for speed)
+    # H(X) = -sum(x * log(x))
+    def get_entropy(X):
+        # X can be 1D (Mixture) or 2D (Distributions)
+        # 0 * log(0) = 0 handling without 'if' checks using masks
+        with np.errstate(divide='ignore', invalid='ignore'):
+            # Calculate log only where X > 0 to avoid -inf warnings/nans
+            # np.where is generally fast enough here
+            L = log(X)
+            # Replace -inf (where X=0) with 0 before multiplication? 
+            # Actually, X*log(X) -> 0*-inf -> NaN. 
+            # Safer/Faster:
+            Y = np.where(X > 1e-30, X * L, 0.0)
+        
+        # Sum across the last axis (features)
+        return -np.sum(Y, axis=-1) / denom
+
+    # 5. Calculate JS = H(M) - sum(w_i * H(p_i))
+    
+    # A. Entropy of Mixture
+    H_M = get_entropy(M)
+
+    # B. Weighted Sum of Entropies
+    H_P_rows = get_entropy(P) # Returns array of shape (t,)
+    
+    if weights is None:
+        mean_H_P = np.mean(H_P_rows)
+    else:
+        mean_H_P = np.dot(weights, H_P_rows)
+
+    # 6. Final Result
+    JS = H_M - mean_H_P
+
+    # Tiny clamp for floating point noise (e.g. -1e-16)
+    return float(max(0.0, JS))
+
+def generalized_js_divergence_safe(
     distributions,
     weights=None,
     *,
@@ -1262,6 +1393,140 @@ def generalized_js_divergence_old(distributions, weights=None, base=2.0, eps=1e-
         # Anything unexpected -> very low score, not an error
         return float(on_error_return)
 
+
+
+def compute_hyperedge_scores_fast(hyperedges, S, node_map, methods):
+    """
+    Compute hyperedge scores using BATCH VECTORIZATION.
+    
+    Optimizations:
+    1. 'js_generalized': Uses 3D Tensor Batching (approx 100x faster).
+       It processes all candidate edges in one massive matrix operation.
+    """
+    import numpy as np
+    from scipy.spatial.distance import pdist
+
+    # Use the manual timer to verify the speedup
+    # (Ensure SectionTimer is defined in your file as discussed before)
+    # If SectionTimer isn't defined, remove the 'with' line and indentation.
+    with SectionTimer(f"Score_Calc_{methods[0] if methods else 'None'}"):
+
+        # Ensure S is a numpy array
+        if not isinstance(S, np.ndarray):
+            S = np.array(S)
+
+        # Initialize results
+        scores = {m: np.zeros(len(hyperedges)) for m in methods}
+        
+        if len(hyperedges) == 0:
+            return scores
+
+        # --- PRE-PROCESSING: Check for Uniformity ---
+        # Batch optimization requires all edges in the list to have the same size.
+        first_len = len(hyperedges[0])
+        is_uniform = all(len(e) == first_len for e in hyperedges)
+        
+        # -------------------------------------------------------------------------
+        # METHOD 1: BATCH GENERALIZED JENSEN-SHANNON (The "Speed-of-Light" Path)
+        # -------------------------------------------------------------------------
+        if 'js_generalized' in methods and is_uniform and first_len > 0:
+            try:
+                # 1. Create Integer Index Matrix (N_edges, k)
+                # Maps the list-of-lists of node IDs -> Matrix of S-indices.
+                # This replaces the Python loop over hyperedges.
+                idx_matrix = np.array(
+                    [[node_map[n] for n in e] for e in hyperedges],
+                    dtype=np.int32
+                )
+                
+                # 2. Extract 3D Tensor P (N_edges, k, Features)
+                P = S[idx_matrix]
+                
+                # 3. Vectorized Entropy Helper
+                # H(X) = -sum(x * log(x)). handles 0*log(0) = 0 implicitly via mask.
+                denom = np.log(2.0) # Base 2 for bits
+                
+                def entropy_last_axis(X):
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        log_X = np.log(X)
+                        # Where X is 0, log is -inf. We mask X > 0.
+                        term = np.where(X > 1e-30, X * log_X, 0.0)
+                    return -np.sum(term, axis=-1) / denom
+
+                # 4. Compute GJS = H(Mean) - Mean(H)
+                
+                # A. Mixture M (Average across the 'k' nodes in each edge) 
+                # Shape: (N_edges, Features)
+                M = np.mean(P, axis=1)
+                
+                # B. Entropy of Mixture 
+                # Shape: (N_edges,)
+                H_M = entropy_last_axis(M)
+                
+                # C. Entropy of individual node distributions 
+                # Shape: (N_edges, k)
+                H_P = entropy_last_axis(P)
+                
+                # D. Average Entropy across the edge
+                # Shape: (N_edges,)
+                Mean_H_P = np.mean(H_P, axis=1)
+                
+                # E. Final Score Calculation
+                gjs_vals = H_M - Mean_H_P
+                
+                # Normalize: 1 - GJS / log2(k)
+                gjs_vals = np.maximum(gjs_vals, 0.0)
+                scores['js_generalized'] = 1.0 - (gjs_vals / np.log2(first_len))
+                
+            except Exception:
+                # Fallback if batching fails (e.g. key error)
+                is_uniform = False
+
+        # -------------------------------------------------------------------------
+        # METHOD 2: FALLBACK LOOP (Only runs if batching failed or for other methods)
+        # -------------------------------------------------------------------------
+        need_gjs_loop = 'js_generalized' in methods and (not is_uniform or len(scores['js_generalized']) == 0)
+        need_sim = 'similarity' in methods
+        need_js_pair = 'js' in methods
+
+        if need_gjs_loop or need_sim or need_js_pair:
+            denom = np.log(2.0)
+            
+            for idx, hyperedge in enumerate(hyperedges):
+                indices = [node_map[n] for n in hyperedge if n in node_map]
+                k = len(indices)
+                if k <= 1: continue
+                idx_arr = np.array(indices)
+                
+                # --- Similarity ---
+                if need_sim:
+                    sub_S = S[idx_arr[:, None], idx_arr]
+                    total_sim = np.sum(sub_S) - np.trace(sub_S)
+                    scores['similarity'][idx] = total_sim / (k * (k - 1))
+
+                # --- Pairwise JS ---
+                if need_js_pair:
+                    probs = S[idx_arr]
+                    dists = pdist(probs, metric='jensen_shannon')
+                    scores['js'][idx] = 1.0 - np.mean(dists**2)
+
+                # --- GJS Loop Fallback ---
+                if need_gjs_loop:
+                    probs = S[idx_arr]
+                    M = np.mean(probs, axis=0)
+                    
+                    # Inline entropy
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        H_M = -np.sum(np.where(M > 1e-30, M * np.log(M), 0.0)) / denom
+                        lP = np.log(probs)
+                        term_P = np.where(probs > 1e-30, probs * lP, 0.0)
+                        H_P_mean = -np.sum(term_P) / (denom * k)
+                    
+                    gjs = H_M - H_P_mean
+                    scores['js_generalized'][idx] = 1.0 - (max(0.0, gjs) / np.log2(k))
+
+    return scores
+
 def compute_hyperedge_scores(hyperedges, S, node_map, methods):
     """
     Compute hyperlink scores for a list of hyperedges using the specified divergence methods.
@@ -1278,53 +1543,53 @@ def compute_hyperedge_scores(hyperedges, S, node_map, methods):
     scores = {}
     for method in methods:
         method_scores = []
+        with SectionTimer(f"Score_Calc_{methods[0] if methods else 'None'}"):
+            for hyperedge in hyperedges:
+                #nodes = [node_map[n] for n in hyperedge if n in node_map]
+                nodes = [node_map[n] for n in hyperedge]
+                if len(nodes) <= 1:
+                    method_scores.append(0.0)
+                    continue
 
-        for hyperedge in hyperedges:
-            #nodes = [node_map[n] for n in hyperedge if n in node_map]
-            nodes = [node_map[n] for n in hyperedge]
-            if len(nodes) <= 1:
-                method_scores.append(0.0)
-                continue
+                if method == 'js':  # LRW-JS
+                    total_js = 0.0
+                    pair_count = 0
+                    for i, j in combinations(nodes, 2):
+                        Si = S[i]
+                        Sj = S[j]
+                        js = jensen_shannon_divergence(Si, Sj)
+                        total_js += js
+                        pair_count += 1
+                    avg_js = total_js / pair_count if pair_count > 0 else 0.0
+                    score = 1 - avg_js
+                    method_scores.append(score)
 
-            if method == 'js':  # LRW-JS
-                total_js = 0.0
-                pair_count = 0
-                for i, j in combinations(nodes, 2):
-                    Si = S[i]
-                    Sj = S[j]
-                    js = jensen_shannon_divergence(Si, Sj)
-                    total_js += js
-                    pair_count += 1
-                avg_js = total_js / pair_count if pair_count > 0 else 0.0
-                score = 1 - avg_js
-                method_scores.append(score)
-
-            elif method == 'js_generalized':  # LRW-GJS
-                t = len(nodes)
-                distributions = S[nodes]
-                gjs = generalized_js_divergence(distributions)
-                score = 1 - gjs / np.log2(t)
-                method_scores.append(score)
-
-
-            elif method == 'similarity':
-                total_sim = 0.0
-                for i, j in combinations(nodes, 2):
-                    Sij = S[i][j]
-                    Sji = S[j][i]
-                    total_sim += (Sij + Sji)
-                
-                n = len(nodes)
-                if n > 1:
-                    score = (2 / (n * (n - 1))) * total_sim
-                else:
-                    score = 0.0
-
-                method_scores.append(score)
-        scores[method] = np.array(method_scores)
+                elif method == 'js_generalized':  # LRW-GJS
+                    t = len(nodes)
+                    distributions = S[nodes]
+                    gjs = generalized_js_divergence(distributions)
+                    score = 1 - gjs / np.log2(t)
+                    method_scores.append(score)
 
 
-    return scores
+                elif method == 'similarity':
+                    total_sim = 0.0
+                    for i, j in combinations(nodes, 2):
+                        Sij = S[i][j]
+                        Sji = S[j][i]
+                        total_sim += (Sij + Sji)
+                    
+                    n = len(nodes)
+                    if n > 1:
+                        score = (2 / (n * (n - 1))) * total_sim
+                    else:
+                        score = 0.0
+
+                    method_scores.append(score)
+            scores[method] = np.array(method_scores)
+
+
+        return scores
 
 from scipy.stats import gmean
 
@@ -2333,7 +2598,6 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_folds=None,
     for k in range(num_folds):
         print('k trial',k)
         H_trial = H.copy()
-        print(f"Loaded hypergraph with {len(H_trial.nodes)} nodes and {len(H_trial.edges)} hyperedges.")
 
         edge_ids = list(H_trial.edges)
         if seeds is None or len(seeds) <= k:
@@ -2428,6 +2692,125 @@ def generate_connected_Em_Eo_split_from_H_old(H: xgi.Hypergraph, num_folds=None,
         all_splits.append((Eo, Em))
 
     return all_splits
+
+
+def generate_connected_Em_Eo_split_from_H_list(H_list: List[xgi.Hypergraph], num_folds=None, ratio=None, seeds=None, cfg=None):
+    """
+    Generate Em and Eo sets for a LIST of hypergraphs.
+    
+    Structure:
+    - Outer loop: k folds (trials)
+    - Inner loop: i graphs (from H_list)
+    
+    Args:
+        H_list (List[xgi.Hypergraph]): List of original hypergraphs
+        num_folds (int): Number of valid splits to return per graph
+        ratio (float): Proportion of hyperedges to remove for Em
+        seeds (list): Random seeds list for reproducibility (one per fold)
+
+    Returns:
+        all_folds (List[List[Tuple]]): 
+            all_folds[k] is a list of splits corresponding to H_list for the k-th fold.
+            all_folds[k][i] is the tuple (Eo, Em) for H_list[i].
+    """
+    import random
+    import xgi
+    from collections import Counter
+
+    # Validate inputs
+    if seeds is None or len(seeds) < num_folds:
+        raise ValueError(f"Provide `seeds` with length >= num_folds ({num_folds}).")
+
+    all_folds = []
+
+    for k in range(num_folds):
+        print(f'\n=== Fold {k} ===')
+        
+        # Base seed for this fold
+        base_seed = seeds[k]
+        
+        # List to hold the splits for all graphs in this specific fold
+        current_fold_splits = []
+
+        for i, H in enumerate(H_list):
+            print(f"  Processing Graph {i} (Nodes: {len(H.nodes)}, Edges: {len(H.edges)})")
+            
+            # Create a unique deterministic seed for this specific graph in this fold.
+            # We mix the base_seed with the index 'i' to ensure we don't pick 
+            # the exact same indices for every graph if they happen to have the same size.
+            graph_seed = base_seed + (i * 99999)
+            random.seed(graph_seed)
+            
+            # 1. Deterministic Edge Sorting
+            # Essential for reproducibility across runs
+            H_trial = H.copy()
+            master_edge_ids = sorted(list(H_trial.edges))
+            
+            m = len(master_edge_ids)
+            num_to_remove = min(max(1, int(m * ratio)), m - 1)
+            
+            # 2. Random Sample
+            Em_ids = set(random.sample(master_edge_ids, num_to_remove))
+
+            # 3. Create Initial Eo/Em
+            H_Eo = H_trial.copy()
+            H_Eo.remove_edges_from(Em_ids)
+            
+            raw_Em = [H_trial.edges.members(e) for e in Em_ids]
+            raw_Eo = [H_Eo.edges.members(e) for e in H_Eo.edges]
+
+            # 4. Filter Isolates (Standard Link Pred requirement)
+            isolated_nodes = H_Eo.nodes.isolates()
+            if len(isolated_nodes) > 0:
+                # print(f"    Graph {i}: Removing {len(isolated_nodes)} isolated nodes.")
+                pass
+
+            # Use frozenset immediately for safe deduplication logic
+            Em_filtered = [e for e in raw_Em if not any(node in isolated_nodes for node in e)]
+            Eo_filtered = [e for e in raw_Eo if not any(node in isolated_nodes for node in e)]
+
+            # 5. DEDUPLICATION (Critical Step)
+            # Ensure Eo has no duplicates and Em contains nothing from Eo
+            
+            # A. Unique Eo
+            Eo_unique = set(frozenset(e) for e in Eo_filtered)
+            Eo = [list(fs) for fs in Eo_unique]
+
+            # B. Unique Em (minus Eo)
+            Em_unique = set(frozenset(e) for e in Em_filtered)
+            Em_unique = Em_unique - Eo_unique # Remove overlaps
+            Em = [list(fs) for fs in Em_unique]
+
+            # 6. Connectivity & Validity Checks
+            if not Eo:
+                raise ValueError(f"Fold {k}, Graph {i}: Eo became empty after filtering.")
+            
+            Heo = xgi.Hypergraph(Eo)
+            if not xgi.is_connected(Heo):
+                raise ValueError(f"Fold {k}, Graph {i}: Eo is disconnected. Try a different seed or lower ratio.")
+
+            # Check Subset Constraint (Em nodes must exist in Eo)
+            Hem = xgi.Hypergraph(Em)
+            if not set(Hem.nodes).issubset(set(Heo.nodes)):
+                 raise ValueError(f"Fold {k}, Graph {i}: Em nodes are not a subset of Eo nodes.")
+
+            if not Em:
+                 raise ValueError(f"Fold {k}, Graph {i}: Em became empty after filtering.")
+
+            # 7. Final Union Sanity Check
+            E = Em + Eo
+            edge_counter = Counter(frozenset(e) for e in E)
+            if any(c > 1 for c in edge_counter.values()):
+                 dup_ex = [list(fs) for fs, c in edge_counter.items() if c > 1][:3]
+                 raise ValueError(f"Fold {k}, Graph {i}: Duplicates found in Union. Examples: {dup_ex}")
+
+            # Add this graph's split to the current fold list
+            current_fold_splits.append((Eo, Em))
+        
+        # Add the list of splits (for all graphs) to the master list
+        all_folds.append(current_fold_splits)
+
+    return all_folds
 
 def generate_connected_Em_Eo_split_from_H(H: xgi.Hypergraph, num_trials=10, ratio=0.2, seed=42):
     """
@@ -2656,6 +3039,7 @@ def random_walk_P_from_hyperedges(
 
     ds = cfg.networks.dataset_name
     W_type = cfg.networks.EDVW_params.W_type
+    R_synthetic_type = cfg.networks.EDVW_params.R_synth_type
 
     def _w_fill(idx_v, idx_e, size_ref):
         if W_type == 'random_uniform':
@@ -2777,6 +3161,55 @@ def random_walk_P_from_hyperedges(
                 if jitter_R:
                     base += 1e-3 * float(rng.uniform(-1.0, 1.0))
                 R[edge_idx, idx] = base
+                _w_fill(idx, edge_idx, size_ref=len(hyperedge))
+    
+    elif ds.startswith('synthetic_') or 'watts_strogatz_hypergraph' in ds:        
+        # 0. Initialize a local deterministic RNG specific to this task
+        # This isolates R generation from any other random state in the program.
+        local_rng = np.random.default_rng(cfg.networks.EDVW_params.R_synth_seed)
+        
+        # 1. Sort hyperedges to ensure strict iteration order
+        # We sort by the content of the edge (sorted tuple of strings) to guarantee stability.
+        # Without this, 'set' iteration order varies between runs.
+        sorted_edges = sorted(hyperedges, key=lambda e: tuple(sorted(e, key=str)))
+
+        for hyperedge in sorted_edges:
+            # Get the edge index consistent with the map
+            fkey = frozenset(hyperedge)
+            edge_idx = edge_map.get(fkey)
+            if edge_idx is None:
+                raise KeyError("edge_map missing hyperedge key; maps are misaligned.")
+
+            # 2. Iterate over nodes in the hyperedge in a DETERMINISTIC order
+            # Sorting nodes ensures that 'base' values are assigned consistently.
+            for entity in sorted(hyperedge, key=str):
+                idx = node_map.get(entity)
+                if idx is None:
+                    continue
+                
+                # 3. Determine 'base' using the deterministic local_rng
+                if R_synthetic_type == 'normal':
+                    # centered at 1.5 with enough spread to cover 1.0-2.0 range
+                    base = float(local_rng.normal(loc=1.5, scale=0.25))
+                    
+                elif R_synthetic_type == 'uniform':
+                    # Randomly spread between 1.0 and 2.0
+                    base = float(local_rng.uniform(1.0, 2.0))
+                    
+                elif R_synthetic_type == 'bimodal':
+                    # Randomly snap to either 1.0 or 2.0 with tiny jitter
+                    choice = float(local_rng.choice([1.0, 2.0])) 
+                    jitter = float(local_rng.uniform(-0.05, 0.05))
+                    base = choice + jitter
+                
+                else:
+                    # Default fallback
+                    base = 1.0
+
+                # 4. Assign to R matrix
+                R[edge_idx, idx] = base
+                
+                # 5. Sync W using the exact same indices
                 _w_fill(idx, edge_idx, size_ref=len(hyperedge))
     else:
         raise ValueError(f"Unhandled dataset_name: {ds}")
@@ -23361,7 +23794,7 @@ def plot_topN_scored_perK_panels(
 
     return results
 
-
+@manual_profile  # <--- Add this
 def best_K_combo_for_true_nodes_gradient(
     Em,
     S_steps,                   # list/seq of score matrices S_k for ONE model
@@ -23429,7 +23862,7 @@ def best_K_combo_for_true_nodes_gradient(
 
     for k_idx in K_indices:
         S_k = S_steps[k_idx]
-        out = compute_hyperedge_scores(edges, S_k, node_map, methods=[method])
+        out = compute_hyperedge_scores_fast(edges, S_k, node_map, methods=[method])
         vec = np.asarray(out[method], dtype=float)
         
         # MinMax Normalization is crucial for Sigmoid stability
@@ -23649,7 +24082,7 @@ def best_K_combo_for_true_nodes(
         
         # Depending on implementation of compute_hyperedge_scores, 
         # passing 'edges' might be the bottleneck if it copies data.
-        out = compute_hyperedge_scores(edges, S_k, node_map, methods=[method])
+        out = compute_hyperedge_scores_fast(edges, S_k, node_map, methods=[method])
         vec = np.asarray(out[method], dtype=float)
 
         if normalize == "rank":
@@ -24304,7 +24737,7 @@ import numpy as np
 from itertools import combinations
 from math import comb
 
-
+@manual_profile
 def summarize_best_K_combo_over_edges(
     Em_list: Iterable[Iterable[Any]],
     Vpool: Sequence[Any],
@@ -24435,7 +24868,7 @@ def summarize_best_K_combo_over_edges(
             seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
 
             # 1. Hyperwalk Search
-            res_h = best_K_combo_for_true_nodes_gradient(
+            res_h = best_K_combo_for_true_nodes(
                 em, S_steps_hyperwalk, Vpool, node_map,
                 method=method, alpha=alpha, seed=seeded,
                 K_candidates=K_candidates, normalize=normalize, agg=agg,
@@ -24444,7 +24877,7 @@ def summarize_best_K_combo_over_edges(
                 missing_true_set=missing_true,
             )
             # 2. Clique Search
-            res_c = best_K_combo_for_true_nodes_gradient(
+            res_c = best_K_combo_for_true_nodes(
                 em, S_steps_clique, Vpool, node_map,
                 method=method, alpha=alpha, seed=seeded,
                 K_candidates=K_candidates, normalize=normalize, agg=agg,
@@ -24453,7 +24886,7 @@ def summarize_best_K_combo_over_edges(
                 missing_true_set=missing_true,
             )
             # 3. EDVW Hypergraph Search
-            res_edvw = best_K_combo_for_true_nodes_gradient(
+            res_edvw = best_K_combo_for_true_nodes(
                 em, S_steps_edvw_hypergraph, Vpool, node_map,
                 method=method, alpha=alpha, seed=seeded,
                 K_candidates=K_candidates, normalize=normalize, agg=agg,
@@ -24751,7 +25184,8 @@ def summarize_best_K_combo_over_edges(
     
     if do_stats and size_results:
         out["summary"]["size_check"] = size_results
-
+    # ---  ---
+    print_profile_stats()
     return out
 
 

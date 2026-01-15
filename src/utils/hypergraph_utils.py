@@ -516,6 +516,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
                 print(f"Number of edges in the hypergraph: {len(H.edges)}")
                 print(f"Number of nodes in the hypergraph: {len(H.nodes)}")
+                print(f"Largest hypergedge: {max(H.edges.size.asdict().keys())}")
                 print('Shape of R:', R.shape)
                 print('Shape of W:', W.shape)
 
@@ -1442,18 +1443,44 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         print(f"Generated synthetic graph '{motif_type}': {H.num_nodes} nodes, {H.num_edges} edges.")
         return H, None, None, None, None, None
 
-    # --- HANDLE REAL DATASET NAMES (Placeholder) ---
-    # Since there is no folder path allowed, we cannot load CSVs.
-    # We raise an error or return an empty/mock object if the user asks for 'US_Cables'.
-    valid_real_datasets = {
-        'US_Cables', 'WORLDREP', 'US_Cables_Unclassified', 'US_Cables_Clean'
-    }
-    
-    if dataset_name in valid_real_datasets or dataset_name.startswith('US_Cables'):
-        raise NotImplementedError(
-            f"Dataset '{dataset_name}' requires a file path to load, but no path_folder was provided."
-        )
+    elif dataset_name == 'watts_strogatz_hypergraph_probability': 
+        n = cfg["networks"][dataset_name]["n"]
+        d = cfg["networks"][dataset_name]["d"] # Edge size
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        l = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        prange = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        plist = np.linspace(prange[0],prange[1],num=nb_p_values)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for p in plist]
 
+        return Hlist, None, None, None, None, None
+    
+    elif dataset_name == 'watts_strogatz_hypergraph_size': 
+        n = cfg["networks"][dataset_name]["n"]
+        drange = cfg["networks"][dataset_name]["d"] # Edge size
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        l = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nb_d_values = cfg["networks"][dataset_name]["nb_d_values"]
+        dlist = np.linspace(drange[0],drange[1],num=nb_d_values).astype(int)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for d in dlist]
+
+        return Hlist, None, None, None, None, None
+
+    elif dataset_name == 'watts_strogatz_hypergraph_overlap': 
+        n = cfg["networks"][dataset_name]["n"]
+        d = cfg["networks"][dataset_name]["d"] # Edge size
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        lrange = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nb_l_values = cfg["networks"][dataset_name]["nb_l_values"]
+        llist = np.linspace(lrange[0],lrange[1],num=nb_l_values).astype(int)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for l in llist]
+
+        return Hlist, None, None, None, None, None
     else:
         raise ValueError(f"Unknown dataset name: {dataset_name}")
 

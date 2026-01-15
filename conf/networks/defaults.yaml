@@ -1,41 +1,142 @@
-network_name: email-eu #Type of hypergraph to instantiate
-dataset_name: email-eu  #Name of the dataset to be used choose among the list [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City,  US_Cables_Clean_City_Ind, US_Cables_Clean_Ind US_Cables_Unclassified, WORLDREP, email-eu, email-enron,email-enron-core,co-authors-mag,email-eu,coauth-DBLP,email-enron,senate-bills,senate-committees]]
+network_name: US_Cables_Clean_City #Type of hypergraph to instantiate
+dataset_name: US_Cables_Clean_City # Name of the dataset to be used. Choose among the list:
+# [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
+# US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
+# co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph]
 
-input_dir: ${hydra:runtime.cwd}/datasets/${networks.dataset_name} #Input directory for the generated hypergraph
-output_dir: ${hydra:runtime.cwd}/networks/${networks.dataset_name} #Output directory for the generated hypergraph
-project_clique: True #True if you want to use the projected clique
+input_dir: ${hydra:runtime.cwd}/datasets/${networks.dataset_name} # Input directory for the generated hypergraph
+output_dir: ${hydra:runtime.cwd}/networks/${networks.dataset_name} # Output directory for the generated hypergraph
+project_clique: true # True if you want to use the projected clique
+
 EDVW_params:
-  EDVW: True
-  R_type: normal #Type of EDVW weight of the vertex-weight matrix R
-  W_type: size_ratio # {uniform, random_uniform,size_ratio} #Type of EDVW weight of the hyperedge weight matrix W
+  EDVW: true
+  R_type: normal # Type of EDVW weight of the vertex-weight matrix R
+  W_type: size_ratio # {uniform, random_uniform, size_ratio} Type of EDVW weight of the hyperedge weight matrix W
+  Synth_Generator_seed: 22
+  R_synth_type: bimodal # {normal, uniform, bimodal}
+  R_synth_seed: 50
 
 US_Cables:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2000-2012 # Time span of the dataset
+
 US_Cables_Unclassified:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2000-2012 # Time span of the dataset
+
 US_Cables_Clean:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2000-2012 # Time span of the dataset
+
 US_Cables_Clean_Ind:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2000-2012 # Time span of the dataset
+
 US_Cables_Clean_Country:
-  timespan: 2006-2008 #Time span of the dataset
+  timespan: 2006-2008 # Time span of the dataset
+
 US_Cables_Clean_City:
-  timespan: 2000-2012 #Time span of the dataset
+  timespan: 2000-2012 # Time span of the dataset
+
 US_Cables_Clean_City_test:
-  timespan: 2005-2006 #Time span of the dataset
+  timespan: 2005-2006 # Time span of the dataset
+
 US_Cables_Clean_City_Ind:
-  timespan: 2006-2008 #Time span of the dataset
+  timespan: 2006-2008 # Time span of the dataset
+
 RandomHyperGraph:
   _target_: src.utils.networks_dict.RandomHyperGraph
-  n: 5  # Int, Number of nodes
-  ps: 0.5  # Probability of creating a hyperedge
-  order: 3  # Order of the hyperedge
-  seed: None  # Seed for the random number generator
-  EDVW: true  # If true, use the vertex-weight matrix R model
-  weighted: true  # If true, use the hyperedge weight matrix W model
-subgraph: False # If true, use the subgraph model
+  n: 5 # Int, Number of nodes
+  ps: 0.5 # Probability of creating a hyperedge
+  order: 3 # Order of the hyperedge
+  seed: null # Seed for the random number generator
+  EDVW: true # If true, use the vertex-weight matrix R model
+  weighted: true # If true, use the hyperedge weight matrix W model
+
+subgraph: false # If true, use the subgraph model
 subgraph_size: 0.05 # Ratio of the subgraph model (ratio of kept hyperedges)
 
-
 senate-bills:
-  EDVW_method: 'majority_ratio' # Method to compute the EDVW weights on senate-bills dataset
+  EDVW_method: majority_ratio # Method to compute the EDVW weights on senate-bills dataset
+
+watts_strogatz_hypergraph_1:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 0.1 # The rewiring probability
+  seed: 40
+watts_strogatz_hypergraph_2:
+  n: 100 # Number of nodes
+  d: 5 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 0.1 # The rewiring probability
+  seed: 41
+watts_strogatz_hypergraph_3:
+  n: 100 # Number of nodes
+  d: 7 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 0.1 # The rewiring probability
+  seed: 42
+
+watts_strogatz_hypergraph_4:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 5 # Overlap between edges
+  p: 0.1 # The rewiring probability
+  seed: 42
+
+watts_strogatz_hypergraph_5:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p: 0.1 # The rewiring probability
+  seed: 42
+
+
+
+#### VARYING REWIRING PROBABILITY
+
+watts_strogatz_hypergraph_6:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 1 # The rewiring probability
+  seed: 42
+
+watts_strogatz_hypergraph_7:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 0.5 # The rewiring probability
+  seed: 42
+
+
+watts_strogatz_hypergraph_probability:
+  n: 100 # Number of nodes
+  d: 10 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: [0,1] # The rewiring probability
+  nb_p_values: 20 #Number of probabilities samples to test 
+  seed: 42
+
+watts_strogatz_hypergraph_size:
+  n: 100 # Number of nodes
+  d: [3,20] # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Overlap between edges
+  p: 0.5 # The rewiring probability
+  nb_d_values: 18 #Number of different hyperedges sizes samples to test 
+  seed: 42
+
+watts_strogatz_hypergraph_overlap:
+  n: 100 # Number of nodes
+  d: 15 # Edge size
+  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: [0,14] # Overlap between edges
+  p: 0.5 # The rewiring probability
+  nb_l_values: 15 #Number of different hyperedges sizes samples to test 
+  seed: 42

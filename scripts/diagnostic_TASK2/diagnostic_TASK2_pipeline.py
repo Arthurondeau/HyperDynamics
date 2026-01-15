@@ -3,128 +3,20 @@
 
 import random
 import numpy as np
-import torch
 import xgi
 import pandas as pd
 from tqdm import tqdm
-import traceback
 import matplotlib.pyplot as plt
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
-from src.utils.utils import (
-    generate_connected_Em_Eo_split_from_H_old,
-    generate_connected_Em_Eo_split_from_H,
-    random_walk_P_from_hyperedges,
+from src.utils.utils import compute_hyperedge_scores_steps, generate_connected_Em_Eo_split_from_H_list
+from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report, summarize_performances, summarize_hypergraph_performance
 
-    compute_hyperedge_lrw_scores,
-    compute_hyperedge_scores_steps,
-    compute_EDVW_Hyper_P,
-    compute_clique_P,
-    compute_R_W_EDVW,
-    compute_R_W_EDVW_clique,
-    steps_score_walk_matrix,
-    evaluate_scores_per_step_dict,
-    aggregate_supra_results_over_trials,
-    aggregate_supra_results_per_fold,
-    amw_scores_from_paths,
-    within_edge_coverage_before_exit_steps,
-    coverage_allnodes_before_K_steps,
-    simulate_random_walks_markov,
-    count_zeros_per_K,
-    edge_key,
-    compute_topN_ranking_report,
-    compare_effective_reports_over_K,
-    plot_true_and_topN_ranks,
-    compare_true_vs_nontrue_candidates,
-    ratios_over_trials_all_combinations,
-    add_em_ratios_records,
-    summarize_by_size_bins,
-    summarize_overall,
-    plot_scores_evolution_from_records,
-    multiK_greedy_ratios_dual,
-    compare_true_vs_nontrue_candidates_heatmap,
-    ranking_gap_based_guessing,
-    compute_classic_topK_node_metrics,
-    compute_classic_ranking_metrics,
-    greedy_based_guessing,
-    summarize_greedy_models,
-    ranking_gap_based_guessing_constraint,
-    plot_avg_true_and_bestK1_rank_clique_vs_hyper,
-    compute_avg_true_and_bestK1_rank_among_negatives_over_K,
-    guess_neighbors_multik_rankvote,
-    steps_score_propflow_weighted,
-    compute_avg_true_and_bestK1_rank_among_negatives_over_K_CONSISTENCY,
-    diagnose_true_rank_stability,
-    infomap_partition_from_transition,
-    compare_partition_with_hyperedges,
-    guess_neighbors_likehood,
-    fit_multik_gaussian_metascore,
-    guess_neighbors_likehood_topN,
-    analyze_topN_guesses_over_all_Em,
-    guess_neighbors_likehood_topN_compare,
-    plot_topN_stability_over_K_for_models,
-    guess_neighbors_consistency_based_topN,
-    compute_local_vs_global_frequency_tf_idf,\
-    inspect_tf_idf_results,
-    plot_topN_stability_over_K_for_models_tf,
-    score_candidates_multiK_hyperwalk,
-    greedy_guess_hyperedge_multiK,
-    interpret_greedy_results,
-    interpret_greedy_results_aggregate,
-    guess_neighbors_pipeline,
-    plot_greedy_summary_for_edge,
-    aggregate_greedy_summaries_all_edges,
-    aggregate_stable_nodes_across_edges,
-    plot_topN_stability_over_K_for_models_hubs,
-    build_label_aware_node_penalties_from_summary,
-    build_mle_node_priors_from_summary,
-    plot_topN_stability_over_K_for_models_mle,
-    build_mle_node_priors_from_summary,
-    plot_topN_stability_over_K_for_models_old,
-    choose_best_subset_exhaustive,
-    plot_subset_evolution_over_K,
-    identify_true_nodes_entropy_pairs,
-    identify_true_nodes_entropy_pairs_from_results,
-    guess_true_nodes_single_trial,
-    guess_true_nodes_single_trial_pairs,
-    guess_true_nodes_from_bars,
-    evaluate_models_over_edges_precomputed,
-    make_results_for_edge,
-    grid_search_K_ranges_for_sources,
-    plot_topN_scored_perK_panels,
-    best_K_combo_for_true_nodes,
-    summarize_best_K_combo_over_edges,
-    unsupervised_select_Ks_and_consensus_topN,
-    print_model_summary,
-    bootstrap_ci_over_edges,
-    summarize_best_K_combo_over_edges_parallel,
-    interpret_K_combo_summary,
-    analyze_em_overlap_from_summary,
-    compare_combo_regimes,
-    _split_key,
-)
-from src.utils.edvw_canon import build_maps, canonicalize_edge_list
-
-from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
-from src.utils.MC_utils import (
-    compute_stationary_distribution,
-    is_row_stochastic,
-    
-)
-from src.utils.edge_pred_diagnostic import run_automated_structural_discovery, analyze_strategy_utility_correlation, analyze_hub_contribution_to_advantage, plot_exclusive_hits_degree_distribution, compute_corpus_summary, plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report, summarize_performances
-
-from src.utils.sampling_utils import (guess_neighbors_partition,mean_correct_ratio_from_Ems, correct_ratios_from_Ems, all_correct_ratios_from_Ems)
 from collections import defaultdict
 import os
 import matplotlib.pyplot as plt
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import multiprocessing as mp
-from omegaconf import OmegaConf
 import scipy.sparse as sp
-from omegaconf import ListConfig
-import json
 
 
 def generate_connected_Em_Eo_split_old(hyperedges, num_trials=10, ratio=0.1, seed=42):
@@ -559,31 +451,37 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
 
 def diagnostic(splits, edge_role_mapping, cfg, K, size_range):
 
-    plot_corpus_degree_distribution("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",cfg)
-    ### Setup experiment scoring parameters ###
-    res_struct = analyze_structural_drivers_of_multi_k(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-        cfg=cfg,
-    )
-    res_hub = analyze_k_selection_vs_hub_density(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-        cfg=cfg,
-    )
-    res_impact = analyze_single_vs_multi_k_impact(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-        cfg=cfg,
-    )
-    df_results = summarize_performances(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/test/"
-    )
-    
-    # 2. Generate the Report
-    write_comprehensive_report(
-        res_struct, 
-        res_hub, 
-        res_impact, 
-        output_file="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/TASK2_senate_bills_Report.txt"
-    )
+    if 'watts_strogatz' not in cfg.networks.dataset_name:
+        plot_corpus_degree_distribution("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",cfg)
+        ### Setup experiment scoring parameters ###
+        res_struct = analyze_structural_drivers_of_multi_k(
+            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+            cfg=cfg,
+        )
+        res_hub = analyze_k_selection_vs_hub_density(
+            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+            cfg=cfg,
+        )
+        res_impact = analyze_single_vs_multi_k_impact(
+            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
+            cfg=cfg,
+        )
+        df_results = summarize_performances(
+            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/test/"
+        )
+        
+        # 2. Generate the Report
+        write_comprehensive_report(
+            res_struct, 
+            res_hub, 
+            res_impact, 
+            output_file="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/TASK2_senate_bills_Report.txt"
+        )
+
+    else:
+        summarize_hypergraph_performance(cfg,results_folder_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/",
+                                         output_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/",
+                                         plot_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/")
 
     """
     final_df, final_summary = analyze_k_strategy_per_trial(
@@ -8410,7 +8308,7 @@ def run_diagnostic(
     ):
 
     ### Generate Eo and Em splits for each trial ###
-    splits = generate_connected_Em_Eo_split_from_H_old(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
+    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
 
     results_by_bin = defaultdict(list)
     all_results = []

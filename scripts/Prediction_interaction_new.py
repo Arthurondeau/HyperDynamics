@@ -16,12 +16,13 @@ def main(cfg: DictConfig):
     print("=" * 60)
 
     # 1. Load or generate hypergraph from dataset
-    H, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
-    print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
-
-    # Print number of components of the hypergraph
-    components = list(xgi.connected_components(H))
-    print(f"Number of components in the hypergraph: {len(components)}")
+    Hlist, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
+    if len(Hlist)==1:
+        H = Hlist[0]
+        print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
+        # Print number of components of the hypergraph
+        components = list(xgi.connected_components(H))
+        print(f"Number of components in the hypergraph: {len(components)}")
 
     # 2. Run random walk hyperedge prediction evaluation
     # Sets parameters
@@ -39,7 +40,7 @@ def main(cfg: DictConfig):
             intervals = None
 
         run_hyperedge_prediction(
-        H, edge_role_mapping, cfg,
+        Hlist, edge_role_mapping, cfg,
         K=cfg['experiments'][experiment_type]['params']['K'],
         num_folds=cfg['experiments'][experiment_type]['params']['num_folds'], ratio_split=cfg['experiments'][experiment_type]['params']['ratio_split'],
         size_bins=intervals, seeds=cfg['experiments'][experiment_type]['params']['folds_seeds'],
