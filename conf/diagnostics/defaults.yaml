@@ -1,0 +1,12 @@
+diagnostics_type: TASK_2
+TASK_2:
+  datasets: # Names of datasets to run diagnostics on
+    - synthetic_random_hypergraph_probability_config5
+    #- synthetic_random_hypergraph_config4
+    #- US_Cables_Clean_City
+    #- senate-bills
+    #- email-eu
+  non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/ #Path of the NMC RW to load (need to insert the dataset name)
+  size_bins: [[3, 10], [10, 20], [20, 31]]
+  input_dir: ${hydra:runtime.cwd}/datasets/ # Input directory for the generated hypergraph
+  output_dir: ${hydra:runtime.cwd}/experiments/diagnostics/ # Output directory for the diagnostics results

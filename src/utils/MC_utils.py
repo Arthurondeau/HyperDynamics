@@ -13,6 +13,9 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.linalg import norm
 from scipy.linalg import eig
+from scipy.sparse import isspmatrix, csr_matrix
+from scipy.sparse.linalg import norm as sparse_norm
+from numpy.linalg import norm as dense_norm
 
 def is_row_stochastic(P, atol=1e-10):
     P = np.asarray(P, dtype=float)
@@ -515,7 +518,7 @@ def min_steps_to_convergence(P, pi, tolerance=1e-6, max_steps=10000):
 
 
 
-def min_steps_to_convergence(P, pi, tolerance=1e-6, max_steps=10000):
+def min_steps_to_convergence(P, pi, tolerance=1e-6, max_steps=500):
     """
     Efficient sparse version using matrix powers.
 
@@ -711,3 +714,99 @@ def is_row_stochastic(
         return False, {**info, 'reason': 'zero_rows_present'}
 
     return True, {**info, 'reason': 'ok'}
+
+
+def check_sequence_convergence(P_list, tolerance=1e-6):
+    """
+    Checks when a sequence of transition matrices stabilizes.
+    Computes the Frobenius norm of (P_t - P_{t-1}) for each step.
+
+    Parameters:
+        P_list (list): List of transition matrices (sparse or dense).
+        tolerance (float): Threshold for the difference norm to consider converged.
+
+    Returns:
+        tuple: (convergence_step, diff_history)
+               - convergence_step (int or None): Index where stability is reached.
+               - diff_history (list): List of norms [||P1-P0||, ||P2-P1||, ...]
+    """
+    diff_history = []
+    convergence_step = None
+    print("Checking convergence of transition matrix sequence...")
+    # Iterate through consecutive pairs
+    for t in range(1, len(P_list)):
+        P_prev = P_list[t-1]
+        P_curr = P_list[t]
+
+        # Handle Sparse vs Dense norm calculation
+        if isspmatrix(P_curr) or isspmatrix(P_prev):
+            # Ensure both are sparse for efficient subtraction
+            diff = sparse_norm(P_curr - P_prev)
+        else:
+            diff = dense_norm(P_curr - P_prev)
+
+        diff_history.append(diff)
+
+        # Check convergence
+        if convergence_step is None and diff < tolerance:
+            convergence_step = t
+
+    
+            
+
+    return convergence_step, diff_history
+
+
+import numpy as np
+from scipy.sparse import isspmatrix_csr, csr_matrix
+
+def compute_mixing_time(P, pi, tolerance=0.25, max_steps=1000):
+    """
+    Computes the mixing time: the smallest k such that the maximum TVD 
+    between any row of P^k and the stationary distribution pi is <= tolerance.
+
+    Parameters:
+        P : scipy.sparse.csr_matrix
+            Transition matrix.
+        pi : array-like
+            Stationary distribution (length n).
+        tolerance : float
+            Threshold (default 0.25 for standard mixing time).
+        max_steps : int
+            Limit to prevent infinite loops on non-converging chains.
+
+    Returns:
+        int or None: Mixing time step.
+    """
+    if not isspmatrix_csr(P):
+        P = csr_matrix(P)
+    
+    n = P.shape[0]
+    # Reshape pi to (1, n) for vectorized broadcasting
+    pi_vec = np.array(pi).reshape(1, -1)
+    
+    # Validation
+    if not np.isclose(np.sum(pi), 1.0):
+        raise ValueError("Stationary distribution pi must sum to 1.")
+
+    P_k = P.copy()
+
+    for step in range(1, max_steps + 1):
+        # VECTORIZED TVD CALCULATION
+        # Converting the whole P_k to array once is much faster than row-by-row
+        # TVD(step) = max_i [ 0.5 * sum_j |(P^k)_ij - pi_j| ]
+        dense_Pk = P_k.toarray()
+        tvd_all_rows = 0.5 * np.sum(np.abs(dense_Pk - pi_vec), axis=1)
+        max_tvd = np.max(tvd_all_rows)
+
+        if max_tvd <= tolerance:
+            return step
+
+        # Update P^k
+        if step < max_steps:
+            P_k = P_k @ P
+            
+            # Optional: Check if P_k is becoming too dense (Fill-in)
+            # If sparsity is lost, P_k @ P becomes very slow.
+            
+    return None

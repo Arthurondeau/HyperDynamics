@@ -1,19 +1,32 @@
 import random
 import numpy as np
 from src.utils.utils import (
-    random_walk_P,
-    generate_connected_Em_Eo_split_from_H,
+    generate_connected_Em_Eo_split_from_H_list,
     random_walk_P_from_hyperedges,
-    compute_pairwise_transition_matrix,
-)
-from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, min_steps_to_convergence, summarize_convergence_steps_to_csv
+    compute_EDVW_Hyper_P,
+    compute_clique_P,
+    )
+from src.utils.MC_utils import compute_stationary_distribution, check_sequence_convergence, min_steps_to_convergence, compute_mixing_time
+from generate_transition_matrix_pipeline import single_trial_check
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
 import scipy.sparse as sp
+from typing import List, Tuple, Optional
+from src.utils.edvw_canon import build_maps, canonicalize_edge_list
+from collections import Counter
+from tqdm import tqdm
+import traceback
+import  os
+import pandas as pd
 
-
-def check_MC_hypergraph_graph_convergence(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10):
+def check_MC_hypergraph_graph_convergence(H, 
+    edge_role_mapping, 
+    cfg,
+    num_folds,
+    ratio_split,
+    seeds: Optional[List[int]] = None
+    ):
     """
     Determine the minimal number of steps for the random walk on hypergraph and graph to converge toward the stationnary distribution.
 
@@ -30,31 +43,38 @@ def check_MC_hypergraph_graph_convergence(H: xgi.hypergraph, edge_role_mapping: 
     from collections import defaultdict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
-    splits, _ = generate_connected_Em_Eo_split_from_H(H, num_trials=num_trials, ratio=0.1)
+    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
     
-    # Compute the time reversibility check for all splits 
+    # RESET per-bin trials
     min_steps_list = []
+    size_range = None
+
     with ProcessPoolExecutor() as executor:
         futures = [
             executor.submit(
-                single_trial_check, Eo_raw,edge_role_mapping, edge_ID_mapping, cfg)
-            for Eo_raw, Em in splits
+                single_trial_check_splits, split,
+                edge_role_mapping, cfg,
+                size_range,           
+                trial=trial           
+            )
+            for trial, split in enumerate(splits)
         ]
-
         for future in as_completed(futures):
-            result = future.result()
-            if result is None:
+            try:
+                result = future.result()
+            except Exception as e:
+                print(f"[WARN] A trial failed: {e}")
+                tqdm.write("".join(traceback.format_exc()))
                 continue
-            min_steps_list.append(result)
-    # Analyze the results
-    analysis = summarize_convergence_steps_to_csv(min_steps_list,cfg)
+            if result is not None:
+                min_steps_list.append(result)
 
 
 
 
 
 
-def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
+def single_trial_check_splits(split_list, edge_role_mapping, cfg, size_range, trial):
     """Check the reversibility of the MC for each trial (set of Eo)
 
     Args:
@@ -70,169 +90,109 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg):
     Returns:
         _type_: _description_
     """
-    import xgi
-
-    Heo = xgi.Hypergraph()
-    Heo.add_edges_from(Eo_raw)
-    if not xgi.is_connected(Heo):
-        return None
-
-    ## Compute the Random Walk
-    node_map = {node: i for i, node in enumerate(Heo.nodes)}
-
-
-    # EDVW Hypergraph
-    P_hyper, R, W = random_walk_P_from_hyperedges(Eo_raw, edge_role_mapping, node_map, edge_ID_mapping, cfg)
-
-    # Clique Graph 
-    P_clique = compute_pairwise_transition_matrix(R,W)
-    
+    dataset_name = cfg['networks']['dataset_name']
     experiment_type = cfg.experiments.experiment_type
-    if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
-        P = P_hyper
-    else:
-        P = P_clique
+    save_dir = cfg['experiments'][experiment_type]['output_dir'] + '/trial_00' + str(trial) + '/'
+    os.makedirs(save_dir, exist_ok=True)
+    # Iterate over the list of splits
+    for split_idx, split in enumerate(split_list):
+        print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
+        
+        Eo, Em = split
 
-    # Compute the stationary distribution
-    pi, Pn = compute_stationary_distribution(P, tol=cfg['experiments'][experiment_type]['params']['tol'])
+        ##### Sanity checks ##### 
+        Heo = xgi.Hypergraph()
+        Heo.add_edges_from(Eo)
 
-    # Check Convergence of the Markov Chain
-    min_step = min_steps_to_convergence(P, pi)
-    #analysis = analyze_detailed_balance(P, pi, tol=1e-6, verbose=True)
+        ## Check connectivity of Eo
+        components = list(xgi.connected_components(Heo))
+        if len(components) > 1:
+            raise ValueError(
+                f"Hypergraph Eo is not connected. Number of components: {len(components)}"
+            )
+        ## Check connectivity of nodes in Em
+        Hem = xgi.Hypergraph()
+        Hem.add_edges_from(Em)
+        components_Em = list(xgi.connected_components(Hem))
+        print(f"Number of components in Hem: {len(components_Em)}")
 
+        ## Check for duplicate edges in Eo
+        all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+        duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+        if duplicates:
+            raise ValueError(
+                f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
+                "This is not allowed."
+            )
+        ## Check that non edge is empty
+        if any(len(e) == 0 for e in all_edges):
+            raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+        
+        
+        ### Build the edge map and node map #### 
+        Eo = canonicalize_edge_list(Eo)    
+        edge_map, node_map = build_maps(Eo)
+        Em = canonicalize_edge_list(Em)
 
+        if not Em:
+            print(f"Warning: No edges in Em for Split {split_idx} match size range. Skipping.")
+            continue
 
-    return min_step
+        print('Generating Random Walk Matrices R and W')
+        ### HYPERWALK ###
+        
+        # Note: Recalculating R, W on the fly for the clique projection if needed
+        _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
 
-#######
-#UTILS#
-#######
+        if cfg.experiments[experiment_type]['loading_NMC_RW']:
+            print('Loading Non-Markovian transition matrix for Hyperwalk')    
+            # Load P_steps_hyper (Fixed path)
+            P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+        else: 
+            print('Generating Non-Markovian transition matrix for Hyperwalk')
+            P, _, _, _, _, _, _ = single_trial_check(Eo_raw=Eo, edge_role_mapping=edge_role_mapping,cfg=cfg)
+            P_steps_hyper = P
 
+        print('Computing EDVW transition matrices')
+        ### EDVW HYPERGRAPH ### 
+        P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
+        P_EDVW_Hyper = sp.csr_matrix(P_EDVW_Hyper)
 
-def compute_sampled_auc(R1, R0, n=1000, seed=None):
-    """
-    Compute sampled AUC by performing n pairwise comparisons between scores from R1 and R0.
-    
-    R1: list or array of scores for true/missing edges
-    R0: list or array of scores for fake/non-existent edges
-    n: number of random comparisons
-    seed: optional random seed for reproducibility
-    """
-    if seed is not None:
-        np.random.seed(seed)
+        print('Computing EDVW CLIQUE transition matrices')
+        ### EDVW CLIQUE GRAPH ###
+        P_EDVW_clique = compute_clique_P(R,W)
+        P_EDVW_clique = sp.csr_matrix(P_EDVW_clique)
 
-    R1 = np.array(R1)
-    R0 = np.array(R0)
-
-    gt = 0  # R1 > R0
-    eq = 0  # R1 == R0
-
-    for _ in range(n):
-        s1 = np.random.choice(R1)
-        s0 = np.random.choice(R0)
-        if s1 > s0:
-            gt += 1
-        elif s1 == s0:
-            eq += 1
-
-    auc = (gt + 0.5 * eq) / n
-    return auc
-
-
-def generate_negative_samples(Em, V, original_set, isolated_nodes, alpha=0.5, lam=1):
-    """
-    Generate Ef such that each fake hyperedge:
-    - replaces (1 - alpha) fraction of nodes from each Em edge
-    - does not include any isolated node
-    - is not already in the original set
-    """
-    Ef = []
-    V_pool = list(set(V) - set(isolated_nodes))  # Exclude isolated nodes
-    existing = {frozenset(e) for e in original_set}
-
-    for e in Em:
-        size = len(e)
-        num_replace = int((1 - alpha) * size)
-        num_preserve = size - num_replace
-        count = 0
-        while count < lam:
-            preserved = random.sample(e, num_preserve)
-            replaced = random.sample([v for v in V_pool if v not in preserved], num_replace)
-            fake_edge = preserved + replaced
-            if frozenset(fake_edge) not in existing:
-                Ef.append(fake_edge)
-                existing.add(frozenset(fake_edge))
-                count += 1
-
-    print(f"Generated {len(Ef)} fake hyperedges (Ef) from {len(Em)} Em.")
-    return Ef
-
-
-
-def build_pairwise_role_mapping_with_edge_list(all_edges, edge_role_mapping, cfg):
-    """
-    Builds a pairwise role/weight mapping and edge list.
-    For 'senate-bills', computes weights per node in each pair using:
-        weight = 1 + sign * ((#Dem - #Rep) / (#Dem + #Rep))
-        sign = +1 if node is Democrat, -1 if Republican
-        If all same party, assigns weight = 1
-
-    Returns:
-        cleaned_role_mapping: dict of pair -> dict of node -> [role or weight]
-        cleaned_edge_list: list of (node1, node2)
-    """
-    pairwise_role_mapping = defaultdict(lambda: defaultdict(set))
-    edge_list = set()
-
-    for hyperedge in all_edges:
-        he_set = frozenset(hyperedge)
-        role_map = edge_role_mapping.get(he_set, {})
-
-        # Filter valid party roles
-        party_roles = {
-            node: role_map[node][0]
-            for node in hyperedge
-            if node in role_map and role_map[node][0] in {"Democrat", "Republican"}
-        }
-
-        dem_count = sum(1 for p in party_roles.values() if p == "Democrat")
-        rep_count = sum(1 for p in party_roles.values() if p == "Republican")
-        total = dem_count + rep_count
-
-        if total > 0:
-            homogeneous = (dem_count == total or rep_count == total)
-            ratio = (dem_count - rep_count) / total if not homogeneous else 0
-
-        for i in range(len(hyperedge)):
-            for j in range(i + 1, len(hyperedge)):
-                e1 = list(hyperedge)[i]
-                e2 = list(hyperedge)[j]
-                pair = frozenset([e1, e2])
-                edge_list.add(pair)
-
-                if cfg.networks.dataset_name == 'senate-bills':
-                    for e in (e1, e2):
-                        party = party_roles.get(e)
-                        if not party:
-                            continue
-                        sign = 1 if party == "Democrat" else -1
-                        weight = 1 if total == 0 or homogeneous else round(1 + sign * ratio, 4)
-                        pairwise_role_mapping[pair][e].add(weight)
-                else:
-                    if e1 in role_map:
-                        pairwise_role_mapping[pair][e1].update(role_map[e1])
-                    if e2 in role_map:
-                        pairwise_role_mapping[pair][e2].update(role_map[e2])
-
-    # Final cleanup
-    cleaned_role_mapping = {
-        pair: {entity: sorted(list(roles)) for entity, roles in role_dict.items()}
-        for pair, role_dict in pairwise_role_mapping.items()
-    }
-
-    cleaned_edge_list = [tuple(sorted(pair)) for pair in edge_list]
+        # Compute the stationary distribution
+        print('Computing stationary distribution for EDVW Hypergraph MC')
+        pi_clique, Pn = compute_stationary_distribution(P_EDVW_clique, tol=cfg['experiments'][experiment_type]['params']['tol'])
+        print('Computing stationary distribution for EDVW Clique MC')
+        pi_hyper, Pn = compute_stationary_distribution(P_EDVW_Hyper, tol=cfg['experiments'][experiment_type]['params']['tol'])
+        # Check Convergence of the Markov Chain
+        print('Checking convergence for EDVW Clique MC')
+        MC_Clique_min_step = min_steps_to_convergence(P_EDVW_clique, pi_clique, tolerance=cfg['experiments'][experiment_type]['params']['tol'])
+        print('Checking convergence for EDVW Hypergraph MC')
+        MC_Hyper_min_step = min_steps_to_convergence(P_EDVW_Hyper, pi_hyper, tolerance=cfg['experiments'][experiment_type]['params']['tol'])
+        print('Checking convergence for Non-Markovian Hypergraph MC')
+        NMC_convergence_step, diff_history = check_sequence_convergence(P_steps_hyper, tolerance=cfg['experiments'][experiment_type]['params']['tol'])
 
 
-    return cleaned_role_mapping, cleaned_edge_list
-
+        ## Checking mixing time
+        mixing_time_clique = compute_mixing_time(P_EDVW_clique, pi_clique)
+        mixing_time_hyper = compute_mixing_time(P_EDVW_Hyper, pi_hyper)
+        
+        results = {
+            'trial': trial,
+            'split_idx': split_idx,
+            'MC_Clique_min_step': MC_Clique_min_step,
+            'MC_Hyper_min_step': MC_Hyper_min_step,
+            'NMC_convergence_step': NMC_convergence_step, 
+            'mixing_time_clique': mixing_time_clique,
+            'mixing_time_hyper': mixing_time_hyper,       
+            }
+        ## Save results as csv
+        save_path = os.path.join(save_dir, f'split_{split_idx}_convergence_results.csv')
+        df = pd.DataFrame([results])
+        df.to_csv(save_path, index=False)
+    return 
 

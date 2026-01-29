@@ -3,7 +3,7 @@ import xgi
 import random
 from pprint import pprint
 import zlib
-
+from joblib import Parallel, delayed
 import numpy as np
 import scipy.optimize
 import scipy.stats
@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 import itertools
 import warnings
 from math import comb
-
+import seaborn as sns
 
 import time
 import os
@@ -3163,7 +3163,7 @@ def random_walk_P_from_hyperedges(
                 R[edge_idx, idx] = base
                 _w_fill(idx, edge_idx, size_ref=len(hyperedge))
     
-    elif ds.startswith('synthetic_') or 'watts_strogatz_hypergraph' in ds:        
+    elif 'synthetic' in ds:        
         # 0. Initialize a local deterministic RNG specific to this task
         # This isolates R generation from any other random state in the program.
         local_rng = np.random.default_rng(cfg.networks.EDVW_params.R_synth_seed)
@@ -24737,6 +24737,193 @@ import numpy as np
 from itertools import combinations
 from math import comb
 
+### PARALLEL IMPLEMENTATION 
+
+# --- THE WORKER FUNCTION ---
+def _process_em_batch(
+    batch_em: List[Any],
+    Vpool, node_map, S_steps_hyperwalk, S_steps_clique, S_steps_edvw_hypergraph,
+    method, alpha, seed, K_candidates, normalize, agg, search,
+    combo_sizes, beam_width, N_top_mode, candidate_pool,
+    MAX_COMBOS_PER_EM,verbose_edges, 
+):
+    """Function executed by each worker on a subset of edges."""
+    import zlib
+    from itertools import combinations
+    
+    # We must redefine or import internal helpers inside the worker if not global
+    def _f1(p, r): return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+    def _as_hits_prec_rec_f1(best_trial):
+        if best_trial is None: return 0, 0, 0, 0.0, 0.0, 0.0
+        hits = int(best_trial.get("correct_count", 0))
+        true_m = len(best_trial.get("target_missing", ()))
+        prec = hits / true_m if true_m > 0 else 0.0 # simplified for brevity
+        rec = hits / true_m if true_m > 0 else 0.0
+        return hits, true_m, true_m, prec, rec, _f1(prec, rec)
+
+    batch_results = []
+    
+    for em in batch_em:
+        em_sorted = tuple(sorted(em, key=str))
+        m = len(em_sorted)
+        n_pres = max(1, min(int(alpha * m), m - 1))
+    
+        total_c = comb(m, n_pres)
+
+        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+            preserved_iter = combinations(em_sorted, n_pres)
+        else:
+            em_str = str(em_sorted).encode('utf-8')
+            stable_hash = zlib.adler32(em_str)
+            deterministic_seed = (stable_hash ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+            preserved_iter = _sample_preserved_sets_uniform(
+                em_sorted, n_pres, MAX_COMBOS_PER_EM, seed=deterministic_seed
+            )
+
+        for preserved_tuple in preserved_iter:
+            preserved = set(preserved_tuple)
+            missing_true = set(em_sorted) - preserved
+
+            key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
+            seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+
+            # 1. Hyperwalk Search
+            res_h = best_K_combo_for_true_nodes(
+                em, S_steps_hyperwalk, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+            # 2. Clique Search
+            res_c = best_K_combo_for_true_nodes(
+                em, S_steps_clique, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+            # 3. EDVW Hypergraph Search
+            res_edvw = best_K_combo_for_true_nodes(
+                em, S_steps_edvw_hypergraph, Vpool, node_map,
+                method=method, alpha=alpha, seed=seeded,
+                K_candidates=K_candidates, normalize=normalize, agg=agg,
+                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+                missing_true_set=missing_true,
+            )
+
+            # --- Row Construction ---
+            row = {
+                "edge": key,
+                "em_nodes": em_sorted,
+                "missing": list(sorted(missing_true, key=str)),
+                "preserved": list(sorted(preserved, key=str)),
+                "m_true": len(res_h["missing_true_set"]),
+
+                # Hyperwalk Results
+                "H_Ks": tuple(res_h["best"]["Ks"]),
+                "H_hits": int(res_h["best"]["hits"]),
+                "H_prec": float(res_h["best"]["precision"]),
+                "H_rec":  float(res_h["best"]["recall"]),
+                "H_f1":   float(res_h["best"]["f1"]),
+                "H_TOP_N": list(res_h["best"]["topN"]),
+                "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+                "H_N":    int(res_h["N_top"]),
+
+                # Clique Results
+                "C_Ks": tuple(res_c["best"]["Ks"]),
+                "C_hits": int(res_c["best"]["hits"]),
+                "C_prec": float(res_c["best"]["precision"]),
+                "C_rec":  float(res_c["best"]["recall"]),
+                "C_f1":   float(res_c["best"]["f1"]),
+                "C_TOP_N": list(res_c["best"]["topN"]),
+                "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+                "C_N":    int(res_c["N_top"]),
+
+                # EDVW Hypergraph Results
+                "EDVW_H_Ks": tuple(res_edvw["best"]["Ks"]),
+                "EDVW_H_hits": int(res_edvw["best"]["hits"]),
+                "EDVW_H_prec": float(res_edvw["best"]["precision"]),
+                "EDVW_H_rec":  float(res_edvw["best"]["recall"]),
+                "EDVW_H_f1":   float(res_edvw["best"]["f1"]),
+                "EDVW_H_TOP_N": list(res_edvw["best"]["topN"]),
+                "EDVW_H_corrects_nodes": list(sorted(res_edvw["best"]["corrects_nodes"], key=str)),
+                "EDVW_H_N":    int(res_edvw["N_top"]),
+            }
+
+            if verbose_edges:
+                print(f"\nEdge {key} (|missing|={row['m_true']})")
+                print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+                print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+                print(f"  EDVW-Hyper Ks={row['EDVW_H_Ks']} | hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
+
+            batch_results.append(row)
+        
+    return batch_results
+
+
+@manual_profile
+def summarize_best_K_combo_over_edges_parallel(
+    Em_list: Iterable[Iterable[Any]],
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    n_jobs: int = -1, # New param: -1 uses all cores
+    batch_size: int = "auto"
+):
+    # 1. Prepare and Sample Em_list
+    full_list = random.sample(Em_list, MAX_NUMBER_EDGES_TO_GUESS) if len(Em_list) > MAX_NUMBER_EDGES_TO_GUESS else list(Em_list)
+    
+    # 2. Split into batches
+    # If n_jobs is -1, we divide the list into chunks roughly equal to core count
+    from numpy import array_split
+    actual_n_jobs = os.cpu_count() if n_jobs == -1 else n_jobs
+    batches = [b.tolist() for b in array_split(full_list, actual_n_jobs) if len(b) > 0]
+
+    print(f"Parallelizing {len(full_list)} edges over {len(batches)} batches...")
+
+    # 3. Parallel Execution
+    # joblib handles the serialization of S_steps (large arrays) efficiently
+    results_nested = Parallel(n_jobs=n_jobs, batch_size=batch_size)(
+        delayed(_process_em_batch)(
+            batch, Vpool, node_map, 
+            S_steps_hyperwalk, S_steps_clique, S_steps_edvw_hypergraph,
+            method, alpha, seed, K_candidates, normalize, agg, search,
+            combo_sizes, beam_width, N_top_mode, candidate_pool,
+            MAX_COMBOS_PER_EM, verbose_edges, 
+        ) for batch in batches
+    )
+
+    # 4. Re-assemble and Aggregate
+    per_edge = [row for batch in results_nested for row in batch]
+    
+    # ... [Insert the existing aggregate (macro/micro) logic here] ...
+    # This part remains identical as it operates on the final 'per_edge' list.
+    
+    return out
+
+#### NON PARALLEL ####
 @manual_profile
 def summarize_best_K_combo_over_edges(
     Em_list: Iterable[Iterable[Any]],
@@ -24760,7 +24947,7 @@ def summarize_best_K_combo_over_edges(
     verbose_edges: bool = True,
 
     MAX_COMBOS_PER_EM: int,
-
+    MAX_NUMBER_EDGES_TO_GUESS: int,
     # --- greedy baselines ---
     include_greedy_baseline: bool = False,
     K_greedy_hyperwalk: int = 1,
@@ -24842,7 +25029,7 @@ def summarize_best_K_combo_over_edges(
 
     # ---------------- per-edge loop ----------------
     per_edge: List[Dict[str, Any]] = []
-
+    Em_list = random.sample(Em_list, MAX_NUMBER_EDGES_TO_GUESS) if len(Em_list) > MAX_NUMBER_EDGES_TO_GUESS else list(Em_list)
     for em in tqdm(Em_list, desc="Best K-combo search", unit="edge"):
         em_sorted = tuple(sorted(em, key=str))
         m = len(em_sorted)
@@ -29102,3 +29289,105 @@ def best_K_combo_for_true_nodes_dummy(
         "missing_true_set": set(missing_true_set),
         "log": [] if return_log else None,
     }
+def analyze_structural_distributions(W, Em_list, alpha, node_map, MAX_COMBOS_PER_EM, trial, split_idx):
+    """
+    Calculates structural metrics and returns a CSV-ready DataFrame.
+    """
+    W_bool = (W > 0)
+    N = W.shape[0]
+    all_degrees = np.asarray(W.sum(axis=1)).ravel()
+    
+    # Global Density (Global average degree divided by total nodes)
+    density = np.mean(all_degrees) / N
+
+    def resolve_ids(n_list):
+        # Handles potential string/int key mismatches in node_map
+        ids = []
+        for n in n_list:
+            tid = node_map.get(n)
+            if tid is None: tid = node_map.get(str(n))
+            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+            if tid is not None: ids.append(tid)
+        return ids
+
+    stats = []
+    
+    # Using your split generator
+    pair_gen = get_em_splits_generator(Em_list, alpha, MAX_COMBOS_PER_EM)
+    
+    for preserved, missing in tqdm(pair_gen, desc="Analyzing structural metrics"):
+        p_ids = resolve_ids(preserved)
+        m_ids = resolve_ids(missing)
+        if not p_ids or not m_ids:
+            print("Warning: Could not resolve node IDs for preserved or missing sets; skipping pair.") 
+            continue
+
+        # 1. Jaccard Index
+        j_scores = []
+        for m in m_ids:
+            for p in p_ids:
+                inter = np.count_nonzero(W_bool[m] & W_bool[p])
+                union = np.count_nonzero(W_bool[m] | W_bool[p])
+                j_scores.append(inter/union if union > 0 else 0)
+        
+        # 2. Degree Metrics
+        m_deg = np.mean(all_degrees[m_ids])
+        p_deg = np.mean(all_degrees[p_ids])
+        deg_ratio = m_deg / p_deg if p_deg > 0 else 0
+
+        stats.append({
+            'jaccard_mean': np.mean(j_scores) if j_scores else 0,
+            'degree_ratio': deg_ratio,
+            'target_degree': m_deg,
+            'context_degree': p_deg,
+            'global_density': density  # Added for CSV persistence
+        })
+
+    df = pd.DataFrame(stats)
+    print(f"Computed structural metrics for {len(df)} (preserved, missing) pairs.")
+    # --- Plotting ---
+    if not df.empty:
+        fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+        sns.histplot(df['jaccard_mean'], kde=True, ax=ax[0], color='blue')
+        ax[0].set_title(f"Jaccard Index (Density: {density:.4f} for trial {trial}, split {split_idx})")
+        
+        sns.histplot(df['degree_ratio'], kde=True, ax=ax[1], color='green')
+        ax[1].set_title(f"Degree Ratio (Target/Context) for trial {trial}, split {split_idx})")
+        plt.tight_layout()
+        plt.show()
+
+    return df
+
+
+def get_em_splits_generator(Em_list, alpha, MAX_COMBOS_PER_EM=None, seed=42):
+    """
+    Yields (preserved, missing) node sets based on alpha-split and combination logic.
+    """
+    for em in Em_list:
+        em_sorted = tuple(sorted(em, key=str))
+        m = len(em_sorted)
+        # Ensure at least 1 preserved and 1 missing
+        n_pres = max(1, min(int(alpha * m), m - 1))
+
+        total_c = comb(m, n_pres)
+
+        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+            preserved_iter = combinations(em_sorted, n_pres)
+        else:
+            # Deterministic sampling logic
+            em_str = str(em_sorted).encode('utf-8')
+            stable_hash = zlib.adler32(em_str)
+            deterministic_seed = (stable_hash ^ (seed * 0x517cc1b7)) & 0xFFFFFFFF
+            # Assuming _sample_preserved_sets_uniform is defined in your scope
+            preserved_iter = _sample_preserved_sets_uniform(
+                em_sorted, n_pres, MAX_COMBOS_PER_EM, seed=deterministic_seed
+            )
+
+        for preserved_tuple in preserved_iter:
+            preserved = list(preserved_tuple)
+            missing = list(set(em_sorted) - set(preserved))
+            yield preserved, missing
+
+        
+
+

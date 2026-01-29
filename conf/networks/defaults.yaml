@@ -1,5 +1,5 @@
-network_name: US_Cables_Clean_City #Type of hypergraph to instantiate
-dataset_name: US_Cables_Clean_City # Name of the dataset to be used. Choose among the list:
+network_name:  synthetic_random_hypergraph_probability_config5  #Type of hypergraph to instantiate
+dataset_name:  synthetic_random_hypergraph_probability_config5  #Name of the dataset to be used. Choose among the list:
 # [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
 # US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
 # co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph]
@@ -55,88 +55,393 @@ subgraph_size: 0.05 # Ratio of the subgraph model (ratio of kept hyperedges)
 senate-bills:
   EDVW_method: majority_ratio # Method to compute the EDVW weights on senate-bills dataset
 
-watts_strogatz_hypergraph_1:
-  n: 100 # Number of nodes
-  d: 10 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 2 # Overlap between edges
-  p: 0.1 # The rewiring probability
-  seed: 40
-watts_strogatz_hypergraph_2:
-  n: 100 # Number of nodes
-  d: 5 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 2 # Overlap between edges
-  p: 0.1 # The rewiring probability
-  seed: 41
-watts_strogatz_hypergraph_3:
-  n: 100 # Number of nodes
-  d: 7 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 2 # Overlap between edges
-  p: 0.1 # The rewiring probability
-  seed: 42
-
-watts_strogatz_hypergraph_4:
-  n: 100 # Number of nodes
-  d: 10 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 5 # Overlap between edges
-  p: 0.1 # The rewiring probability
-  seed: 42
-
-watts_strogatz_hypergraph_5:
-  n: 100 # Number of nodes
-  d: 10 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 3 # Overlap between edges
-  p: 0.1 # The rewiring probability
-  seed: 42
-
 
 
 #### VARYING REWIRING PROBABILITY
 
-watts_strogatz_hypergraph_6:
-  n: 100 # Number of nodes
+synthetic_watts_strogatz_hypergraph_node:
+  n: [25,200] # Number of nodes
   d: 10 # Edge size
   k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
   l: 2 # Overlap between edges
-  p: 1 # The rewiring probability
+  p: 0.2 # The rewiring probability
   seed: 42
 
-watts_strogatz_hypergraph_7:
+synthetic_watts_strogatz_hypergraph_probability_config1:
+  n: 100 # Number of nodes
+  d: 5 # Edge size
+  k: 3 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.0001
+  p_max: 1.0
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config2:
+  n: 50 # Number of nodes
+  d: 5 # Edge size
+  k: 3 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.0001
+  p_max: 1.0
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config3:
   n: 100 # Number of nodes
   d: 10 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 2 # Overlap between edges
-  p: 0.5 # The rewiring probability
+  k: 3 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.0001
+  p_max: 1.0
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
   seed: 42
 
 
-watts_strogatz_hypergraph_probability:
-  n: 100 # Number of nodes
+synthetic_watts_strogatz_hypergraph_probability_config4:
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 3 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.00001
+  p_max: 1.0
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config5: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 3 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.1
+  p_max: 1.0
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.1
+  p_max: 1.0
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config7: # Modified from config4 to have denser graphs
+  n: 50 # Number of nodes
+  d: 5 # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.1
+  p_max: 1.0
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config8: # Modified from config4 to have denser graphs
+  n: 50 # Number of nodes
+  d: 5 # Edge size
+  k: 10 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.001
+  p_max: 1.0
+  nb_p_values: 100 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_watts_strogatz_hypergraph_probability_config10: # Modified from config4 to have denser graphs
+  n: 25 # Number of nodes
+  d: 5 # Edge size
+  k: 8 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.1
+  p_max: 1.0
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config11: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 376 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.68129207
+  p_max: 0.68129207
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config12: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 376 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p_min: 0.1
+  p_max: 1
+  nb_p_values: 5 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_probability_config13: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
   d: 10 # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 6 # Overlap between edges
+  p_min: 0.1
+  p_max: 1.0
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config1: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 3
+  max_order: 10
+  order_step: 2
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.68
+  p_max: 1.0
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config2: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 5
+  max_order: 5
+  order_step: 2
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.68
+  p_max: 1.0
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config3: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 5
+  max_order: 5
+  order_step: 2
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.67
+  p_max: 0.69
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config4: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 3
+  max_order: 30
+  order_step: 2
   k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.1
+  p_max: 1
+  nb_p_values: 25 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_fixed_density_config1: # Modified from config4 to have denser graphs
+  n: 150 # Number of nodes
+  d: 5 # Edge size
+  density: 3
+  l: 3 # Overlap between edges
+  p_min: 0.000001
+  p_max: 1.0
+  nb_p_values: 100 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_fixed_density_config2: # Modified from config4 to have denser graphs
+  n: 100 # Number of nodes
+  d: 5 # Edge size
+  density: 0.1
+  l: 3 # Overlap between edges
+  p_min: 0.000001
+  p_max: 1.0
+  nb_p_values: 100 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_fixed_N_config1: # Modified from config4 to have denser graphs
+  n: 100 # Number of nodes
+  d: 5 # Edge size
+  density: 1
+  l: 3 # Overlap between edges
+  p_min: 0.001
+  p_max: 1.0
+  nb_p_values: 100 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+
+
+
+synthetic_watts_strogatz_hypergraph_degree_config1: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: [20,100] # Number of edges of which a node is a part. Should be a multiple of 2.
+  kstep: 2
+  l: 3 # Overlap between edges
+  p: 0.68129207 # The rewiring probability
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_size_config1:
+  n: 125 # Number of nodes
+  d: [3,20] # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 3 # Overlap between edges
+  p: 0.68129207 # The rewiring probability
+  dstep: 5 #Number of different hyperedges sizes samples to test 
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_nodes_config1: # Modified from config4 to have denser graphs
+  n: [200,500] # Number of nodes
+  d: 5 # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  node_step: 100
+  l: 3 # Overlap between edges
+  p: 0.68129207 # The rewiring probability
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_overlap_config1:
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 20 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: [0,4] # Overlap between edges
+  p: 0.68129207 # The rewiring probability
+  nb_l_values: 5 #Number of different hyperedges sizes samples to test 
+  seed: 42
+
+synthetic_watts_strogatz_hypergraph_overlap_config2:
+  n: 125 # Number of nodes
+  d: 5 # Edge size
+  k: 40 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: [3,3] # Overlap between edges
+  p: 0.68129207 # The rewiring probability
+  nb_l_values: 1 #Number of different hyperedges sizes samples to test 
+  seed: 42
+  
+synthetic_watts_strogatz_hypergraph_probability_dense:
+  n: 40 # Number of nodes
+  d: 10 # Edge size
+  k: 50 # Number of edges of which a node is a part. Should be a multiple of 2.
   l: 2 # Overlap between edges
   p: [0,1] # The rewiring probability
-  nb_p_values: 20 #Number of probabilities samples to test 
+  nb_p_values: 50 #Number of probabilities samples to test 
   seed: 42
 
-watts_strogatz_hypergraph_size:
-  n: 100 # Number of nodes
-  d: [3,20] # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: 2 # Overlap between edges
-  p: 0.5 # The rewiring probability
-  nb_d_values: 18 #Number of different hyperedges sizes samples to test 
+
+synthetic_random_hypergraph_probability_config1:
+  n: 100
+  min_order: 3
+  max_order: 5
+  order_step: 2
+  pmin: 0.1
+  pmax: 1
+  nb_p_values: 10
+  seed: 50
+
+synthetic_random_hypergraph_probability_config2:
+  n: 100
+  min_order: 3
+  max_order: 10
+  order_step: 2
+  pmin: 0.0001
+  pmax: 0.1
+  nb_p_values: 100
+  seed: 50
+
+synthetic_random_hypergraph_probability_config3:
+  n: 500
+  min_order: 2
+  max_order: 30
+  order_step: 3
+  pmin: 0.001
+  pmax: 0.001
+  nb_p_values: 1
+  max_comb: 100000
+  seed: 50
+
+synthetic_random_hypergraph_probability_config4:
+  n: 300
+  min_order: 2
+  max_order: 30
+  order_step: 3
+  pmin: 0.001
+  pmax: 0.001
+  nb_p_values: 1
+  max_comb: 100000
+  seed: 50
+
+
+synthetic_random_hypergraph_probability_config5:
+  n: 500
+  min_order: 2
+  max_order: 10
+  order_step: 2
+  pmin: 0.0001
+  pmax: 0.01
+  nb_p_values: 10
+  max_comb: 1000000
+  seed: 50
+
+synthetic_random_hypergraph_size_config1:
+  n: 100
+  min_order: 2
+  max_order: [3,10]
+  order_step: 2
+  max_order_step: 2
+  pmin: 0.001
+  pmax: 0.001
+  nb_p_values: 1
+  max_comb: 100000
+  seed: 50
+
+disassortative_hypergraph:
+  n: 30
+  gamma_range: [10.0, 15.0] # 2.0 = Star, 4.0 = Uniform
+  nb_gamma_values: 10
   seed: 42
 
-watts_strogatz_hypergraph_overlap:
-  n: 100 # Number of nodes
-  d: 15 # Edge size
-  k: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
-  l: [0,14] # Overlap between edges
-  p: 0.5 # The rewiring probability
-  nb_l_values: 15 #Number of different hyperedges sizes samples to test 
+synthetic_random_dense_hypergraph:
+  n: 100
+  m_range: [200, 1000] # Sweep from Ratio 1.0 to 5.0
+  nb_m_values: 10
+  seed: 42
+
+
+  # 1. Test Assortativity (-0.5 to 0.5) while keeping Density fixed at Saturated (3.0)
+synthetic_dcsbm_varying_assortativity:
+  n: 25
+  num_communities: 2
+  avg_degree: 50         # Moderately Dense
+  avg_edge_size: 3
+  rho_range: [-0.9, 0.9] # -0.9 (Star), 0.9 (Silo)
+  nb_rho_values: 100
+  seed: 42
+
+  # 2. VARY DENSITY (Sparse -> Saturated)
+synthetic_dcsbm_varying_density:
+  n: 200
+  num_communities: 4
+  # Ratio <k>/N. 
+  # 0.1 = Email-EU (Sparse)
+  # 3.0 = Senate (Saturated)
+  density_ratio_range: [0.1, 3.0]
+  nb_ratio_values: 10
+  seed: 42
+
+synthetic_dcsbm_2d_space:
+  n: 250
+  num_communities: 3
+  avg_edge_size: 5
+  
+  # Axis 1: Structure
+  # -0.9 = Star-like (Disassortative)
+  # 0.0  = Random
+  # +0.9 = Silo-like (Assortative)
+  rho_range: [-0.9, 0.9]
+  nb_rho_values: 10
+  
+  # Axis 2: Density
+  # 0.1 = Sparse (Email-EU regime)
+  # 3.0 = Dense (Senate regime)
+  density_ratio_range: [0.05, 1.0]
+  nb_ratio_values: 10
+  
   seed: 42

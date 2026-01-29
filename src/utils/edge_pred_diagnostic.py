@@ -1,6 +1,13 @@
 import pandas as pd
 from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
 import os
+import networkx as nx
+from src.utils.hypergraph_utils import create_hypergraph
+import xgi
+from pathlib import Path
+import matplotlib.patches as patches
+from itertools import permutations
+from scipy.stats import linregress, skew, kurtosis
 
 def edge_participation_diversity_diagnostic(
     res,
@@ -5859,121 +5866,73 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
 
-def plot_corpus_degree_distribution(summary_folder: str, cfg: dict):
+def plot_corpus_degree_distribution(cfg: dict, dataset_name: str, input_dir: str):
     """
     Plots the raw degree distribution of ALL nodes across the corpus based on W.
     - Linear Scale.
     - Shows the 95th Percentile (Top 5% Hub Threshold).
     - Forces a window pop-up (GUI) to display the plot.
     """
-    
-    # --- Configuration & Paths ---
-    experiment_type = cfg['experiments']['experiment_type']
-    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
-    
-    if not os.path.exists(base_path):
-        print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
-        return
-
-    # --- Step 1: File Discovery ---
-    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
-    
-    def extract_trial_idx(fname):
-        match = re.search(r"summary_run_(\d)", fname)
-        return int(match.group(1)) if match else -1
-
-    files.sort(key=extract_trial_idx)
-    print(f"Found {len(files)} summaries. Loading W matrices to compute degrees...")
-
-    all_degrees = []
-
-    # --- Step 2: Load W and Compute Degrees ---
-    with tqdm(files, desc="Reading Matrices") as pbar:
-        for filename in pbar:
-            trial_idx = extract_trial_idx(filename)
-            if trial_idx == -1: continue
-
-            # Resolve Path
-            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
-            trial_dir = None
-            for name in possible_names:
-                candidate = os.path.join(base_path, name)
-                if os.path.exists(candidate):
-                    trial_dir = candidate
-                    break
-            
-            if trial_dir is None: continue
-
-            try:
-                # Load W (Adjacency/Transition Matrix)
-                W = np.load(os.path.join(trial_dir, "W.npy"))
-                # Compute Degree (Weighted Sum of Rows)
-                degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
-                all_degrees.extend(degrees)
-            except Exception:
-                continue
-
-    if not all_degrees:
-        print("No degrees collected. Check paths.")
-        return
-
-    # --- Step 3: Calculation ---
-    all_degrees = np.array(all_degrees)
-    
-    # Calculate the exact 95th percentile
-    p95 = np.percentile(all_degrees, 95)
-    mean_deg = np.mean(all_degrees)
-
-    # --- Step 4: Plotting ---
-    print(f"\nPlotting distribution for {len(all_degrees)} nodes...")
-    
-    # Force the backend switch just before plotting to ensure window opens
+    # 1. Load the Hypergraph using your custom loader
+    # Note: We use the function argument 'dataset_name' instead of cfg to ensure loop compatibility
     try:
-        plt.switch_backend('TkAgg')
-    except ImportError:
-        try:
-            plt.switch_backend('MacOSX')
-        except:
-            print("Warning: Could not switch to GUI backend. Plot might not show.")
-
-    plt.figure(figsize=(12, 7))
-    sns.set_style("whitegrid")
+        hypergraph_data, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
+            input_dir, dataset_name, cfg
+        )
+        # Unpack based on your structure (H, R, W, mappings...)
+        H = hypergraph_data[0]  # Assuming H is the first element
+        print('H',H)
+        print(f"   -> Hypergraph loaded with {H.num_nodes} nodes and {H.num_edges} hyperedges.") 
+    except Exception as e:
+        print(f"CRITICAL ERROR: Could not load hypergraph. {e}")
+        return None
     
-    # Histogram + KDE
-    sns.histplot(all_degrees, kde=True, color="#4c72b0", bins=50, alpha=0.6, line_kws={'linewidth': 2})
+    # 2. Calculate Degrees
+    # xgi/networkx degree returns a Dict or Dict-like object
+    degrees = np.array(list(H.degree().values()))
     
-    # Add Threshold Lines
-    plt.axvline(x=p95, color='red', linestyle='--', linewidth=2.5, 
-                label=f'Top 5% Threshold (Hubs)\nDegree > {p95:.1f}')
+    if len(degrees) == 0:
+        print("Error: Hypergraph has no nodes/degrees.")
+        return
+
+    # 3. Calculate Statistics
+    mean_deg = np.mean(degrees)
+    median_deg = np.median(degrees)
+    hub_threshold = np.percentile(degrees, 95)
+    max_deg = np.max(degrees)
+
+    print(f"   -> Mean: {mean_deg:.2f}, Median: {median_deg}, 95th%: {hub_threshold}, Max: {max_deg}")
+
+    # 4. Plotting
+    plt.figure(figsize=(10, 6))
     
-    plt.axvline(x=mean_deg, color='green', linestyle=':', linewidth=2, 
-                label=f'Mean Degree\n~{mean_deg:.1f}')
-
-    # Labels
-    plt.title("Aggregate Degree Distribution & Hub Threshold", fontsize=14)
-    plt.xlabel("Weighted Degree (W sum)", fontsize=12)
-    plt.ylabel("Count", fontsize=12)
-    plt.legend(loc='upper right', frameon=True, fontsize=11)
+    # Histogram/KDE
+    sns.histplot(degrees, bins=50, kde=True, color='blue', alpha=0.6, label='Node Degrees')
     
-    # Stats
-    print("\n" + "="*40)
-    print("DEGREE STATISTICS")
-    print("="*40)
-    print(f"Total Nodes:    {len(all_degrees)}")
-    print(f"Mean Degree:    {mean_deg:.2f}")
-    print(f"Median Degree:  {np.median(all_degrees):.2f}")
-    print(f"Hub Threshold (Top 5%): {p95:.2f}")
-    print(f"Max Degree:     {np.max(all_degrees):.2f}")
+    # Mark Thresholds
+    plt.axvline(x=hub_threshold, color='red', linestyle='--', linewidth=2, label=f'95th Percentile ({int(hub_threshold)})')
+    plt.axvline(x=mean_deg, color='green', linestyle=':', linewidth=2, label=f'Mean ({mean_deg:.1f})')
 
-    # Show Plot
-    plt.show()
+    # Formatting
+    plt.title(f"Degree Distribution: {dataset_name}", fontsize=14, fontweight='bold')
+    plt.xlabel("Node Degree (k)")
+    plt.ylabel("Count / Density")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # Optional: Log-Log Inset for Power Law visualization
+    # This helps see if it's scale-free
+    plt.xlabel("Node Degree")
+    plt.ylabel("Count (Log Scale)")
+    plt.title(f"Degree Distribution (Log-Log): {dataset_name}")
 
-
+    plt.tight_layout()
+    plt.show()  # Force GUI window pop-up
 from scipy.stats import pearsonr
 from collections import defaultdict
 from tqdm import tqdm
 
-def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict):
+def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict, dataset_name: str, base_path= str, size_bins: List[List]=None):
     """
     Analyzes if the selection of 'K' (Diffusion Steps) is correlated with 
     the presence of Hubs in the target missing set, broken down by Edge Size bins.
@@ -5982,15 +5941,11 @@ def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict):
     """
     
     # --- Configuration & Paths ---
-    experiment_type = cfg['experiments']['experiment_type']
-    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
-    
+    base_path = os.path.join(base_path, dataset_name)
+
     # Define Size Bins (Min inclusive, Max exclusive)
-    SIZE_BINS = [
-        (3, 10),
-        (10, 20),
-        (20, 31)
-    ]
+    if size_bins is None:
+        size_bins = [(0,999)]
     
     if not os.path.exists(base_path):
         print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
@@ -6015,7 +5970,7 @@ def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict):
             print(f"Skipping malformed filename: {fname}")
             
     # Container: bin_label -> list of records
-    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in size_bins}
 
     # --- Step 2: Data Collection ---
     sorted_trials = sorted(files_by_trial.keys())
@@ -6071,7 +6026,7 @@ def analyze_k_selection_vs_hub_density(summary_folder: str, cfg: dict):
                     # 1. Determine Bin
                     edge_size = len(edge['em_nodes'])
                     target_bin = None
-                    for (low, high) in SIZE_BINS:
+                    for (low, high) in size_bins:
                         if low <= edge_size < high:
                             target_bin = f"{low}-{high}"
                             break
@@ -6195,7 +6150,7 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
     base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
     
     # Define Size Bins
-    SIZE_BINS = [
+    size_bins = [
         (3, 10),
         (10, 20),
         (20, 31)
@@ -6224,7 +6179,7 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
             print(f"Skipping malformed filename: {fname}")
             
     # Container: bin_label -> list of records
-    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in size_bins}
 
     # --- Step 2: Data Collection ---
     sorted_trials = sorted(files_by_trial.keys())
@@ -6278,7 +6233,7 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
                     # 1. Determine Bin
                     edge_size = len(edge['em_nodes'])
                     target_bin = None
-                    for (low, high) in SIZE_BINS:
+                    for (low, high) in size_bins:
                         if low <= edge_size < high:
                             target_bin = f"{low}-{high}"
                             break
@@ -6387,26 +6342,16 @@ from scipy.stats import ttest_ind
 from collections import defaultdict
 from tqdm import tqdm
 
-def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
+def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict, dataset_name: str, base_path: str, size_bins: List[List]=None):
     """
     Investigates structural differences (Context Heterogeneity) driving Multi-K vs Single-K.
-    
-    FILE NAMING FIX: 
-    Assumes the first digit after 'summary_run_' is the Trial ID (0-9).
-    Everything following that digit (underscores, size limits) is ignored for grouping.
+    Includes robust diagnostic counters and fallback node mapping to prevent data loss.
     """
     
-    # --- Configuration & Paths ---
-    experiment_type = cfg['experiments']['experiment_type']
-    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
-    
+
     # Define Size Bins (Min inclusive, Max exclusive)
-    SIZE_BINS = [
-        (3, 10),
-        (10, 20),
-        (20, 31)
-    ]
-    
+    if size_bins is None:
+        size_bins = [(0,999)]
     if not os.path.exists(base_path):
         print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
         return None
@@ -6415,25 +6360,30 @@ def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
     files_by_trial = defaultdict(list)
     all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
     
-    # REGEX UPDATE: capture exactly ONE digit immediately after summary_run_
-    # This handles "summary_run_03..." -> 0 and "summary_run_615..." -> 6
+    # Regex to capture exactly ONE digit (the trial ID 0-9) immediately after summary_run_
     name_pattern = re.compile(r"summary_run_(\d)")
 
-    print(f"Found {len(all_files)} summary files. Grouping by Trial (0-9)...")
-    
     for fname in all_files:
         match = name_pattern.search(fname)
         if match:
-            # We strictly take the first digit found
             t_idx = int(match.group(1))
             files_by_trial[t_idx].append(fname)
-        else:
-            print(f"Skipping malformed filename: {fname}")
 
     # Container: bin_label -> list of records
-    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in size_bins}
 
-    # --- Step 2: Data Collection ---
+    # --- DIAGNOSTIC COUNTERS ---
+    debug_counts = {
+        "total_edges": 0,
+        "skipped_no_hks": 0,
+        "skipped_bin_mismatch": 0,
+        "skipped_empty_preserved": 0,
+        "skipped_map_failure": 0,
+        "success": 0
+    }
+
+    print(f"Processing {len(all_files)} files across {len(files_by_trial)} trials...")
+    
     sorted_trials = sorted(files_by_trial.keys())
     
     with tqdm(sorted_trials, desc="Processing Trials") as pbar:
@@ -6443,23 +6393,18 @@ def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
             # A. Load Trial Matrices (Once per trial)
             # We look for folders like 'trial_006', 'trial_6', 'trial_06'
             possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
-            trial_dir = None
-            for name in possible_names:
-                candidate = os.path.join(base_path, name)
-                if os.path.exists(candidate):
-                    trial_dir = candidate
-                    break
             
-            if trial_dir is None:
-                print(f"Warning: Matrix folder for Trial {trial_idx} not found. Skipping {len(trial_files)} files.")
+            # Find the first valid directory path
+            trial_dir = next((os.path.join(base_path, n) for n in possible_names if os.path.exists(os.path.join(base_path, n))), None)
+            
+            if not trial_dir:
                 continue
 
             try:
                 W = np.load(os.path.join(trial_dir, "W.npy"))
                 all_degs = np.asarray(W.sum(axis=1), dtype=float).ravel()
                 node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
-            except Exception as e:
-                print(f"Error loading matrices for Trial {trial_idx}: {e}")
+            except Exception:
                 continue
 
             # B. Process all summaries for this trial
@@ -6475,40 +6420,52 @@ def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
 
                 # C. Analyze Each Edge
                 for edge in summary_data['per_edge']:
-                    if 'H_Ks' not in edge: continue
+                    debug_counts["total_edges"] += 1
+
+                    if 'H_Ks' not in edge: 
+                        debug_counts["skipped_no_hks"] += 1
+                        continue
                     if 'em_nodes' not in edge: continue
 
                     # 1. Determine Edge Size & Bin
                     edge_size = len(edge['em_nodes'])
                     
                     target_bin = None
-                    for (low, high) in SIZE_BINS:
+                    for (low, high) in size_bins:
                         if low <= edge_size < high:
                             target_bin = f"{low}-{high}"
                             break
-                    if not target_bin: continue
+                    
+                    if not target_bin: 
+                        debug_counts["skipped_bin_mismatch"] += 1
+                        continue
 
                     # 2. Strategy
                     ks = edge['H_Ks']
                     strategy = "Single-K" if len(ks) == 1 else "Multi-K"
 
-                    # 3. Context Nodes
+                    # 3. Context Nodes Check
                     context_nodes = edge.get('preserved', [])
-                    if not context_nodes: continue
+                    if not context_nodes: 
+                        debug_counts["skipped_empty_preserved"] += 1
+                        continue
 
-                    # 4. Context Degrees
+                    # 4. Context Degrees with Robust Mapping
                     context_degs = []
                     for node in context_nodes:
+                        # Robust Lookup: Try raw, try str, try int
                         tid = node_map.get(node)
-                        if tid is None and str(node) in node_map:
-                            tid = node_map[str(node)]
+                        if tid is None: tid = node_map.get(str(node))
+                        if tid is None: tid = node_map.get(int(node)) if str(node).isdigit() else None
                         
                         if tid is not None:
                             context_degs.append(all_degs[tid])
 
-                    if not context_degs: continue
+                    if not context_degs: 
+                        debug_counts["skipped_map_failure"] += 1
+                        continue
 
-                    # 5. Metrics
+                    # 5. Calculate Metrics & Save
                     c_mean = np.mean(context_degs)
                     c_std = np.std(context_degs)
                     c_cv = (c_std / c_mean) if c_mean > 0 else 0.0
@@ -6519,8 +6476,20 @@ def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
                         "ctx_std": c_std,
                         "ctx_cv": c_cv
                     })
+                    debug_counts["success"] += 1
 
-    # --- Step 3: Statistical Analysis per Bin ---
+    # --- REPORTING ---
+    print("\n" + "="*80)
+    print("DIAGNOSTIC REPORT")
+    print("="*80)
+    print(f"Total Edges Seen:      {debug_counts['total_edges']}")
+    print(f"Skipped (No H_Ks):     {debug_counts['skipped_no_hks']}")
+    print(f"Skipped (Size Bin):    {debug_counts['skipped_bin_mismatch']}")
+    print(f"Skipped (Empty Pres):  {debug_counts['skipped_empty_preserved']}  <-- If High, masking is too aggressive")
+    print(f"Skipped (Map Fail):    {debug_counts['skipped_map_failure']}      <-- If High, node IDs mismatch")
+    print(f"Successfully Added:    {debug_counts['success']}")
+    print("="*80)
+
     print("\n" + "="*80)
     print("STRUCTURAL DRIVERS OF MULTI-K: ANALYSIS BY EDGE SIZE")
     print("="*80)
@@ -6547,7 +6516,10 @@ def analyze_structural_drivers_of_multi_k(summary_folder: str, cfg: dict):
         def report_metric(col, title):
             m_s = single[col].mean()
             m_m = multi[col].mean()
+            
+            # Welch's t-test (equal_var=False)
             t, p = ttest_ind(single[col], multi[col], equal_var=False)
+            
             sig = "**" if p < 0.01 else ("*" if p < 0.05 else "")
             
             diff = m_m - m_s
@@ -6730,7 +6702,7 @@ def write_comprehensive_report(struct_data, hub_data, impact_data, output_file="
 
 
 
-def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
+def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict, dataset_name: str, base_path: str, size_bins: List[List]=None):
     """
     Splits edges into 'Single-K' and 'Multi-K' strategies within specific Size Bins.
     Compares F1, Target Hub Density, and Single-K choices.
@@ -6739,15 +6711,10 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
     """
     
     # --- Configuration & Paths ---
-    experiment_type = cfg['experiments']['experiment_type']
-    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
-    
-    # Define Size Bins
-    SIZE_BINS = [
-        (3, 10),
-        (10, 20),
-        (20, 31)
-    ]
+    base_path = os.path.join(base_path, dataset_name)
+    # Define Size Bins (Min inclusive, Max exclusive)
+    if size_bins is None:
+        size_bins = [(0,999)]
     
     if not os.path.exists(base_path):
         print(f"CRITICAL ERROR: Base path for matrices does not exist: {base_path}")
@@ -6772,7 +6739,7 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
             print(f"Skipping malformed filename: {fname}")
             
     # Container: bin_label -> list of records
-    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
+    binned_data = {f"{b[0]}-{b[1]}": [] for b in size_bins}
 
     # --- Step 2: Data Collection ---
     sorted_trials = sorted(files_by_trial.keys())
@@ -6826,7 +6793,7 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
                     # 1. Determine Bin
                     edge_size = len(edge['em_nodes'])
                     target_bin = None
-                    for (low, high) in SIZE_BINS:
+                    for (low, high) in size_bins:
                         if low <= edge_size < high:
                             target_bin = f"{low}-{high}"
                             break
@@ -6927,31 +6894,30 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict):
     return binned_data
 
 
-
+def get_sig_symbol(p_val):
+    """Returns significance symbol based on p-value."""
+    if np.isnan(p_val): return "-"
+    if p_val < 0.001: return "***"
+    if p_val < 0.01:  return "**"
+    if p_val < 0.05:  return "*"
+    return "ns"
 
 def summarize_performances(summary_folder: str):
     """
-    Parses summary files to produce a performance report comparing 
-    Hyperwalk (H_f1) vs Clique Baseline (C_f1), stratified by edge size.
+    Parses single-folder summary files where EACH JSON file contains 
+    results for Hyperwalk (H), Clique (C), and EDVW (E).
     """
     
-    # Define Size Bins (Min inclusive, Max exclusive)
-    SIZE_BINS = [
-        (3, 10),
-        (10, 20),
-        (20, 31)
-    ]
+    # Define Size Bins
+    size_bins = [(3, 10), (10, 20), (20, 31)]
     
+    # Storage structure
+    binned_data = {f"{b[0]}-{b[1]}": {'H': [], 'C': [], 'EDVW': []} for b in size_bins}
+
     # --- 1. Collect Files ---
     all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
-    if not all_files:
-        print("No summary files found.")
-        return None
-
-    # --- 2. Data Collection ---
-    binned_data = {f"{b[0]}-{b[1]}": [] for b in SIZE_BINS}
     
-    print(f"Processing {len(all_files)} files for performance summary...")
+    print(f"Processing {len(all_files)} combined summary files...")
     
     for fname in tqdm(all_files, desc="Reading Logs"):
         fpath = os.path.join(summary_folder, fname)
@@ -6970,69 +6936,202 @@ def summarize_performances(summary_folder: str):
             
             # Find the right bin
             target_bin = None
-            for (low, high) in SIZE_BINS:
+            for (low, high) in size_bins:
                 if low <= size < high:
                     target_bin = f"{low}-{high}"
                     break
             
             if not target_bin: continue
             
-            # Collect metrics (Default to 0.0 if missing, though they should exist)
-            h_f1 = edge.get('H_f1', 0.0)
-            c_f1 = edge.get('C_f1', 0.0)
-            
-            binned_data[target_bin].append({
-                'h_f1': h_f1,
-                'c_f1': c_f1
-            })
+            # Collect metrics for ALL 3 models from the SAME edge object
+            # (Defaults to 0.0 if missing, strictly handles float conversion)
+            binned_data[target_bin]['H'].append(float(edge.get('H_f1', 0.0)))
+            binned_data[target_bin]['C'].append(float(edge.get('C_f1', 0.0)))
+            binned_data[target_bin]['EDVW'].append(float(edge.get('EDVW_H_f1', 0.0)))
 
-    # --- 3. Generate Report ---
-    print("\n" + "="*80)
-    print("PERFORMANCE SUMMARY: HYPERWALK vs. CLIQUE BASELINE")
-    print("="*80)
-    print(f"{'Size Bin':<10} | {'Count':<6} | {'Hyperwalk F1':<12} | {'Clique F1':<12} | {'Diff':<7} | {'Sig'}")
-    print("-" * 80)
+    # --- 2. Generate Report ---
+    print("\n" + "="*110)
+    print(f"{'PERFORMANCE SUMMARY (All Models in One File)':^110}")
+    print("="*110)
+    print(f"{'Size Bin':<10} | {'N':<6} | {'Mean H':<8} {'Mean C':<8} {'Mean E':<8} | {'H vs C':<8} {'H vs E':<8} {'C vs E':<8}")
+    print("-" * 110)
     
     results = []
 
-    for bin_label, records in binned_data.items():
-        if not records:
-            continue
-            
-        df = pd.DataFrame(records)
-        n = len(df)
+    for bin_label, metrics in binned_data.items():
+        # Convert to numpy arrays for easier stats
+        h = np.array(metrics['H'])
+        c = np.array(metrics['C'])
+        e = np.array(metrics['EDVW'])
+        
+        n = len(h)
+        if n < 2: continue
         
         # Means
-        mean_h = df['h_f1'].mean()
-        mean_c = df['c_f1'].mean()
-        diff = mean_h - mean_c
+        mu_h = np.mean(h)
+        mu_c = np.mean(c)
+        mu_e = np.mean(e)
         
-        # Statistical Test
-        if n > 1:
-            t_stat, p_val = ttest_ind(df['h_f1'], df['c_f1'], equal_var=False)
-            sig = "**" if p_val < 0.01 else ("*" if p_val < 0.05 else "ns")
-        else:
-            p_val = 1.0
-            sig = "na"
-            
-        print(f"{bin_label:<10} | {n:<6} | {mean_h:<12.4f} | {mean_c:<12.4f} | {diff:+.4f}  | {sig}")
+        # --- Statistical Tests ---
+        # Since these come from the SAME edge object, we use a Paired T-Test (ttest_rel)
+        # This is more powerful than the independent test we used before.
+        
+        try:
+            _, p_hc = ttest_rel(h, c)
+            _, p_he = ttest_rel(h, e)
+            _, p_ce = ttest_rel(c, e)
+        except ValueError:
+            # Handles cases where all values are identical (variance = 0)
+            p_hc, p_he, p_ce = 1.0, 1.0, 1.0
+
+        # Get symbols
+        sig_hc = get_sig_symbol(p_hc)
+        sig_he = get_sig_symbol(p_he)
+        sig_ce = get_sig_symbol(p_ce)
+        
+        print(f"{bin_label:<10} | {n:<6} | {mu_h:<8.3f} {mu_c:<8.3f} {mu_e:<8.3f} | {sig_hc:<8} {sig_he:<8} {sig_ce:<8}")
         
         results.append({
             "bin": bin_label,
             "n": n,
-            "hyperwalk_f1": mean_h,
-            "clique_f1": mean_c,
-            "p_value": p_val
+            "mean_H": mu_h, "mean_C": mu_c, "mean_E": mu_e,
+            "sig_H_vs_C": sig_hc,
+            "sig_H_vs_E": sig_he,
+            "sig_C_vs_E": sig_ce
         })
 
-    print("-" * 80)
-    print("Key: (**) p < 0.01, (*) p < 0.05, (ns) not significant")
-    print("="*80)
+    print("-" * 110)
+    print("Key: (***) p<0.001, (**) p<0.01, (*) p<0.05, (ns) not significant")
+    print("     Note: Used Paired T-Test (ttest_rel) since models are tested on identical edges.")
+    print("="*110)
     
     return pd.DataFrame(results)
 
 
+def summarize_performances_two_folders(hyperwalk_folder: str, edvw_folder: str, size_bins: List[List]=None):
+    """
+    Produces a 3-way performance report (Hyperwalk vs Clique vs EDVW)
+    with pairwise statistical significance for every combination.
+    """
+    
+    # Define Size Bins (Min inclusive, Max exclusive)
+    if size_bins is None:
+        size_bins = [(0,999)]    
+    # Data Storage
+    binned_data = {f"{b[0]}-{b[1]}": {'H': [], 'C': [], 'EDVW': []} for b in size_bins}
 
+    # Helper to get files sorted (ensures we process runs in order)
+    def get_json_files(folder):
+        return sorted([f for f in os.listdir(folder) if f.startswith("summary_run_") and f.endswith(".json")])
+
+    hw_files = get_json_files(hyperwalk_folder)
+    edvw_files = get_json_files(edvw_folder)
+
+    print(f"Processing {len(hw_files)} files per folder...")
+
+    # --- 1. Load Hyperwalk & Clique ---
+    for fname in tqdm(hw_files, desc="Loading HW/Clique"):
+        try:
+            with open(os.path.join(hyperwalk_folder, fname), 'r') as f:
+                data = json.load(f)
+            
+            if 'per_edge' not in data: continue
+            
+            for edge in data['per_edge']:
+                if 'em_nodes' not in edge: continue
+                size = len(edge['em_nodes'])
+                
+                # Binning
+                for (low, high) in size_bins:
+                    if low <= size < high:
+                        target_bin = f"{low}-{high}"
+                        binned_data[target_bin]['H'].append(edge.get('H_f1', 0.0))
+                        binned_data[target_bin]['C'].append(edge.get('C_f1', 0.0))
+                        break
+        except Exception: continue
+
+    # --- 2. Load EDVW ---
+    # We iterate independently but sort ensures rough alignment if filenames match
+    for fname in tqdm(edvw_files, desc="Loading EDVW"):
+        try:
+            with open(os.path.join(edvw_folder, fname), 'r') as f:
+                data = json.load(f)
+
+            if 'per_edge' not in data: continue
+            
+            for edge in data['per_edge']:
+                if 'em_nodes' not in edge: continue
+                size = len(edge['em_nodes'])
+                
+                for (low, high) in size_bins:
+                    if low <= size < high:
+                        target_bin = f"{low}-{high}"
+                        binned_data[target_bin]['EDVW'].append(edge.get('EDVW_H_f1', 0.0))
+                        break
+        except Exception: continue
+
+    # --- 3. Compute Stats & Generate Report ---
+    print("\n" + "="*110)
+    print(f"{'PERFORMANCE SUMMARY':^110}")
+    print("="*110)
+    
+    # Header
+    print(f"{'Size Bin':<10} | {'N':<6} | {'Mean H':<8} {'Mean C':<8} {'Mean E':<8} | {'H vs C':<8} {'H vs E':<8} {'C vs E':<8}")
+    print("-" * 110)
+    
+    results = []
+
+    for bin_label, metrics in binned_data.items():
+        h = metrics['H']
+        c = metrics['C']
+        e = metrics['EDVW']
+        
+        n = len(h)
+        
+        # Skip empty bins
+        if n < 2: 
+            continue
+            
+        # Means
+        mu_h = np.mean(h)
+        mu_c = np.mean(c)
+        mu_e = np.mean(e) if e else 0.0
+        
+        # --- Pairwise Statistical Tests (Welch's t-test) ---
+        # Note: We use Welch's (equal_var=False) to be safe regardless of variance
+        
+        # 1. Hyperwalk vs Clique
+        _, p_hc = ttest_ind(h, c, equal_var=False)
+        
+        # 2. Hyperwalk vs EDVW
+        if len(e) > 1:
+            _, p_he = ttest_ind(h, e, equal_var=False)
+            _, p_ce = ttest_ind(c, e, equal_var=False) # 3. Clique vs EDVW
+        else:
+            p_he, p_ce = np.nan, np.nan
+
+        # Formatting
+        sig_hc = get_sig_symbol(p_hc)
+        sig_he = get_sig_symbol(p_he)
+        sig_ce = get_sig_symbol(p_ce)
+        
+        print(f"{bin_label:<10} | {n:<6} | {mu_h:<8.3f} {mu_c:<8.3f} {mu_e:<8.3f} | {sig_hc:<8} {sig_he:<8} {sig_ce:<8}")
+        
+        results.append({
+            "bin": bin_label,
+            "n": n,
+            "mean_H": mu_h, "mean_C": mu_c, "mean_E": mu_e,
+            "sig_H_vs_C": sig_hc,
+            "sig_H_vs_E": sig_he,
+            "sig_C_vs_E": sig_ce
+        })
+
+    print("-" * 110)
+    print("Key: (***) p<0.001, (**) p<0.01, (*) p<0.05, (ns) not significant")
+    print("     H = Hyperwalk, C = Clique, E = EDVW")
+    print("="*110)
+    
+    return pd.DataFrame(results)
 import os
 import json
 import yaml
@@ -7210,3 +7309,3321 @@ def summarize_hypergraph_performance(cfg, results_folder_path, output_path=None,
         plt.close()
 
     return summary_df
+
+
+import os
+import json
+import re
+import numpy as np
+import pandas as pd
+from collections import defaultdict
+from scipy.stats import ttest_ind
+from tqdm import tqdm
+
+def investigate_model_superiority(summary_folder: str, cfg: dict):
+    """
+    Investigates structural reasons for model superiority.
+    Head-to-Head Comparison: Clique Baseline vs. Hyperwalk.
+    Ignores EDVW for winner determination.
+    """
+    
+    # --- Configuration ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL: Base path missing: {base_path}")
+        return None
+
+    # --- 1. File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    # --- 2. Metrics Containers ---
+    # Tracking structural features for each "Winner" category
+    results = {
+        'Clique_Wins': {'density': [], 'hub_density_total': [], 'hub_density_context': [], 'size': []},
+        'Hyper_Wins':  {'density': [], 'hub_density_total': [], 'hub_density_context': [], 'size': []}
+    }
+
+    print(f"Analyzing {len(all_files)} files for Structural Drivers (Clique vs Hyperwalk)...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Analyzing Topologies") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # A. Load Trial Matrices & Identify Hubs
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(base_path, n) for n in possible_names if os.path.exists(os.path.join(base_path, n))), None)
+            
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                
+                # Calculate Global Degrees
+                degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                
+                # Identify Hubs (Top 5% of nodes by degree)
+                if len(degrees) > 0:
+                    hub_threshold = np.percentile(degrees, 95)
+                    hub_indices = {i for i, d in enumerate(degrees) if d >= hub_threshold}
+                else:
+                    hub_indices = set()
+                    
+            except Exception:
+                continue
+
+            # B. Process Files
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    if 'em_nodes' not in edge: continue
+                    
+                    # 1. Determine Winner (Margin > 0.05)
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    # Strict Head-to-Head: Ignore EDVW
+                    winner = None
+                    if c_f1 > h_f1 + 0.05:
+                        winner = 'Clique_Wins'
+                    elif h_f1 > c_f1 + 0.05:
+                        winner = 'Hyper_Wins'
+                    
+                    if not winner: continue
+
+                    # 2. Map Nodes (Robust Lookup)
+                    mapped_indices = []
+                    preserved_indices = []
+                    preserved_set = set(edge.get('preserved', []))
+                    
+                    for node in edge['em_nodes']:
+                        # Try int, try str, try raw
+                        tid = node_map.get(node)
+                        if tid is None: tid = node_map.get(str(node))
+                        if tid is None: tid = node_map.get(int(node)) if str(node).isdigit() else None
+                        
+                        if tid is not None:
+                            mapped_indices.append(tid)
+                            if node in preserved_set:
+                                preserved_indices.append(tid)
+                    
+                    n_total = len(mapped_indices)
+                    if n_total < 2: continue
+
+                    # 3. Calculate Metrics
+                    
+                    # --- Metric A: Induced Subgraph Density ---
+                    # Extract submatrix for ALL nodes in the hyperedge
+                    subgraph = W[np.ix_(mapped_indices, mapped_indices)]
+                    
+                    # Count actual edges (undirected adjustment: count off-diagonals)
+                    actual_links = np.count_nonzero(subgraph) - np.count_nonzero(np.diagonal(subgraph))
+                    max_links = n_total * (n_total - 1) # Denominator for directed view
+                    
+                    density = actual_links / max_links if max_links > 0 else 0.0
+                    
+                    # --- Metric B: Hub Density (Total Edge) ---
+                    n_hubs_total = sum(1 for idx in mapped_indices if idx in hub_indices)
+                    hub_dens_total = n_hubs_total / n_total if n_total > 0 else 0.0
+                    
+                    # --- Metric C: Hub Density (Context Only) ---
+                    n_ctx = len(preserved_indices)
+                    n_hubs_ctx = sum(1 for idx in preserved_indices if idx in hub_indices)
+                    hub_dens_ctx = n_hubs_ctx / n_ctx if n_ctx > 0 else 0.0
+
+                    # 4. Store
+                    results[winner]['density'].append(density)
+                    results[winner]['hub_density_total'].append(hub_dens_total)
+                    results[winner]['hub_density_context'].append(hub_dens_ctx)
+                    results[winner]['size'].append(n_total)
+
+    # --- 3. Statistical Report ---
+    print("\n" + "="*100)
+    print("WINNER PROFILING: CLIQUE vs HYPERWALK")
+    print("="*100)
+    
+    c_data = results['Clique_Wins']
+    h_data = results['Hyper_Wins']
+    
+    n_c = len(c_data['density'])
+    n_h = len(h_data['density'])
+    
+    print(f"Sample Sizes: Clique Wins (N={n_c}) vs Hyperwalk Wins (N={n_h})")
+
+    if n_c < 10 or n_h < 10:
+        print("Insufficient data for statistical comparison.")
+        return pd.DataFrame()
+
+    df_c = pd.DataFrame(c_data)
+    df_h = pd.DataFrame(h_data)
+    
+    print("-" * 100)
+    print(f"{'Metric':<25} | {'Clique Wins (Mean)':<20} | {'Hyperwalk Wins (Mean)':<22} | {'p-value':<8} {'Sig'}")
+    print("-" * 100)
+    
+    def compare(col, label):
+        mu_c = df_c[col].mean()
+        mu_h = df_h[col].mean()
+        
+        # Welch's t-test
+        t, p = ttest_ind(df_c[col], df_h[col], equal_var=False)
+        sig = "***" if p < 0.001 else ("**" if p < 0.01 else ("*" if p < 0.05 else "ns"))
+        
+        # Direction arrow
+        arrow = "C > H" if mu_c > mu_h else "H > C"
+        
+        print(f"{label:<25} | {mu_c:<20.4f} | {mu_h:<22.4f} | {p:.1e}  {sig:<3} ({arrow})")
+
+    compare('density', 'Edge Density (Tightness)')
+    compare('hub_density_total', 'Hub % (Full Edge)')
+    compare('hub_density_context', 'Hub % (Context Only)')
+    compare('size', 'Hyperedge Size')
+    
+    print("-" * 100)
+    print("INTERPRETATION GUIDE:")
+    print("1. Edge Density: If C > H, Clique wins on dense subgraphs (near-cliques).")
+    print("2. Hub %: If C > H, Clique wins when nodes are popular hubs (rich-club effect).")
+    print("="*100)
+    
+    return pd.DataFrame()
+
+
+def investigate_overlap_and_degree(summary_folder: str, cfg: dict):
+    """
+    Investigates Micro-Structural features:
+    1. Neighborhood Overlap (Jaccard Similarity) between Missing & Preserved nodes.
+    2. Degree Asymmetry (Target Degree vs Context Degree).
+    """
+    
+    # --- Configuration ---
+    experiment_type = cfg['experiments']['experiment_type']
+    base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL: Base path missing: {base_path}")
+        return None
+
+    # --- 1. File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    # --- 2. Metrics Containers ---
+    results = {
+        'Clique_Wins': {'jaccard': [], 'target_deg': [], 'context_deg': [], 'deg_ratio': []},
+        'Hyper_Wins':  {'jaccard': [], 'target_deg': [], 'context_deg': [], 'deg_ratio': []}
+    }
+
+    print(f"Calculating Overlap & Degree for {len(all_files)} files...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Analyzing Micro-Structure") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # A. Load Trial Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(base_path, n) for n in possible_names if os.path.exists(os.path.join(base_path, n))), None)
+            
+            if not trial_dir: continue
+
+            try:
+                # Load Adjacency (W)
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                
+                # Pre-calculate degrees
+                all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                
+                # Convert W to boolean for fast neighbor checking
+                # (Optimized for dense arrays; if sparse, use different approach)
+                W_bool = (W > 0)
+                
+            except Exception:
+                continue
+
+            # B. Process Files
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    # 1. Determine Winner
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = None
+                    if c_f1 > h_f1 + 0.05: winner = 'Clique_Wins'
+                    elif h_f1 > c_f1 + 0.05: winner = 'Hyper_Wins'
+                    if not winner: continue
+
+                    # 2. Identify Nodes (Missing vs Preserved)
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    # Map IDs
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    
+                    if not missing_ids or not preserved_ids: continue
+
+                    # 3. Calculate Jaccard (Neighborhood Overlap)
+                    # We compute Avg Jaccard between {Missing} and {Preserved}
+                    # J(A,B) = |N(A) n N(B)| / |N(A) u N(B)|
+                    
+                    jaccard_scores = []
+                    
+                    for m_idx in missing_ids:
+                        for p_idx in preserved_ids:
+                            # Neighbors of Missing Node (m)
+                            # (Using boolean indexing on W rows)
+                            n_m = W_bool[m_idx, :]
+                            n_p = W_bool[p_idx, :]
+                            
+                            # Intersection & Union
+                            intersection = np.sum(n_m & n_p)
+                            union = np.sum(n_m | n_p)
+                            
+                            if union > 0:
+                                jaccard_scores.append(intersection / union)
+                            else:
+                                jaccard_scores.append(0.0)
+                    
+                    avg_jaccard = np.mean(jaccard_scores) if jaccard_scores else 0.0
+                    
+                    # 4. Calculate Degree Stats
+                    # Target Degree (Missing nodes)
+                    t_deg = np.mean(all_degrees[missing_ids])
+                    
+                    # Context Degree (Preserved nodes)
+                    c_deg = np.mean(all_degrees[preserved_ids])
+                    
+                    # Ratio (Are we predicting Hubs from Leaves?)
+                    # Avoid division by zero
+                    ratio = t_deg / c_deg if c_deg > 0 else 0.0
+
+                    # 5. Store
+                    results[winner]['jaccard'].append(avg_jaccard)
+                    results[winner]['target_deg'].append(t_deg)
+                    results[winner]['context_deg'].append(c_deg)
+                    results[winner]['deg_ratio'].append(ratio)
+
+    # --- 3. Statistical Report ---
+    print("\n" + "="*110)
+    print("MICRO-STRUCTURAL ANALYSIS: OVERLAP & DEGREE")
+    print("="*110)
+    
+    c_data = results['Clique_Wins']
+    h_data = results['Hyper_Wins']
+    
+    if len(c_data['jaccard']) < 10 or len(h_data['jaccard']) < 10:
+        print("Insufficient data.")
+        return pd.DataFrame()
+
+    df_c = pd.DataFrame(c_data)
+    df_h = pd.DataFrame(h_data)
+    
+    print(f"{'Metric':<25} | {'Clique Wins (Mean)':<20} | {'Hyperwalk Wins (Mean)':<22} | {'p-value':<8} {'Sig'}")
+    print("-" * 110)
+    
+    def compare(col, label):
+        mu_c = df_c[col].mean()
+        mu_h = df_h[col].mean()
+        
+        t, p = ttest_ind(df_c[col], df_h[col], equal_var=False)
+        sig = "***" if p < 0.001 else ("**" if p < 0.01 else ("*" if p < 0.05 else "ns"))
+        
+        arrow = "C > H" if mu_c > mu_h else "H > C"
+        print(f"{label:<25} | {mu_c:<20.4f} | {mu_h:<22.4f} | {p:.1e}  {sig:<3} ({arrow})")
+
+    compare('jaccard', 'Jaccard Overlap')
+    compare('target_deg', 'Target Node Degree')
+    compare('context_deg', 'Context Node Degree')
+    compare('deg_ratio', 'Deg Ratio (Target/Ctx)')
+    
+    print("-" * 110)
+    print("INTERPRETATION:")
+    print("1. Jaccard Overlap: If C > H, Clique wins because neighbors are shared (Common Neighbors).")
+    print("   [!] If this is LOW for both, the graph is structurally sparse.")
+    print("2. Target Node Degree: High values = 'Popular' nodes.")
+    print("   [!] Preferential Attachment (Clique) usually wins on high target degree.")
+    print("3. Deg Ratio: >1.0 means predicting a Hub from Leaves.")
+    print("="*110)
+    
+    return pd.DataFrame()
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+def analyze_crossover_points(summary_folder: str, save_path: str = None, dataset_name: str = None, base_path: str = None):
+    """
+    Bins edges by Jaccard metrics and degree ratios, identifies crossover points,
+    plots edge size distributions, and generates the Win Rate curve for Clique vs Hyperwalk.
+    """
+    
+    # --- 1. Configuration & Setup ---
+    if base_path is None:
+        raise ValueError("base_path must be provided.")
+        
+    full_matrix_path = os.path.join(base_path, dataset_name)
+
+    if not os.path.exists(full_matrix_path):
+        print(f"CRITICAL: Matrix path missing: {full_matrix_path}")
+        return None
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    data_points = []
+    print(f"Collecting data points for {dataset_name}...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    # --- 2. Data Collection Loop ---
+    with tqdm(sorted_trials, desc="Scanning Edges") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Load Trial Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(full_matrix_path, n) for n in possible_names if os.path.exists(os.path.join(full_matrix_path, n))), None)
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                W_bool = (W > 0)
+                all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            except Exception:
+                continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except Exception:
+                    continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    # Determine Winner
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = None
+                    if c_f1 > h_f1: winner = 'Clique'
+                    elif h_f1 > c_f1: winner = 'Hyperwalk'
+                    
+                    if not winner: continue 
+
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    # Edge Size
+                    edge_size = len(edge['missing']) + len(edge['preserved'])
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n) or node_map.get(str(n))
+                            if tid is None and str(n).isdigit(): tid = node_map.get(int(n))
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    m_ids = get_ids(edge['missing'])
+                    p_ids = get_ids(edge['preserved'])
+                    if not m_ids or not p_ids: continue
+
+                    # Compute Jaccard Overlap
+                    jaccard_scores = []
+                    for m_idx in m_ids:
+                        for p_idx in p_ids:
+                            # $J(A, B) = \frac{|A \cap B|}{|A \cup B|}$
+                            inter = np.sum(W_bool[m_idx, :] & W_bool[p_idx, :])
+                            union = np.sum(W_bool[m_idx, :] | W_bool[p_idx, :])
+                            jaccard_scores.append(inter / union if union > 0 else 0)
+                    
+                    avg_jaccard = np.mean(jaccard_scores)
+                    
+                    # Compute Degree Ratio
+                    target_deg = np.mean(all_degrees[m_ids])
+                    context_deg = np.mean(all_degrees[p_ids])
+                    deg_ratio = target_deg / context_deg if context_deg > 0 else 0.0
+
+                    data_points.append({
+                        'winner': winner,
+                        'edge_size': edge_size,
+                        'jaccard_mean': avg_jaccard,
+                        'degree_ratio': deg_ratio,
+                    })
+
+    df = pd.DataFrame(data_points)
+    if df.empty: return None
+
+    # --- 3. Plotting: Edge Size Distribution ---
+    df['Category'] = df['winner'].map({'Clique': 'C wins', 'Hyperwalk': 'C loses'})
+    
+    plt.figure(figsize=(10, 5))
+    sns.set_style("whitegrid")
+    sns.histplot(data=df, x='edge_size', hue='Category', kde=True, element="step",
+                 palette={'C wins': '#1f77b4', 'C loses': '#ff7f0e'}, alpha=0.5)
+    plt.title(f"Edge Size Distribution: Clique Wins vs Losses ({dataset_name})")
+    plt.xlabel("Total Nodes in Hyperedge")
+    
+    if save_path:
+        plt.savefig(os.path.join(save_path, "edge_size_dist.png"), bbox_inches='tight')
+    plt.show()
+
+    # --- 4. Plotting: Win Rate Curve (Jaccard) ---
+    # Binning Jaccard from 0 to 1
+    n_bins = 100
+    bins = np.linspace(0, df['jaccard_mean'].max(), n_bins + 1)
+    bin_centers = (bins[:-1] + bins[1:]) / 2
+    df['jaccard_bin'] = pd.cut(df['jaccard_mean'], bins=bins, labels=bin_centers, include_lowest=True)
+
+    # Calculate probabilities
+    win_counts = df.groupby(['jaccard_bin', 'winner'], observed=False).size().unstack(fill_value=0)
+    total_per_bin = win_counts.sum(axis=1)
+    
+    # Calculate rates
+    clique_rate = (win_counts.get('Clique', 0) / total_per_bin).fillna(0)
+    hyper_rate = (win_counts.get('Hyperwalk', 0) / total_per_bin).fillna(0)
+
+    plt.figure(figsize=(10, 6))
+    plt.plot(bin_centers, clique_rate, 'o-', color='#1f77b4', label='Clique Win Rate', linewidth=2)
+    plt.plot(bin_centers, hyper_rate, 's-', color='#ff7f0e', label='Hyperwalk Win Rate', linewidth=2)
+    plt.axhline(y=0.5, color='black', linestyle='--', alpha=0.3)
+    
+    plt.title(f"Model Win Rate vs Jaccard Index ({dataset_name})", fontsize=14)
+    plt.xlabel("Mean Jaccard Index (Neighborhood Overlap)", fontsize=12)
+    plt.ylabel("Win Probability", fontsize=12)
+    plt.legend()
+    plt.ylim(-0.05, 1.05)
+    plt.grid(True, linestyle=':', alpha=0.6)
+
+    
+
+    if save_path:
+        curve_out = os.path.join(save_path,"_win_rate_curve.png")
+        plt.savefig(curve_out, bbox_inches='tight')
+        print(f"Crossover plots and summary saved for {dataset_name}.")
+
+    plt.show()
+    return df
+
+def analyze_shortest_paths(summary_folder: str, cfg: dict, dataset_name: str, base_path: str):
+    """
+    Analyzes Shortest Path Distance.
+    (Fixed: Uses pd.crosstab to prevent broadcasting errors on empty bins)
+    """
+    
+    base_path = os.path.join(base_path, dataset_name)
+
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL: Base path missing: {base_path}")
+        return None
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    # Storage
+    data = []
+
+    print(f"Calculating Shortest Paths for {dataset_name}...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc=f"Path Analysis ({dataset_name})") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Load Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(base_path, n) for n in possible_names if os.path.exists(os.path.join(base_path, n))), None)
+            
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                
+                # Optimization: Only add edges that exist
+                rows, cols = np.where(W > 0)
+                G = nx.Graph()
+                G.add_edges_from(zip(rows, cols))
+            except Exception:
+                continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        summary_data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in summary_data: continue
+
+                for edge in summary_data['per_edge']:
+                    # 1. Determine Winner
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = None
+                    if c_f1 > h_f1 + 0.05: winner = 'Clique'
+                    elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+                    
+                    if not winner: continue
+
+                    # 2. Get IDs
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    if not missing_ids or not preserved_ids: continue
+
+                    # 3. Calculate Shortest Paths
+                    dists = []
+                    for m in missing_ids:
+                        for p in preserved_ids:
+                            try:
+                                d = nx.shortest_path_length(G, source=p, target=m)
+                                dists.append(d)
+                            except nx.NetworkXNoPath:
+                                dists.append(999) 
+                    
+                    if not dists: continue
+                    
+                    min_dist = np.min(dists)
+                    avg_dist = np.mean([d for d in dists if d != 999]) if any(d != 999 for d in dists) else 999
+                    
+                    data.append({
+                        'winner': winner,
+                        'min_dist': min_dist,
+                        'avg_dist': avg_dist
+                    })
+
+    # --- REPORT ---
+    df = pd.DataFrame(data)
+    if df.empty: 
+        print(f"No valid path data found for {dataset_name}.")
+        return
+
+    print("\n" + "="*80)
+    print(f"SHORTEST PATH ANALYSIS: {dataset_name.upper()}")
+    print("="*80)
+
+    # Binning
+    bins = [0, 1.5, 2.5, 3.5, 4.5, 999]
+    labels = ["1 Hop (Direct)", "2 Hops (Neighbor)", "3 Hops", "4+ Hops", "Disconnected"]
+    
+    df['dist_bin'] = pd.cut(df['min_dist'], bins=bins, labels=labels)
+    
+    # --- FIX IS HERE: USE PD.CROSSTAB ---
+    # Crosstab safely handles frequencies and normalization even with empty bins/categories
+    grouped = pd.crosstab(df['dist_bin'], df['winner'], normalize='index') * 100
+    
+    # Get raw counts for display
+    counts = df['dist_bin'].value_counts().sort_index()
+    
+    print(f"{'Min Hop Dist':<20} | {'Count':<6} | {'Clique Win%':<12} | {'Hyper Win%':<12}")
+    print("-" * 80)
+    
+    # Ensure all labels are printed even if missing in 'grouped'
+    # (Reindex fills missing rows with 0.0)
+    grouped = grouped.reindex(labels, fill_value=0.0)
+    
+    for lbl in labels:
+        count = counts.get(lbl, 0)
+        c_rate = grouped.loc[lbl].get('Clique', 0.0)
+        h_rate = grouped.loc[lbl].get('Hyperwalk', 0.0)
+        
+        print(f"{lbl:<20} | {count:<6} | {c_rate:<12.1f} | {h_rate:<12.1f}")
+
+    print("-" * 80)
+    print("INTERPRETATION:")
+    print("2 Hops: Clique Baseline domain (Triadic Closure).")
+    print("3+ Hops: Hyperwalk domain (Long-range structural equivalence).")
+    print("="*80)
+
+
+def analyze_centrality_disparity(summary_folder: str, cfg: dict, dataset_name: str, save_path: str = None, base_path: str = None):
+    """
+    Investigates if Centrality Disparity (PageRank Ratio) discriminates between models.
+    Hypothesis: Hyperwalk wins when Target Centrality >> Context Centrality.
+    """
+    
+    base_path = os.path.join(base_path, dataset_name)
+    
+    if not os.path.exists(base_path):
+        print(f"CRITICAL: Base path missing: {base_path}")
+        return None
+
+    # --- 1. File Grouping ---
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    data_points = []
+    
+    print(f"\nAnalyzing Centrality Disparity for {dataset_name}...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc=f"PageRank Analysis ({dataset_name})") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Locate Matrix Folder
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(base_path, n) for n in possible_names if os.path.exists(os.path.join(base_path, n))), None)
+            
+            if not trial_dir: continue
+
+            try:
+                # Load W and Compute PageRank
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                
+                # Create Graph for PageRank
+                rows, cols = np.where(W > 0)
+                G = nx.Graph()
+                G.add_edges_from(zip(rows, cols))
+                
+                # Compute PageRank (Fast for these sizes)
+                # We use alpha=0.85 (standard damping)
+                pagerank = nx.pagerank(G, alpha=0.85)
+                
+            except Exception:
+                continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    # 1. Determine Winner
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = None
+                    if c_f1 > h_f1 + 0.05: winner = 'Clique'
+                    elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+                    
+                    if not winner: continue
+
+                    # 2. Get IDs
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    
+                    if not missing_ids or not preserved_ids: continue
+
+                    # 3. Compute Centrality Metrics
+                    # Get PR for Missing (Target)
+                    pr_target = [pagerank.get(n, 0) for n in missing_ids]
+                    avg_pr_target = np.mean(pr_target) if pr_target else 0
+                    
+                    # Get PR for Context
+                    pr_context = [pagerank.get(n, 0) for n in preserved_ids]
+                    avg_pr_context = np.mean(pr_context) if pr_context else 0
+                    
+                    # Ratio: How much bigger is the Target than the Context?
+                    # (Add epsilon to avoid div by zero)
+                    ratio = avg_pr_target / (avg_pr_context + 1e-9)
+                    
+                    data_points.append({
+                        'winner': winner,
+                        'pr_target': avg_pr_target,
+                        'pr_context': avg_pr_context,
+                        'pr_ratio': ratio
+                    })
+
+    # --- ANALYSIS ---
+    df = pd.DataFrame(data_points)
+    if df.empty: return None
+
+    print("\n" + "="*90)
+    print(f"CENTRALITY DISPARITY REPORT: {dataset_name.upper()}")
+    print("="*90)
+    
+    # 1. Statistical Comparison
+    clique_df = df[df['winner'] == 'Clique']
+    hyper_df = df[df['winner'] == 'Hyperwalk']
+    
+    print(f"{'Metric':<25} | {'Clique Wins (Mean)':<20} | {'Hyper Wins (Mean)':<20} | {'Sig'} {'Dir'}")
+    print("-" * 90)
+    
+    def compare(col, name):
+        if len(clique_df) < 2 or len(hyper_df) < 2: return
+        mu_c = clique_df[col].mean()
+        mu_h = hyper_df[col].mean()
+        t, p = ttest_ind(clique_df[col], hyper_df[col], equal_var=False)
+        sig = "***" if p < 0.001 else ("**" if p < 0.01 else "ns")
+        direction = "(H > C)" if mu_h > mu_c else "(C > H)"
+        print(f"{name:<25} | {mu_c:<20.6f} | {mu_h:<20.6f} | {sig:<3} {direction}")
+
+    compare('pr_target', 'Target PageRank')
+    compare('pr_context', 'Context PageRank')
+    compare('pr_ratio', 'Ratio (Target/Ctx)')
+
+    # 2. Binning the Ratio
+    # We bin by Log Ratio because centrality scales exponentially
+    # Ratio 1.0 = Peers. Ratio > 2.0 = Target is much more central.
+    
+    # Custom bins for ratio
+    bins = [0, 0.5, 0.8, 1.2, 2.0, 5.0, 100.0]
+    labels = ["Context Dominant (<0.5)", "Context Higher (0.5-0.8)", "Peers (0.8-1.2)", 
+              "Target Higher (1.2-2.0)", "Target Dominant (2-5)", "Hub Target (>5)"]
+    
+    df['ratio_bin'] = pd.cut(df['pr_ratio'], bins=bins, labels=labels)
+    
+    grouped = pd.crosstab(df['ratio_bin'], df['winner'], normalize='index') * 100
+    counts = df['ratio_bin'].value_counts().sort_index()
+    
+    print("-" * 90)
+    print(f"{'Centrality Ratio':<25} | {'Count':<6} | {'Clique Win%':<12} | {'Hyper Win%':<12}")
+    print("-" * 90)
+    
+    # Reindex to ensure all labels show
+    grouped = grouped.reindex(labels, fill_value=0.0)
+    
+    for lbl in labels:
+        count = counts.get(lbl, 0)
+        c_rate = grouped.loc[lbl].get('Clique', 0.0)
+        h_rate = grouped.loc[lbl].get('Hyperwalk', 0.0)
+        print(f"{lbl:<25} | {count:<6} | {c_rate:<12.1f} | {h_rate:<12.1f}")
+        
+    print("-" * 90)
+    print("INTERPRETATION:")
+    print("Peers (Ratio ~1): Clique should perform best here (Homophily/Clustering).")
+    print("Target Dominant (Ratio >2): Hyperwalk should win (Flow hierarchy).")
+    print("="*90)
+    
+    if save_path:
+        df.to_csv(save_path, index=False)
+        print(f"Saved centrality data to {save_path}")
+
+    return df
+
+
+
+
+def analyze_degree_assortativity(cfg: dict, dataset_name: str, input_dir: str):
+    """
+    Calculates and displays the Global Degree Assortativity of the Hypergraph.
+    
+    Returns:
+        rho (float): The assortativity coefficient.
+    """
+    
+    input_dir = os.path.join(input_dir, dataset_name)
+    # 1. Load the Hypergraph using your custom loader
+    # Note: We use the function argument 'dataset_name' instead of cfg to ensure loop compatibility
+    try:
+        hypergraph_data = create_hypergraph(
+            input_dir, dataset_name, cfg
+        )
+        # Unpack based on your structure (H, R, W, mappings...)
+        H_obj = hypergraph_data[0] 
+    except Exception as e:
+        print(f"CRITICAL ERROR: Could not load hypergraph. {e}")
+        return None
+
+    # 2. Compute Assortativity
+    # Check if it's a list (Temporal) or a single Hypergraph object
+    is_temporal = isinstance(H_obj, list)
+    
+    if is_temporal:
+        # If it's a list of snapshots, calculate mean
+        rhos = []
+        for h in H_obj:
+            try:
+                # XGI assortativity calculation
+                r = xgi.degree_assortativity(h)
+                if not np.isnan(r): rhos.append(r)
+            except: continue
+        
+        rho = np.mean(rhos) if rhos else 0.0
+        std_rho = np.std(rhos) if rhos else 0.0
+    else:
+        # Single static hypergraph
+        try:
+            rho = xgi.degree_assortativity(H_obj,kind='top-bottom',exact=True)
+            std_rho = 0.0
+        except Exception as e:
+            print(f"Error calculating assortativity: {e}")
+            rho = 0.0
+
+    # 3. DISPLAY RESULTS
+    print("\n" + "="*80)
+    print(f"GLOBAL TOPOLOGY ANALYSIS: {dataset_name.upper()}")
+    print("="*80)
+    
+    print(f"{'Metric':<30} | {'Value':<12}")
+    print("-" * 80)
+    
+    if is_temporal:
+        print(f"{'Assortativity (Mean)':<30} | {rho:<12.4f} (+/- {std_rho:.4f})")
+    else:
+        print(f"{'Assortativity (rho)':<30} | {rho:<12.4f}")
+
+    print("-" * 80)
+
+    # 4. INTERPRETATION
+    # Assortative (>0): Hubs connect to Hubs (Rich Club) -> Clique often wins
+    # Disassortative (<0): Hubs connect to Leaves (Stars) -> Hyperwalk often wins
+    
+    print("INTERPRETATION:")
+    if rho > 0.05:
+        print(f"   >> TYPE: Assortative (rho={rho:.2f})")
+        print("   >> STRUCTURE: Hubs connect to other Hubs (Rich Club / Dense Cores).")
+        print("   >> PREDICTION: 'Clique' baseline should perform well here.")
+    elif rho < -0.05:
+        print(f"   >> TYPE: Disassortative (rho={rho:.2f})")
+        print("   >> STRUCTURE: Hubs connect to Leaves (Star / Hierarchy / Hub-Spoke).")
+        print("   >> PREDICTION: 'Hyperwalk' should win (Flow finds bridges better than triangles).")
+    else:
+        print(f"   >> TYPE: Neutral / Random (rho={rho:.2f})")
+        print("   >> STRUCTURE: No strong preference for mixing by degree.")
+
+    print("="*80 + "\n")
+
+    return rho
+
+def analyze_assortativity_by_regime(summary_folder: str, cfg: dict, dataset_name: str, base_path: str = None):
+    """
+    Computes Degree Assortativity for specific structural regimes using GLOBAL node degrees.
+    
+    1. Loads global degrees from the full W matrix.
+    2. Identifies edges where Clique wins vs Hyperwalk wins.
+    3. Computes Pearson correlation of (k_u, k_v) for nodes u,v inside those specific edges.
+    """
+    
+    # --- Configuration ---
+    if base_path is None:
+        experiment_type = cfg['experiments']['experiment_type']
+        base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        
+    full_matrix_path = os.path.join(base_path, dataset_name)
+
+    if not os.path.exists(full_matrix_path):
+        print(f"CRITICAL: Matrix path missing: {full_matrix_path}")
+        return None
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    # 1. Collect Data & Global Degrees
+    edge_cache = [] 
+    
+    # We need a robust way to get global degrees. 
+    # Since different trials might have slightly different splits, we'll use the W from the first valid trial found
+    # to serve as the "Ground Truth" for degrees.
+    global_degrees = None
+    
+    print(f"Scanning edges to define structural regimes...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Loading Edges") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Load Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(full_matrix_path, n) for n in possible_names if os.path.exists(os.path.join(full_matrix_path, n))), None)
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                W_bool = (W > 0)
+                
+                # Capture Global Degrees from the first valid trial we see
+                # (Assuming graph topology is relatively stable across trials or W represents the full graph)
+                current_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                
+                if global_degrees is None:
+                    global_degrees = current_degrees
+                    print(f"   [Info] Loaded Global Degrees from Trial {trial_idx} (N={len(global_degrees)})")
+                
+            except: continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = None
+                    if c_f1 > h_f1 + 0.05: winner = 'Clique'
+                    elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+                    
+                    if not winner: continue 
+
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    if not missing_ids or not preserved_ids: continue
+
+                    # Jaccard
+                    jaccard_scores = []
+                    for m_idx in missing_ids:
+                        for p_idx in preserved_ids:
+                            n_m = W_bool[m_idx, :]
+                            n_p = W_bool[p_idx, :]
+                            inter = np.sum(n_m & n_p)
+                            union = np.sum(n_m | n_p)
+                            jaccard_scores.append(inter / union if union > 0 else 0)
+                    
+                    avg_jaccard = np.mean(jaccard_scores) if jaccard_scores else 0
+                    
+                    # Store indices of members for assortativity calc
+                    full_edge_members = preserved_ids + missing_ids
+                    
+                    edge_cache.append({
+                        'winner': winner,
+                        'jaccard': avg_jaccard,
+                        'members': full_edge_members
+                    })
+
+    if global_degrees is None:
+        print("Error: Could not load any W matrix to determine global degrees.")
+        return
+
+    # --- PHASE 2: DEFINE REGIMES ---
+    df = pd.DataFrame(edge_cache)
+    if df.empty: return
+
+    bins_j = [0.00, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00]
+    labels_j = [f"{bins_j[i]:.2f}-{bins_j[i+1]:.2f}" for i in range(len(bins_j) - 1)]
+
+    df['bin'] = pd.cut(df['jaccard'], bins=bins_j, labels=labels_j, include_lowest=True)
+    grouped = pd.crosstab(df['bin'], df['winner'], normalize='index')
+    
+    regime_map = {}
+    print("\nDefining Regimes:")
+    for lbl in labels_j:
+        if lbl not in grouped.index: continue
+        h_rate = grouped.loc[lbl].get('Hyperwalk', 0.0)
+        c_rate = grouped.loc[lbl].get('Clique', 0.0)
+        regime = "Hyperwalk" if h_rate > c_rate else "Clique"
+        regime_map[lbl] = regime
+
+    # --- PHASE 3: CUSTOM ASSORTATIVITY ---
+    # Logic adapted from xgi.degree_assortativity(kind="uniform")
+    # But using fixed `global_degrees`
+    
+    edges_clique = []
+    edges_hyper = []
+    
+    for _, row in df.iterrows():
+        bin_label = row['bin']
+        if bin_label not in regime_map: continue
+        
+        regime = regime_map[bin_label]
+        members = row['members']
+        
+        if regime == "Clique":
+            edges_clique.append(members)
+        else:
+            edges_hyper.append(members)
+
+    def compute_custom_rho(edge_list, degrees):
+        """
+        Manual implementation of Pearson correlation of degrees for node pairs in edges.
+        Matches XGI's 'uniform' method logic.
+        """
+        if not edge_list: return np.nan
+        
+        k1_list = []
+        k2_list = []
+        
+        for members in edge_list:
+            if len(members) < 2: continue
+            
+            # XGI logic: iterate over all permutations (u, v) in edge
+            # This ensures (k_u, k_v) and (k_v, k_u) are both added
+            for u, v in permutations(members, 2):
+                if u >= len(degrees) or v >= len(degrees): continue
+                k1_list.append(degrees[u])
+                k2_list.append(degrees[v])
+        
+        if not k1_list: return np.nan
+        
+        # Compute Correlation
+        rho = np.corrcoef(k1_list, k2_list)[0, 1]
+        return rho
+
+    print("\nComputing Global Assortativity for Regimes...")
+    rho_c = compute_custom_rho(edges_clique, global_degrees)
+    rho_h = compute_custom_rho(edges_hyper, global_degrees)
+
+    # --- REPORT ---
+    print("\n" + "="*80)
+    print(f"TRUE TOPOLOGICAL ASSORTATIVITY: {dataset_name.upper()}")
+    print("(Using Global Degrees on Regime-Specific Edges)")
+    print("="*80)
+    print(f"{'Regime':<20} | {'Edges':<8} | {'Assortativity (rho)':<20} | {'Interpretation'}")
+    print("-" * 80)
+    
+    def interpret(r):
+        if np.isnan(r): return "N/A"
+        if r > 0.05: return "Assortative (Hub-Hub)"
+        if r < -0.05: return "Disassortative (Hub-Leaf)"
+        return "Neutral"
+
+    print(f"{'Clique-Dominant':<20} | {len(edges_clique):<8} | {rho_c:<20.4f} | {interpret(rho_c)}")
+    print(f"{'Hyperwalk-Dominant':<20} | {len(edges_hyper):<8} | {rho_h:<20.4f} | {interpret(rho_h)}")
+    print("="*80)
+    
+    return {"rho_clique": rho_c, "rho_hyper": rho_h}
+
+def analyze_crossover_points_summary(summary_folder: str, cfg: dict, save_path: str = None, dataset_name: str = None, base_path: str = None):
+    """
+    Collects granular structural data for every edge to plot a 'Phase Diagram'
+    of model performance (Clique vs Hyperwalk).
+    
+    Captures:
+    - Jaccard Similarity (Topology: Closed vs Open)
+    - Degree Ratio (Topology: Star vs Peer)
+    - Edge Size (Cardinality)
+    """
+    
+    # --- Configuration ---
+    if base_path is None:
+        experiment_type = cfg['experiments']['experiment_type']
+        base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        
+    full_matrix_path = os.path.join(base_path, dataset_name)
+
+    if not os.path.exists(full_matrix_path):
+        print(f"CRITICAL: Matrix path missing: {full_matrix_path}")
+        return None
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match:
+            files_by_trial[int(match.group(1))].append(fname)
+
+    # Storage
+    data_points = []
+
+    print(f"Collecting Phase Diagram data for {dataset_name}...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Scanning Edges") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Load Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(full_matrix_path, n) for n in possible_names if os.path.exists(os.path.join(full_matrix_path, n))), None)
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                W_bool = (W > 0)
+                all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            except: continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    # 1. Performance Data
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    margin = h_f1 - c_f1 # Positive = Hyperwalk wins, Negative = Clique wins
+                    
+                    winner = 'Tie'
+                    if margin > 0.05: winner = 'Hyperwalk'
+                    elif margin < -0.05: winner = 'Clique'
+                    
+                    # 2. Structure Data
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    edge_size = len(edge.get('em_nodes', [])) # Total edge size
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    if not missing_ids or not preserved_ids: continue
+
+                    # 3. Compute Metrics
+                    jaccard_scores = []
+                    for m_idx in missing_ids:
+                        for p_idx in preserved_ids:
+                            n_m = W_bool[m_idx, :]
+                            n_p = W_bool[p_idx, :]
+                            intersection = np.sum(n_m & n_p)
+                            union = np.sum(n_m | n_p)
+                            jaccard_scores.append(intersection / union if union > 0 else 0)
+                    
+                    avg_jaccard = np.mean(jaccard_scores) if jaccard_scores else 0
+                    
+                    target_deg = np.mean(all_degrees[missing_ids])
+                    context_deg = np.mean(all_degrees[preserved_ids])
+                    
+                    # Ratio > 1: Predicting Up (Leaf -> Hub)
+                    # Ratio < 1: Predicting Down (Hub -> Leaf)
+                    deg_ratio = target_deg / context_deg if context_deg > 0 else 0.0
+
+                    data_points.append({
+                        'dataset': dataset_name,
+                        'winner': winner,
+                        'margin': margin,          # Continuous variable for color gradients
+                        'edge_size': edge_size,    # As requested
+                        'jaccard': avg_jaccard,    # The "Triangle" axis
+                        'degree_ratio': deg_ratio, # The "Hierarchy" axis
+                        'target_degree': target_deg,
+                        'context_degree': context_deg
+                    })
+
+    # --- SAVE & RETURN ---
+    df = pd.DataFrame(data_points)
+    
+    if save_path:
+        df.to_csv(save_path, index=False)
+        print(f"Saved Phase Diagram data ({len(df)} edges) to: {save_path}")
+    
+    return df
+
+
+def analyze_hub_bridge_structure(summary_folder: str, cfg: dict, dataset_name: str, base_path: str = None):
+    """
+    Discriminates between 'Rich Club' (Senate) and 'Silo Bridge' (Email-EU) structures.
+    
+    Plots:
+    X-Axis: Jaccard Similarity (Topology)
+    Y-Axis: Edge Strength (log10(k_u * k_v)) -> Measure of 'Hub-ness' of the connection
+    Color: Winner
+    
+    Hypothesis:
+    - Senate: Points cluster in Top-Right (Hubs share neighbors).
+    - Email-EU: Points cluster in Top-Left (Hubs do NOT share neighbors -> Bridges).
+    """
+    
+    # --- Configuration ---
+    if base_path is None:
+        experiment_type = cfg['experiments']['experiment_type']
+        base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        
+    full_matrix_path = os.path.join(base_path, dataset_name)
+    if not os.path.exists(full_matrix_path): return None
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d)")
+    for fname in all_files:
+        match = name_pattern.search(fname)
+        if match: files_by_trial[int(match.group(1))].append(fname)
+
+    data_points = []
+    print(f"Analyzing Hub-Bridge Structure for {dataset_name}...")
+    
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    with tqdm(sorted_trials, desc="Scanning Edges") as pbar:
+        for trial_idx in pbar:
+            trial_files = files_by_trial[trial_idx]
+            
+            # Load Matrices
+            possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+            trial_dir = next((os.path.join(full_matrix_path, n) for n in possible_names if os.path.exists(os.path.join(full_matrix_path, n))), None)
+            if not trial_dir: continue
+
+            try:
+                W = np.load(os.path.join(trial_dir, "W.npy"))
+                node_map = np.load(os.path.join(trial_dir, "node_map.npy"), allow_pickle=True).item()
+                W_bool = (W > 0)
+                all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+            except: continue
+
+            for filename in trial_files:
+                try:
+                    with open(os.path.join(summary_folder, filename), 'r') as f:
+                        data = json.load(f)
+                except: continue
+
+                if 'per_edge' not in data: continue
+
+                for edge in data['per_edge']:
+                    h_f1 = float(edge.get('H_f1', 0.0))
+                    c_f1 = float(edge.get('C_f1', 0.0))
+                    
+                    winner = 'Tie'
+                    if c_f1 > h_f1 + 0.05: winner = 'Clique'
+                    elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+                    
+                    if winner == 'Tie': continue
+
+                    if 'missing' not in edge or 'preserved' not in edge: continue
+                    
+                    def get_ids(node_list):
+                        ids = []
+                        for n in node_list:
+                            tid = node_map.get(n)
+                            if tid is None: tid = node_map.get(str(n))
+                            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                            if tid is not None: ids.append(tid)
+                        return ids
+
+                    missing_ids = get_ids(edge['missing'])
+                    preserved_ids = get_ids(edge['preserved'])
+                    if not missing_ids or not preserved_ids: continue
+
+                    # Metrics
+                    jaccard_scores = []
+                    degree_products = []
+                    
+                    for m_idx in missing_ids:
+                        for p_idx in preserved_ids:
+                            # Jaccard
+                            n_m = W_bool[m_idx, :]
+                            n_p = W_bool[p_idx, :]
+                            inter = np.sum(n_m & n_p)
+                            union = np.sum(n_m | n_p)
+                            jaccard_scores.append(intersection / union if union > 0 else 0)
+                            
+                            # Edge Strength (Product of Degrees)
+                            # k_u * k_v is the standard measure for assortativity strength
+                            k_m = all_degrees[m_idx]
+                            k_p = all_degrees[p_idx]
+                            degree_products.append(k_m * k_p)
+                    
+                    avg_jaccard = np.mean(jaccard_scores) if jaccard_scores else 0
+                    max_edge_strength = np.max(degree_products) if degree_products else 0
+
+                    data_points.append({
+                        'dataset': dataset_name,
+                        'winner': winner,
+                        'jaccard': avg_jaccard,
+                        'edge_strength': max_edge_strength
+                    })
+
+    # --- PLOTTING ---
+    df = pd.DataFrame(data_points)
+    if df.empty: return df
+
+    # Transform Strength to Log Scale
+    df['log_strength'] = np.log10(df['edge_strength'].replace(0, 1))
+    
+    plt.figure(figsize=(10, 6))
+    
+    # Scatter Plot
+    sns.scatterplot(
+        data=df, 
+        x='jaccard', 
+        y='log_strength', 
+        hue='winner', 
+        style='winner',
+        palette={'Clique': '#d62728', 'Hyperwalk': '#1f77b4'},
+        alpha=0.6,
+        s=40
+    )
+    
+    # Annotations for Regimes
+    plt.title(f"Hub-Bridge Analysis: {dataset_name}\n(Why Email-EU differs from Senate)")
+    plt.xlabel("Jaccard Similarity (Shared Neighbors)")
+    plt.ylabel("Log Edge Strength (Hub-Hub Connection)")
+    
+    # Draw Quadrants
+    # Top-Left: Hubs connecting without triangles (Silo Bridge) -> Hyperwalk
+    # Top-Right: Hubs connecting with triangles (Rich Club) -> Clique
+    # Bottom-Left: Leaves connecting to Leaves/Small Hubs (Weak Bridge) -> Hyperwalk
+    
+    plt.axvline(x=0.10, color='gray', linestyle='--')
+    plt.axhline(y=df['log_strength'].mean(), color='gray', linestyle='--')
+    
+    plt.text(0.01, df['log_strength'].max()*0.9, "SILO BRIDGE\n(High Degree, Low Overlap)\nExpected: Hyperwalk", color='darkblue', fontweight='bold')
+    plt.text(0.25, df['log_strength'].max()*0.9, "RICH CLUB\n(High Degree, High Overlap)\nExpected: Clique", color='darkred', fontweight='bold')
+    
+    plt.legend(title="Winner", loc='upper right')
+    plt.grid(True, alpha=0.3)
+    
+    save_file = f"{dataset_name}_bridge_structure.png"
+    plt.savefig(save_file, dpi=300)
+    print(f"Plot saved to {save_file}")
+    
+    return df
+
+
+
+import os
+import json
+import re
+import numpy as np
+import pandas as pd
+import networkx as nx
+from scipy.stats import ttest_ind
+from collections import defaultdict
+from itertools import permutations
+from tqdm import tqdm
+def plot_regime_distributions(summary_folder: str, cfg: dict, dataset_name: str, base_path: str = None):
+    """
+    Plots the full probability distributions (KDE) of structural features
+    for 'Clique-Winning' vs 'Hyperwalk-Winning' edges.
+    
+    This resolves cases where 'Mean' values are similar but underlying structures differ.
+    """
+    
+    # --- Configuration ---
+    if base_path is None:
+        experiment_type = cfg['experiments']['experiment_type']
+        base_path = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        
+    full_matrix_path = os.path.join(base_path, dataset_name)
+    if not os.path.exists(full_matrix_path): return
+
+    files_by_trial = defaultdict(list)
+    all_files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    for fname in all_files:
+        match = re.search(r"summary_run_(\d)", fname)
+        if match: files_by_trial[int(match.group(1))].append(fname)
+
+    # 1. Load Topology for Global Degrees
+    print(f"Loading topology for {dataset_name}...")
+    trial_dirs = [d for d in os.listdir(full_matrix_path) if d.startswith("trial_")]
+    if not trial_dirs: return
+    t_path = os.path.join(full_matrix_path, sorted(trial_dirs)[0])
+    
+    W = np.load(os.path.join(t_path, "W.npy"))
+    node_map = np.load(os.path.join(t_path, "node_map.npy"), allow_pickle=True).item()
+    all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+    W_bool = (W > 0)
+
+    # 2. Collect Data
+    data_points = []
+    
+    print("Collecting distribution data...")
+    sorted_trials = sorted(files_by_trial.keys())
+    
+    # Limit to first few trials to avoid memory overload if dataset is huge
+    for trial_idx in tqdm(sorted_trials[:3], desc="Scanning Trials"): 
+        trial_files = files_by_trial[trial_idx]
+        for filename in trial_files:
+            try:
+                with open(os.path.join(summary_folder, filename), 'r') as f:
+                    data = json.load(f)
+            except: continue
+            
+            if 'per_edge' not in data: continue
+
+            for edge in data['per_edge']:
+                h_f1 = float(edge.get('H_f1', 0.0))
+                c_f1 = float(edge.get('C_f1', 0.0))
+                
+                winner = None
+                if c_f1 > h_f1 + 0.05: winner = 'Clique'
+                elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+                
+                if not winner: continue
+
+                if 'missing' not in edge or 'preserved' not in edge: continue
+                
+                # Get Node IDs
+                def get_ids(n_list):
+                    ids = []
+                    for n in n_list:
+                        tid = node_map.get(n)
+                        if tid is None: tid = node_map.get(str(n))
+                        if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                        if tid is not None: ids.append(tid)
+                    return ids
+
+                missing_ids = get_ids(edge['missing'])
+                preserved_ids = get_ids(edge['preserved'])
+                if not missing_ids or not preserved_ids: continue
+
+                # Compute Features
+                jaccard_scores = []
+                for m in missing_ids:
+                    for p in preserved_ids:
+                        n_m = W_bool[m, :]
+                        n_p = W_bool[p, :]
+                        inter = np.sum(n_m & n_p)
+                        union = np.sum(n_m | n_p)
+                        jaccard_scores.append(inter / union if union > 0 else 0)
+                
+                avg_jaccard = np.mean(jaccard_scores) if jaccard_scores else 0
+                
+                # Degrees
+                ctx_deg = np.mean([all_degrees[i] for i in preserved_ids])
+                tgt_deg = np.mean([all_degrees[i] for i in missing_ids])
+                
+                # Edge Strength (Hub-Hub metric)
+                edge_strength = ctx_deg * tgt_deg
+
+                data_points.append({
+                    'winner': winner,
+                    'jaccard': avg_jaccard,
+                    'log_ctx_deg': np.log10(ctx_deg + 1),
+                    'log_tgt_deg': np.log10(tgt_deg + 1),
+                    'log_edge_strength': np.log10(edge_strength + 1)
+                })
+
+    df = pd.DataFrame(data_points)
+    if df.empty: return
+
+    # 3. Plot Distributions (KDE)
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig.suptitle(f"Feature Distributions by Regime: {dataset_name}", fontsize=16, fontweight='bold')
+    
+    # Palette
+    pal = {'Clique': '#D62728', 'Hyperwalk': '#1F77B4'}
+    
+    # A. Jaccard Distribution
+    sns.kdeplot(data=df, x='jaccard', hue='winner', palette=pal, fill=True, alpha=0.3, ax=axes[0,0], common_norm=False)
+    axes[0,0].set_title("1. Topological Overlap (Jaccard)")
+    axes[0,0].set_xlabel("Jaccard Index")
+    
+    # B. Context Degree Distribution
+    sns.kdeplot(data=df, x='log_ctx_deg', hue='winner', palette=pal, fill=True, alpha=0.3, ax=axes[0,1], common_norm=False)
+    axes[0,1].set_title("2. Context Node Degree (Log10)")
+    axes[0,1].set_xlabel("Log10 Degree")
+    
+    # C. Target Degree Distribution
+    sns.kdeplot(data=df, x='log_tgt_deg', hue='winner', palette=pal, fill=True, alpha=0.3, ax=axes[1,0], common_norm=False)
+    axes[1,0].set_title("3. Target Node Degree (Log10)")
+    axes[1,0].set_xlabel("Log10 Degree")
+
+    # D. Edge Strength Distribution
+    sns.kdeplot(data=df, x='log_edge_strength', hue='winner', palette=pal, fill=True, alpha=0.3, ax=axes[1,1], common_norm=False)
+    axes[1,1].set_title("4. Edge Strength (Ctx * Tgt)")
+    axes[1,1].set_xlabel("Log10 (K_u * K_v)")
+    
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    
+    save_file = f"{dataset_name}_regime_distributions.png"
+    plt.savefig(save_file, dpi=300)
+    print(f"Distributions saved to {save_file}")
+    
+    plt.show()
+
+
+
+
+def analyze_hierarchical_scaling_hypergraph(cfg, dataset_name,input_dir):
+    """
+    Computes the Hierarchical Scaling Exponent (beta) using NATIVE Hypergraph Clustering.
+    Formula: C_hyper(k) ~ k^(-beta)
+    
+    Distinguishes:
+    - Rich Club (Senate): beta approx 0 (Hubs are clustered)
+    - Hierarchical/Silo (Email): beta approx 1 (Hubs are bridges)
+    """
+    print(f"\nComputing Hypergraph Hierarchical Scaling for {dataset_name}...")
+    
+    input_dir = os.path.join(input_dir, dataset_name)
+    # 1. Load the Hypergraph using your custom loader
+    # Note: We use the function argument 'dataset_name' instead of cfg to ensure loop compatibility
+    try:
+        hypergraph_data, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
+            input_dir, dataset_name, cfg
+        )
+        # Unpack based on your structure (H, R, W, mappings...)
+        H = hypergraph_data[0]  # Assuming H is the first element
+        print('H',H)
+        print(f"   -> Hypergraph loaded with {H.num_nodes} nodes and {H.num_edges} hyperedges.") 
+    except Exception as e:
+        print(f"CRITICAL ERROR: Could not load hypergraph. {e}")
+        return None
+
+
+    # 2. Compute Native Hypergraph Metrics
+    print("   -> Calculating Hypergraph Clustering Coefficient (this may take time)...")
+    
+    # XGI Clustering Coefficient
+    # This measures the overlap of hyperedges at a node, not just projected triangles
+    try:
+        clustering_dict = xgi.clustering_coefficient(H)
+    except Exception as e:
+        print(f"   -> Error in xgi.clustering_coefficient: {e}")
+        return None
+        
+    degree_dict = H.degree()
+    
+    # 3. Align Data
+    nodes = list(H.nodes)
+    data = pd.DataFrame({
+        'k': [degree_dict[n] for n in nodes],
+        'C': [clustering_dict[n] for n in nodes]
+    })
+    
+    # Filter for log-log plot (k > 1 to allow for connections, C > 0 to allow log)
+    data_clean = data[(data['k'] > 1) & (data['C'] > 0)].copy()
+    
+    if len(data_clean) < 10:
+        print("   -> Not enough data points to fit scaling law.")
+        return 0.0
+
+    # 4. Fit Power Law: log(C) = A - beta * log(k)
+    data_clean['log_k'] = np.log10(data_clean['k'])
+    data_clean['log_C'] = np.log10(data_clean['C'])
+    
+    slope, intercept, r_val, p_val, std_err = linregress(
+        data_clean['log_k'], data_clean['log_C']
+    )
+    
+    beta = -slope # beta is positive decay
+    
+    # 5. Plotting
+    plt.figure(figsize=(8, 6))
+    
+    # Scatter plot with low alpha to show density
+    sns.scatterplot(data=data_clean, x='log_k', y='log_C', alpha=0.15, color='black', s=15, edgecolor=None)
+    
+    # Plot Trendline
+    x_range = np.linspace(data_clean['log_k'].min(), data_clean['log_k'].max(), 100)
+    y_pred = intercept + slope * x_range
+    plt.plot(x_range, y_pred, color='red', lw=2.5, label=f'Scaling: $\\beta={beta:.2f}$ ($R^2={r_val**2:.2f}$)')
+    
+    plt.title(f"Hypergraph Hierarchical Scaling: {dataset_name}")
+    plt.xlabel("Log10 Hyper-Degree (k)")
+    plt.ylabel("Log10 Hypergraph Clustering C(k)")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # Add Structural Annotation
+    if beta < 0.3:
+        plt.text(0.05, 0.05, "RICH CLUB\n(Hubs Clustered)", transform=plt.gca().transAxes, 
+                 fontsize=12, color='purple', fontweight='bold')
+    elif beta > 0.6:
+        plt.text(0.05, 0.05, "HIERARCHY / SILOS\n(Hubs are Bridges)", transform=plt.gca().transAxes, 
+                 fontsize=12, color='blue', fontweight='bold')
+    
+    save_path = f"{dataset_name}_hyper_scaling.png"
+    plt.savefig(save_path, dpi=300)
+    print(f"   -> Scaling plot saved to {save_path}")
+    plt.show()
+
+    # 6. Report
+    print("\n" + "="*60)
+    print(f"HYPERGRAPH TOPOLOGY DIAGNOSIS: {dataset_name.upper()}")
+    print("="*60)
+    print(f"Scaling Exponent (beta): {beta:.4f}")
+    print(f"Correlation (R^2):       {r_val**2:.4f}")
+    print("-" * 60)
+    
+    if beta < 0.3:
+        print(">> INTERPRETATION: Rich Club / Assortative Core.")
+        print("   High-degree nodes have HIGH clustering.")
+        print("   -> Favors CLIQUE model (Triangles present at hubs).")
+    elif beta > 0.6:
+        print(">> INTERPRETATION: Hierarchical / Silo Bridges.")
+        print("   High-degree nodes have LOW clustering (Bridges).")
+        print("   -> Favors HYPERWALK model (Flow crosses holes).")
+    else:
+        print(">> INTERPRETATION: Mixed / Transition Regime.")
+    print("="*60)
+
+    return beta
+
+
+
+import glob
+import re
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+def analyze_synthetic_structural_evolution(dataset_name, results_folder_path, graph_data_folder, output_path=None):
+    """
+    Aggregates ALL edges from ALL synthetic folds/splits to plot:
+    X-Axis: Jaccard Index
+    Y-Axis: Win Rate (%)
+    
+    This visualizes the 'Phase Transition' for the synthetic dataset.
+    """
+    
+    # Correct path to graph data
+    full_graph_data_folder = os.path.join(graph_data_folder, dataset_name)
+    
+    print(f"Generating Global Jaccard Phase Diagram for {dataset_name}...")
+
+    # --- 1. DATA COLLECTION ---
+    data_points = []
+    
+    # Find all result files
+    files = glob.glob(os.path.join(results_folder_path, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    if not files:
+        print("Error: No result files found.")
+        return
+
+    # Cache for W matrices (to avoid reloading 1000 times)
+    # Key: (fold, split) -> (W, node_map)
+    topology_cache = {}
+
+    for file_path in tqdm(files, desc="Scanning Results"):
+        filename = os.path.basename(file_path)
+        match = filename_regex.search(filename)
+        if not match: continue
+
+        fold = int(match.group(1))
+        split_idx = int(match.group(2))
+        cache_key = (fold, split_idx)
+
+        # A. Load Results
+        try:
+            with open(file_path, 'r') as f:
+                res_json = json.load(f)
+        except: continue
+        
+        if 'per_edge' not in res_json: continue
+
+        # B. Load Topology (W Matrix) if not cached
+        if cache_key not in topology_cache:
+            # 1. Try Split-Specific W (Dynamic Graph)
+            w_path = os.path.join(full_graph_data_folder, f"trial_{fold:03d}", f"split_{split_idx:03d}", "W.npy")
+            
+            # 2. Try Trial-Specific W (Static Graph)
+            if not os.path.exists(w_path):
+                w_path = os.path.join(full_graph_data_folder, f"trial_{fold:03d}", "W.npy")
+            
+            # 3. Try unpadded
+            if not os.path.exists(w_path):
+                w_path = os.path.join(full_graph_data_folder, f"trial_{fold}",f"split_{split_idx}", "W.npy")
+
+            if os.path.exists(w_path):
+                try:
+                    W = np.load(w_path)
+                    W_bool = (W > 0)
+                    map_path = w_path.replace("W.npy", "node_map.npy")
+                    node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                    topology_cache[cache_key] = (W_bool, node_map)
+                except:
+                    topology_cache[cache_key] = None
+            else:
+                topology_cache[cache_key] = None
+        
+        # Retrieve from cache
+        topo_data = topology_cache[cache_key]
+        if topo_data is None: continue
+        W_bool, node_map = topo_data
+
+        # C. Process Edges
+        for edge in res_json['per_edge']:
+            # 1. Determine Winner
+            h_f1 = float(edge.get('H_f1', 0))
+            c_f1 = float(edge.get('C_f1', 0))
+            
+            winner = None
+            if c_f1 > h_f1 + 0.05: winner = 'Clique'
+            elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+            else: continue # Tie
+
+            # 2. Get Nodes
+            if 'missing' not in edge or 'preserved' not in edge: continue
+            
+            def resolve(n_list):
+                ids = []
+                for n in n_list:
+                    tid = node_map.get(n)
+                    if tid is None: tid = node_map.get(str(n))
+                    if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                    if tid is not None: ids.append(tid)
+                return ids
+
+            m_ids = resolve(edge['missing'])
+            p_ids = resolve(edge['preserved'])
+            if not m_ids or not p_ids: continue
+
+            # 3. Compute Jaccard
+            j_scores = []
+            for m in m_ids:
+                for p in p_ids:
+                    if m >= W_bool.shape[0] or p >= W_bool.shape[0]: continue
+                    inter = np.sum(W_bool[m] & W_bool[p])
+                    union = np.sum(W_bool[m] | W_bool[p])
+                    j_scores.append(inter/union if union > 0 else 0)
+            
+            avg_jaccard = np.mean(j_scores) if j_scores else 0.0
+            
+            data_points.append({
+                'winner': winner,
+                'jaccard': avg_jaccard
+            })
+
+    # --- 2. AGGREGATE & PLOT ---
+    if not data_points:
+        print("No valid edges found.")
+        return
+
+    df = pd.DataFrame(data_points)
+    
+    # Define Bins for Jaccard (0.0 to 1.0)
+    # Fine bins at low values, coarser at high values
+    bins = [0.0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.15, 0.20, 0.30, 0.50, 1.0]
+    # Create labels as midpoints for plotting
+    bin_labels = [(bins[i] + bins[i+1])/2 for i in range(len(bins)-1)]
+    # Use string labels for the CSV/Table
+    bin_str_labels = [f"{bins[i]:.2f}-{bins[i+1]:.2f}" for i in range(len(bins)-1)]
+
+    df['bin_idx'] = pd.cut(df['jaccard'], bins=bins, labels=False, include_lowest=True)
+    
+    # Calculate Win Rates per Bin
+    # 1. Count winners in each bin
+    counts = df.groupby(['bin_idx', 'winner']).size().unstack(fill_value=0)
+    # 2. Normalize to get percentages
+    win_rates = counts.div(counts.sum(axis=1), axis=0) * 100
+    
+    # Prepare Plotting Data
+    # Ensure all bins are present even if empty
+    plot_x = []
+    plot_y_clique = []
+    plot_y_hyper = []
+    
+    print("\n--- Win Rate Table ---")
+    print(f"{'Jaccard Range':<15} | {'Clique %':<10} | {'Hyperwalk %':<10} | {'Count':<8}")
+    
+    for idx, label_val in enumerate(bin_labels):
+        if idx in win_rates.index:
+            c_rate = win_rates.loc[idx].get('Clique', 0.0)
+            h_rate = win_rates.loc[idx].get('Hyperwalk', 0.0)
+            total = counts.loc[idx].sum()
+            
+            plot_x.append(label_val)
+            plot_y_clique.append(c_rate)
+            plot_y_hyper.append(h_rate)
+            
+            print(f"{bin_str_labels[idx]:<15} | {c_rate:<10.1f} | {h_rate:<10.1f} | {total:<8}")
+
+    # --- PLOT ---
+    plt.figure(figsize=(8, 6))
+    
+    # Plot curves with markers
+    plt.plot(plot_x, plot_y_clique, 's--', color='red', label='Clique Baseline', markersize=8, linewidth=2)
+    plt.plot(plot_x, plot_y_hyper, 'o-', color='blue', label='Hyperwalk', markersize=8, linewidth=2)
+    
+    plt.title(f"Synthetic Phase Transition: Win Rate vs. Jaccard\n({dataset_name})", fontsize=14, fontweight='bold')
+    plt.xlabel("Jaccard Similarity (Topology)", fontsize=12)
+    plt.ylabel("Win Rate (%)", fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.legend(fontsize=11)
+    plt.ylim(-5, 105)
+    plt.xlim(0, 0.4) # Focus on the transition zone (usually < 0.4)
+    
+    if output_path:
+        if not os.path.exists(output_path): os.makedirs(output_path)
+        save_file = os.path.join(output_path, f"{dataset_name}_jaccard_phase.png")
+        plt.savefig(save_file, dpi=300)
+        print(f"\nPlot saved to: {save_file}")
+    
+    plt.show()
+
+def analyze_synthetic_global_topology(dataset_name, graph_data_folder):
+    """
+    Computes Global Topological Signatures for synthetic hypergraphs:
+    1. Sparsity Ratio (<k>/N)
+    2. Assortativity (using xgi.degree_assortativity(kind='uniform'))
+    
+    Verifies if the dataset matches the 'Email-EU Regime' (Sparse + Assortative).
+    """
+    
+    # Correct path construction
+    full_graph_data_folder = os.path.join(graph_data_folder, dataset_name)
+    print(f"Analyzing Global Topology for {dataset_name}...")
+    
+    # Find W matrices (Incidence Matrices)
+    w_files = glob.glob(os.path.join(full_graph_data_folder, "**", "W.npy"), recursive=True)
+    
+    if not w_files:
+        print("Error: No W.npy files found.")
+        return
+
+    # Sample to save time if > 50 trials
+    if len(w_files) > 50:
+        np.random.seed(42)
+        w_files = np.random.choice(w_files, 50, replace=False)
+        
+    stats = []
+
+    for w_path in tqdm(w_files, desc="Computing Topology"):
+        try:
+            # 1. Load Matrix (Incidence: Nodes x Hyperedges)
+            W = np.load(w_path)
+            
+            # 2. Construct Hypergraph
+            # XGI assumes rows=nodes, cols=edges for incidence matrices
+            H = xgi.Hypergraph(W)
+            
+            N = H.num_nodes
+            if N == 0: continue
+            
+            # 3. Sparsity Ratio (<k> / N)
+            # H.nodes.degree returns a Dict-like object of degrees
+            degrees = np.array(list(H.nodes.degree.asdict().values()))
+            avg_k = np.mean(degrees)
+            sparsity_ratio = avg_k / N
+            
+            # 4. Assortativity (Uniform)
+            # This measures correlation of degrees for nodes connected by hyperedges
+            try:
+                rho = xgi.degree_assortativity(H, kind="uniform")
+            except:
+                rho = np.nan
+
+            stats.append({
+                'N': N,
+                'Avg Degree': avg_k,
+                'Sparsity Ratio': sparsity_ratio,
+                'Assortativity': rho
+            })
+            
+        except Exception as e:
+            # print(f"Warning: Failed on {w_path}: {e}")
+            continue
+
+    # --- AGGREGATE & REPORT ---
+    if not stats:
+        print("No valid statistics computed.")
+        return
+
+    df = pd.DataFrame(stats)
+    mean_stats = df.mean()
+    std_stats = df.std()
+    
+    print("\n" + "="*65)
+    print(f"SYNTHETIC TOPOLOGY DIAGNOSIS: {dataset_name}")
+    print("="*65)
+    
+    print(f"{'Metric':<25} | {'Mean':<10} | {'Std':<10} | {'Email-EU Ref'}")
+    print("-" * 65)
+    
+    print(f"{'Nodes (N)':<25} | {int(mean_stats['N']):<10} | {std_stats['N']:<10.1f} | ~1000")
+    print(f"{'Avg Degree <k>':<25} | {mean_stats['Avg Degree']:<10.2f} | {std_stats['Avg Degree']:<10.2f} | ~90")
+    print(f"{'Sparsity (<k>/N)':<25} | {mean_stats['Sparsity Ratio']:<10.4f} | {std_stats['Sparsity Ratio']:<10.4f} | ~0.09 (Sparse)")
+    print(f"{'Assortativity (Rho)':<25} | {mean_stats['Assortativity']:<10.4f} | {std_stats['Assortativity']:<10.4f} | ~0.13 (Assort.)")
+    print("-" * 65)
+    
+    # Diagnosis Logic
+    is_sparse = mean_stats['Sparsity Ratio'] < 0.20
+    is_assortative = mean_stats['Assortativity'] > 0.02
+    
+    print("\nCONCLUSION:")
+    if is_sparse and is_assortative:
+        print(">> MATCH CONFIRMED: Dataset is SPARSE and ASSORTATIVE.")
+        print("   This exactly replicates the 'Email-EU' structural regime.")
+        print("   -> Explains why Hyperwalk dominates (Silo Bridge Logic).")
+    elif not is_sparse:
+        print(">> MISMATCH: Dataset is too DENSE (Saturated).")
+        print("   Likely resembles 'Senate-Bills' (Global Gravity / Noise).")
+    elif not is_assortative:
+        print(">> MISMATCH: Dataset is DISASSORTATIVE (Star-like).")
+        print("   Likely resembles 'US Cables' (Preferential Attachment).")
+        
+    print("="*65)
+
+
+
+import os
+import glob
+import re
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+
+def analyze_synthetic_2d_regimes(cfg, dataset_name, results_folder_path, graph_data_folder, output_path=None):
+    """
+    Analyzes the 2D Phase Space and VERIFIES the topology of every generated graph.
+    
+    Outputs:
+      1. A table showing the ACTUAL Mean Density and Assortativity for each regime.
+      2. The Win Rate vs. Jaccard plots for the 4 regimes.
+    """
+    
+    # --- 1. SETUP & GRID RECONSTRUCTION ---
+    full_graph_data_folder = os.path.join(graph_data_folder, dataset_name)
+    print(f"Analyzing 2D Regimes for: {dataset_name}")
+    
+    # Get Config / Grid Parameters
+    try:
+        net_cfg = cfg.get("networks", {}).get(dataset_name, cfg.get(dataset_name, {}))
+        
+        rho_range = net_cfg.get("rho_range", [-0.9, 0.9])
+        nb_rho = net_cfg.get("nb_rho_values", 10)
+        rholist = np.linspace(rho_range[0], rho_range[1], num=nb_rho)
+        
+        ratio_range = net_cfg.get("density_ratio_range", [0.1, 3.0])
+        nb_ratio = net_cfg.get("nb_ratio_values", 10)
+        ratiolist = np.linspace(ratio_range[0], ratio_range[1], num=nb_ratio)
+        
+        print(f"Grid Target: {nb_rho} Rho x {nb_ratio} Ratio = {nb_rho * nb_ratio} Splits")
+    except Exception as e:
+        print(f"Config Error: {e}")
+        return
+
+    # --- 2. DATA COLLECTION & METRIC CALCULATION ---
+    data_points = []
+    
+    files = glob.glob(os.path.join(results_folder_path, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    # Storage for topological stats per regime
+    # Key: Regime -> List of (Density, Assortativity)
+    regime_stats = {
+        'Assortative-Sparse': [], 'Assortative-Dense': [],
+        'Disassortative-Sparse': [], 'Disassortative-Dense': []
+    }
+    
+    # Cache to avoid re-calculating expensive XGI metrics for the same split
+    # Key: (fold, split_idx) -> (W_bool, node_map, metrics_dict)
+    topology_cache = {}
+
+    print(f"Processing {len(files)} files...")
+
+    for file_path in tqdm(files, desc="Analyzing Graphs"):
+        match = filename_regex.search(os.path.basename(file_path))
+        if not match: continue
+
+        fold = int(match.group(1))
+        split_idx = int(match.group(2))
+        
+        # A. Map Split -> Target Parameters
+        if split_idx >= len(rholist) * len(ratiolist): continue
+        
+        rho_idx = split_idx // nb_ratio
+        ratio_idx = split_idx % nb_ratio
+        
+        target_rho = rholist[rho_idx]
+        target_ratio = ratiolist[ratio_idx]
+        
+        # B. Define Regime (Based on Targets)
+        struct_label = "Assortative" if target_rho >= 0 else "Disassortative"
+        dens_label = "Dense" if target_ratio >= 1.0 else "Sparse"
+        regime = f"{struct_label}-{dens_label}"
+
+        # C. Load Topology & Calculate Metrics
+        cache_key = (fold, split_idx)
+        
+        if cache_key not in topology_cache:
+            # 1. Locate W Matrix
+            w_paths = [
+                os.path.join(full_graph_data_folder, f"trial_{fold:03d}", f"split_{split_idx}W.npy"),
+                os.path.join(full_graph_data_folder, f"trial_{fold}", f"split_{split_idx}W.npy"),
+                os.path.join(full_graph_data_folder, f"split_{split_idx}W.npy")
+            ]
+            
+            W_bool, node_map, metrics = None, None, None
+            
+            for p in w_paths:
+                if os.path.exists(p):
+                    try:
+                        # Load Incidence Matrix
+                        W = np.load(p)
+                        W_bool = (W > 0)
+                        
+                        # --- TOPOLOGY METRICS ---
+                        # 1. Density (<k>/N)
+                        N = W.shape[0]
+                        degrees = np.sum(W_bool, axis=1) # Row sum = Node Degree
+                        avg_k = np.mean(degrees)
+                        actual_density = avg_k / N if N > 0 else 0
+                        
+                        # 2. Assortativity (Using XGI)
+                        try:
+                            # Create Hypergraph from Incidence Matrix
+                            H_temp = xgi.Hypergraph(W)
+                            # Calculate uniform assortativity (Higher-order correlation)
+                            actual_assort = xgi.degree_assortativity(H_temp, kind="uniform")
+                            if np.isnan(actual_assort): actual_assort = 0.0
+                        except:
+                            actual_assort = 0.0 # Fallback
+                            
+                        metrics = {'density': actual_density, 'assortativity': actual_assort}
+                        
+                        # Load Map
+                        map_p = p.replace("W.npy", "node_map.npy")
+                        if not os.path.exists(map_p):
+                            map_p = os.path.join(os.path.dirname(p), f"split_{split_idx}node_map.npy")
+                            
+                        if os.path.exists(map_p):
+                            node_map = np.load(map_p, allow_pickle=True).item()
+                        else:
+                            node_map = {str(i): i for i in range(N)}
+                        break
+                    except Exception as e:
+                        # print(f"Error reading graph {p}: {e}")
+                        continue
+            
+            topology_cache[cache_key] = (W_bool, node_map, metrics)
+        
+        topo_data = topology_cache[cache_key]
+        if topo_data is None or topo_data[0] is None: continue
+        
+        W_bool, node_map, metrics = topo_data
+        
+        # D. Store Graph Metrics for Regime Summary
+        # We store once per unique graph (fold/split combination)
+        # Using a set check in the outer scope or simply appending and averaging later
+        # Here we append; calculating mean later will be weighted by number of edges processed if we aren't careful.
+        # Better: Store unique values in a separate dict to avoid duplicates.
+        # But for the print table, duplicates (same split processed twice for different edges? No, 1 file = 1 split) are fine.
+        
+        regime_stats[regime].append(metrics)
+
+        # E. Process Edges (Win Rate)
+        try:
+            with open(file_path, 'r') as f:
+                res_json = json.load(f)
+        except: continue
+        
+        if 'per_edge' not in res_json: continue
+
+        for edge in res_json['per_edge']:
+            h_f1 = float(edge.get('H_f1', 0))
+            c_f1 = float(edge.get('C_f1', 0))
+            
+            if c_f1 > h_f1 + 0.05: winner = 'Clique'
+            elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+            else: continue 
+
+            # Resolve Nodes
+            def resolve(n_list):
+                ids = []
+                for n in n_list:
+                    tid = node_map.get(n)
+                    if tid is None: tid = node_map.get(str(n))
+                    if tid is None and str(n).isdigit(): tid = node_map.get(int(n))
+                    if tid is not None: ids.append(tid)
+                return ids
+
+            m_ids = resolve(edge.get('missing', []))
+            p_ids = resolve(edge.get('preserved', []))
+            if not m_ids or not p_ids: continue
+
+            # Calc Jaccard
+            j_scores = []
+            for m in m_ids:
+                for p in p_ids:
+                    if m >= W_bool.shape[0] or p >= W_bool.shape[0]: continue
+                    inter = np.sum(W_bool[m] & W_bool[p])
+                    union = np.sum(W_bool[m] | W_bool[p])
+                    j_scores.append(inter/union if union > 0 else 0)
+            avg_jaccard = np.mean(j_scores) if j_scores else 0.0
+            
+            data_points.append({
+                'regime': regime,
+                'winner': winner,
+                'jaccard': avg_jaccard
+            })
+
+    # --- 3. PRINT TOPOLOGY VERIFICATION TABLE ---
+    print("\n" + "="*80)
+    print("TOPOLOGY VERIFICATION: Actual Metrics per Regime")
+    print("="*80)
+    print(f"{'Regime':<25} | {'Count':<6} | {'Avg Density (<k>/N)':<20} | {'Avg Assortativity':<20}")
+    print("-" * 80)
+    
+    for reg in ['Disassortative-Sparse', 'Disassortative-Dense', 'Assortative-Sparse', 'Assortative-Dense']:
+        stats = regime_stats[reg]
+        if not stats:
+            print(f"{reg:<25} | {'0':<6} | {'N/A':<20} | {'N/A':<20}")
+            continue
+            
+        # Calculate means
+        densities = [s['density'] for s in stats]
+        assorts = [s['assortativity'] for s in stats]
+        
+        avg_dens = np.mean(densities)
+        avg_assort = np.mean(assorts)
+        count = len(stats)
+        
+        # Validations
+        dens_check = "✅" if ("Sparse" in reg and avg_dens < 1.0) or ("Dense" in reg and avg_dens >= 1.0) else "⚠️"
+        assort_check = "✅" if ("Dis" in reg and avg_assort < 0) or ("Assortative" in reg and "Dis" not in reg and avg_assort > 0) else "⚠️"
+        
+        print(f"{reg:<25} | {count:<6} | {avg_dens:<6.3f} {dens_check:<13} | {avg_assort:<6.3f} {assort_check:<13}")
+    print("="*80 + "\n")
+
+    # --- 4. PLOT PHASE TRANSITIONS ---
+    if not data_points:
+        print("No valid edge data found.")
+        return
+
+    df = pd.DataFrame(data_points)
+    bins = [0.0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0]
+    bin_centers = [(bins[i] + bins[i+1])/2 for i in range(len(bins)-1)]
+    df['j_bin'] = pd.cut(df['jaccard'], bins=bins, labels=bin_centers, include_lowest=True)
+    
+    summary = df.groupby(['regime', 'j_bin'])['winner'].value_counts(normalize=True).unstack(fill_value=0) * 100
+    summary = summary.reset_index()
+    
+    regimes_order = [
+        'Disassortative-Sparse', 'Assortative-Sparse',
+        'Disassortative-Dense', 'Assortative-Dense'
+    ]
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10), sharex=True, sharey=True)
+    axes = axes.flatten()
+    
+    for i, target_regime in enumerate(regimes_order):
+        ax = axes[i]
+        subset = summary[summary['regime'] == target_regime]
+        
+        ax.set_title(target_regime, fontweight='bold', fontsize=12)
+        ax.grid(True, linestyle=':', alpha=0.6)
+        ax.set_ylim(-5, 105)
+        ax.set_xlim(0, 0.5)
+        
+        if subset.empty:
+            ax.text(0.25, 50, "No Data", ha='center', color='gray')
+            continue
+            
+        if 'Clique' in subset.columns:
+            ax.plot(subset['j_bin'], subset['Clique'], 's--', color='#d62728', label='Clique (Gravity)', linewidth=2)
+        if 'Hyperwalk' in subset.columns:
+            ax.plot(subset['j_bin'], subset['Hyperwalk'], 'o-', color='#1f77b4', label='Hyperwalk (Flow)', linewidth=2)
+    
+    axes[0].legend(loc='lower right', fontsize=10)
+    fig.text(0.5, 0.04, 'Jaccard Similarity', ha='center', fontsize=14)
+    fig.text(0.04, 0.5, 'Win Rate (%)', va='center', rotation='vertical', fontsize=14)
+    plt.tight_layout(rect=[0.05, 0.05, 1, 1])
+    
+    if output_path:
+        if not os.path.exists(output_path): os.makedirs(output_path)
+        plt.savefig(os.path.join(output_path, f"{dataset_name}_verified_regimes.png"), dpi=300)
+        
+    plt.show()
+
+
+import os
+import glob
+import re
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+import xgi
+
+def compare_synthetic_vs_real(cfg, dataset_name, results_folder_path, graph_data_folder, real_results_folder, output_path=None):
+    """
+    Compares the Synthetic 2D Grid against 3 Real-World Baselines.
+    
+    1. Reconstructs the 10x10 Synthetic Grid.
+    2. Groups Synthetic Data into 4 Regimes.
+    3. Overlays Real-World Curves on their matching Regime.
+    """
+    
+    # --- 1. CONFIGURATION ---
+    print(f"--- Starting Comparison: {dataset_name} vs Reality ---")
+    
+    # Grid Parameters (Default to 10x10 if missing)
+    net_cfg = cfg.get("networks", {}).get(dataset_name, {})
+    
+    rho_range = net_cfg.get("rho_range", [-0.9, 0.9])
+    nb_rho = net_cfg.get("nb_rho_values", 10)
+    rholist = np.linspace(rho_range[0], rho_range[1], num=nb_rho)
+    
+    ratio_range = net_cfg.get("density_ratio_range", [0.1, 3.0])
+    nb_ratio = net_cfg.get("nb_ratio_values", 10)
+    ratiolist = np.linspace(ratio_range[0], ratio_range[1], num=nb_ratio)
+    
+    print(f"Synthetic Grid: {nb_rho} Rho x {nb_ratio} Ratio ({nb_rho * nb_ratio} splits)")
+
+    # --- 2. LOAD SYNTHETIC DATA ---
+    print("Loading Synthetic Results...")
+    syn_data = []
+    
+    files = glob.glob(os.path.join(results_folder_path, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    # Cache for topology (W matrices) to speed up Jaccard calc
+    topology_cache = {}
+
+    for file_path in tqdm(files, desc="Processing Synthetic"):
+        match = filename_regex.search(os.path.basename(file_path))
+        if not match: continue
+        
+        fold, split_idx = int(match.group(1)), int(match.group(2))
+        
+        # A. Map Split -> Parameters
+        if split_idx >= len(rholist) * len(ratiolist): continue
+        
+        rho_idx = split_idx // nb_ratio
+        ratio_idx = split_idx % nb_ratio
+        
+        # B. Define Regime
+        # Rho > 0 = Assortative, Ratio > 1.0 = Dense
+        curr_rho = rholist[rho_idx]
+        curr_ratio = ratiolist[ratio_idx]
+        
+        s_lbl = "Assortative" if curr_rho >= 0 else "Disassortative"
+        d_lbl = "Dense" if curr_ratio >= 1.0 else "Sparse"
+        regime = f"{s_lbl}-{d_lbl}"
+
+        # C. Load Topology (W) for Jaccard
+        cache_key = (fold, split_idx)
+        if cache_key not in topology_cache:
+            # Try multiple path formats
+            paths = [
+                os.path.join(graph_data_folder, dataset_name, f"trial_{fold:03d}", f"split_{split_idx}W.npy"),
+                os.path.join(graph_data_folder, dataset_name, f"split_{split_idx}W.npy")
+            ]
+            W_bool, node_map = None, None
+            for p in paths:
+                if os.path.exists(p):
+                    try:
+                        W = np.load(p)
+                        W_bool = (W > 0)
+                        # Try map
+                        mp = p.replace("W.npy", "node_map.npy")
+                        if not os.path.exists(mp): mp = os.path.join(os.path.dirname(p), f"split_{split_idx}node_map.npy")
+                        node_map = np.load(mp, allow_pickle=True).item() if os.path.exists(mp) else {str(i):i for i in range(W.shape[0])}
+                        break
+                    except: continue
+            topology_cache[cache_key] = (W_bool, node_map)
+        
+        W_bool, node_map = topology_cache[cache_key]
+        
+        # D. Process Edges
+        try:
+            with open(file_path, 'r') as f: res = json.load(f)
+        except: continue
+        
+        for edge in res.get('per_edge', []):
+            h, c = float(edge.get('H_f1', 0)), float(edge.get('C_f1', 0))
+            if c > h + 0.05: winner = 'Clique'
+            elif h > c + 0.05: winner = 'Hyperwalk'
+            else: continue
+            
+            # Jaccard Calculation
+            jac = edge.get('jaccard') # Use pre-calc if available
+            if jac is None and W_bool is not None:
+                # Calc manually
+                try:
+                    def get_id(x): return node_map.get(x) or node_map.get(str(x)) or (node_map.get(int(x)) if str(x).isdigit() else None)
+                    m_ids = [get_id(x) for x in edge.get('missing', []) if get_id(x) is not None]
+                    p_ids = [get_id(x) for x in edge.get('preserved', []) if get_id(x) is not None]
+                    
+                    scores = []
+                    for m in m_ids:
+                        for p in p_ids:
+                            if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                                inter = np.sum(W_bool[m] & W_bool[p])
+                                union = np.sum(W_bool[m] | W_bool[p])
+                                scores.append(inter/union if union > 0 else 0)
+                    jac = np.mean(scores) if scores else 0
+                except: jac = 0
+            
+            if jac is not None:
+                syn_data.append({'regime': regime, 'winner': winner, 'jaccard': jac})
+
+    # --- 3. LOAD REAL DATA ---
+    print("Loading Real-World Baselines...")
+    
+    # Define Matches: (Real Name, Synthetic Regime, Display Label, Color)
+    matches = [
+        ('email-eu', 'Assortative-Sparse', 'Email-EU (Silos)', '#2ca02c'),
+        ('us-cables', 'Disassortative-Dense', 'US Cables (Stars)', '#ff7f0e'),
+        ('senate-bills', 'Assortative-Dense', 'Senate (Rich Club)', '#9467bd')
+    ]
+    
+    real_curves = {}
+    
+    for real_name, _, _, _ in matches:
+        # Search for files
+        r_files = glob.glob(os.path.join(real_results_folder, real_name, "**", "*.json"), recursive=True)
+        if not r_files: r_files = glob.glob(os.path.join(real_results_folder, f"*{real_name}*.json"))
+        
+        edges = []
+        # We need W for Jaccard if not in JSON
+        w_path = os.path.join(graph_data_folder, real_name, "W.npy")
+        W_real = (np.load(w_path) > 0) if os.path.exists(w_path) else None
+        
+        for rf in r_files:
+            try:
+                with open(rf, 'r') as f: r_json = json.load(f)
+            except: continue
+            
+            for edge in r_json.get('per_edge', []):
+                h, c = float(edge.get('H_f1', 0)), float(edge.get('C_f1', 0))
+                if c > h + 0.05: winner = 'Clique'
+                elif h > c + 0.05: winner = 'Hyperwalk'
+                else: continue
+                
+                # Jaccard (Reuse same logic or assume pre-calc)
+                jac = edge.get('jaccard')
+                if jac is None and W_real is not None:
+                    # Simplified assumption: Indices match 0..N
+                    try:
+                        m, p = int(edge['missing'][0]), int(edge['preserved'][0])
+                        inter = np.sum(W_real[m] & W_real[p])
+                        union = np.sum(W_real[m] | W_real[p])
+                        jac = inter/union if union > 0 else 0
+                    except: jac = 0
+                
+                if jac is not None: edges.append({'winner': winner, 'jaccard': jac})
+        
+        if edges:
+            df = pd.DataFrame(edges)
+            # Binning
+            bins = [0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0]
+            df['bin'] = pd.cut(df['jaccard'], bins=bins, labels=[(bins[i]+bins[i+1])/2 for i in range(len(bins)-1)])
+            curve = df.groupby('bin')['winner'].value_counts(normalize=True).unstack(fill_value=0) * 100
+            real_curves[real_name] = curve.get('Hyperwalk', pd.Series(0, index=curve.index))
+
+    # --- 4. PLOTTING ---
+    print("Generating Comparison Plot...")
+    syn_df = pd.DataFrame(syn_data)
+    
+    # Bin Synthetic
+    bins = [0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0]
+    syn_df['bin'] = pd.cut(syn_df['jaccard'], bins=bins, labels=[(bins[i]+bins[i+1])/2 for i in range(len(bins)-1)])
+    
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5), sharey=True)
+    
+    for i, (real_name, syn_regime, label, color) in enumerate(matches):
+        ax = axes[i]
+        
+        # A. Plot Real Curve (Solid)
+        if real_name in real_curves:
+            ax.plot(real_curves[real_name].index, real_curves[real_name], 
+                    color=color, label=label, linewidth=3, marker='s', markersize=7)
+        else:
+            ax.text(0.5, 0.5, "Real Data Missing", ha='center', transform=ax.transAxes)
+
+        # B. Plot Synthetic Curve (Dashed Black)
+        sub = syn_df[syn_df['regime'] == syn_regime]
+        if not sub.empty:
+            s_curve = sub.groupby('bin')['winner'].value_counts(normalize=True).unstack(fill_value=0) * 100
+            if 'Hyperwalk' in s_curve.columns:
+                ax.plot(s_curve.index, s_curve['Hyperwalk'], 
+                        color='black', linestyle='--', label=f'Sim: {syn_regime}', 
+                        linewidth=2, marker='o', markersize=5, alpha=0.8)
+        
+        ax.set_title(f"{label}\n(Target: {syn_regime})", fontweight='bold', fontsize=11)
+        ax.set_ylim(0, 105)
+        ax.set_xlim(0, 0.6)
+        ax.grid(True, linestyle=':', alpha=0.6)
+        ax.legend(fontsize=9, loc='best')
+        ax.set_xlabel("Jaccard Similarity", fontsize=11)
+
+    axes[0].set_ylabel("Hyperwalk Win Rate (%)", fontsize=12)
+    plt.tight_layout()
+    
+    if output_path:
+        out_f = os.path.join(output_path, "Real_vs_Synthetic_Comparison.png")
+        plt.savefig(out_f, dpi=300)
+        print(f"Plot saved to: {out_f}")
+        
+    plt.show()
+
+
+import os
+import glob
+import re
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+
+def analyze_synthetic_structural_evolution_per_split(dataset_name, results_folder_path, graph_data_folder, output_path=None):
+    """
+    Generates a SEPARATE plot for each split to visualize the evolution of the 
+    Phase Transition curve across the synthetic parameter sweep.
+    
+    Output: One PNG image per split (e.g., 'Phase_Split_0.png', 'Phase_Split_1.png'...)
+    """
+    
+    full_graph_data_folder = os.path.join(graph_data_folder, dataset_name)
+    if output_path and not os.path.exists(output_path):
+        os.makedirs(output_path)
+    
+    print(f"Generating Per-Split Phase Diagrams for {dataset_name}...")
+
+    # Find all result files
+    files = glob.glob(os.path.join(results_folder_path, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    if not files:
+        print("Error: No result files found.")
+        return
+
+    # Sort files to process in order (Split 0, Split 1...)
+    # We use a tuple sort key: (split_idx, fold_idx)
+    def file_sort_key(f):
+        m = filename_regex.search(os.path.basename(f))
+        return (int(m.group(2)), int(m.group(1))) if m else (0, 0)
+    
+    files.sort(key=file_sort_key)
+
+    # Cache for W matrices
+    topology_cache = {}
+
+    for file_path in tqdm(files, desc="Processing Splits"):
+        print('file_path', file_path)
+        if 'inf' not in file_path.lower(): 
+            continue
+        print(f"Processing file: {file_path}")
+        filename = os.path.basename(file_path)
+        match = filename_regex.search(filename)
+        if not match: continue
+
+        fold = int(match.group(1))
+        split_idx = int(match.group(2))
+        
+        # --- 1. DATA COLLECTION FOR THIS SPLIT ---
+        data_points = []
+        
+        try:
+            with open(file_path, 'r') as f:
+                res_json = json.load(f)
+        except:
+            print(f"Skipping corrupt file: {filename}")
+            continue
+        
+        if 'per_edge' not in res_json: continue
+
+        # --- 2. LOAD TOPOLOGY (W) ---
+        cache_key = (fold, split_idx)
+        if cache_key not in topology_cache:
+            # 1. Try Split-Specific W (Dynamic Graph)
+            w_path = os.path.join(full_graph_data_folder, f"trial_00{fold:03d}", f"split_{split_idx:03d}" + "W.npy")
+            # 2. Try simple format
+            if not os.path.exists(w_path):
+                 w_path = os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}" + "W.npy")
+            # 3. Try Trial-Specific W (Static Graph)
+            if not os.path.exists(w_path):
+                print('path', w_path)
+                print(f"Warning: Missing W matrix for Trial {fold}, Split {split_idx}. Skipping.")
+
+            if os.path.exists(w_path):
+                try:
+                    W = np.load(w_path)
+                    W_bool = (W > 0)
+                    map_path = w_path.replace("W.npy", "node_map.npy")
+                    node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                    topology_cache[cache_key] = (W_bool, node_map)
+                except:
+                    topology_cache[cache_key] = None
+            else:
+                topology_cache[cache_key] = None
+        
+        topo_data = topology_cache[cache_key]
+        if topo_data is None: 
+            print(f"Warning: Missing topology for Trial {fold}, Split {split_idx}. Skipping.")
+            # If we can't load W, we can't calc Jaccard, skip this split
+            continue
+            
+        W_bool, node_map = topo_data
+
+        # --- 3. PROCESS EDGES ---
+        for edge in res_json['per_edge']:
+            h_f1 = float(edge.get('H_f1', 0))
+            c_f1 = float(edge.get('C_f1', 0))
+            
+            winner = None
+            if c_f1 > h_f1 + 0.05: winner = 'Clique'
+            elif h_f1 > c_f1 + 0.05: winner = 'Hyperwalk'
+            else: continue # Tie
+
+            # Resolve Nodes
+            if 'missing' not in edge or 'preserved' not in edge: continue
+            
+            def resolve(n_list):
+                ids = []
+                for n in n_list:
+                    tid = node_map.get(n)
+                    if tid is None: tid = node_map.get(str(n))
+                    if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                    if tid is not None: ids.append(tid)
+                return ids
+
+            m_ids = resolve(edge['missing'])
+            p_ids = resolve(edge['preserved'])
+            if not m_ids or not p_ids: continue
+
+            # Calc Jaccard
+            j_scores = []
+            for m in m_ids:
+                for p in p_ids:
+                    if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                        inter = np.sum(W_bool[m] & W_bool[p])
+                        union = np.sum(W_bool[m] | W_bool[p])
+                        j_scores.append(inter/union if union > 0 else 0)
+            
+            if j_scores:
+                data_points.append({'winner': winner, 'jaccard': np.mean(j_scores)})
+
+
+        # --- 4. PLOT FOR THIS SPLIT ---
+        if not data_points: continue
+
+        df = pd.DataFrame(data_points)
+        
+        # High granularity bins (step size 0.01)
+        bins = np.arange(0.0, 1.02, 0.01)
+        bin_labels = [(bins[i] + bins[i+1])/2 for i in range(len(bins)-1)]
+        
+        df['bin_idx'] = pd.cut(df['jaccard'], bins=bins, labels=False, include_lowest=True)
+        counts = df.groupby(['bin_idx', 'winner']).size().unstack(fill_value=0)
+        
+        win_rates = counts.div(counts.sum(axis=1), axis=0) * 100
+        
+        plot_x, plot_y_clique, plot_y_hyper, plot_sizes = [], [], [], []
+        
+        for idx, label_val in enumerate(bin_labels):
+            if idx in win_rates.index:
+                total_in_bin = counts.loc[idx].sum()
+                plot_x.append(label_val)
+                plot_y_clique.append(win_rates.loc[idx].get('Clique', 0.0))
+                plot_y_hyper.append(win_rates.loc[idx].get('Hyperwalk', 0.0))
+                # Optional: make dots bigger if there are more samples in that bin
+                plot_sizes.append(min(100, total_in_bin * 5)) 
+
+        if not plot_x: continue
+
+        plt.figure(figsize=(8, 5))
+        
+        # Using scatter instead of plot to see individual points
+        # s=20 sets a constant small dot size, or use s=plot_sizes for weighted dots
+        plt.scatter(plot_x, plot_y_clique, color='red', label='Clique', alpha=0.6, s=25, marker='s')
+        plt.scatter(plot_x, plot_y_hyper, color='blue', label='Hyperwalk', alpha=0.6, s=25, marker='o')
+        
+        plt.title(f"Split {split_idx} (Trial {fold})\nWin Rate Points per Jaccard Bin", fontsize=12, fontweight='bold')
+        plt.xlabel("Jaccard Similarity", fontsize=10)
+        plt.ylabel("Win Rate (%)", fontsize=10)
+        plt.grid(True, linestyle=':', alpha=0.4)
+        plt.legend()
+        plt.ylim(-5, 105)
+        plt.xlim(0, 1.0) 
+        
+        if output_path:
+            out_file = os.path.join(output_path, f"Phase_Dots_Trial{fold}_Split{split_idx}.png")
+            plt.savefig(out_file, dpi=150)
+            plt.close() 
+        else:
+            plt.show()
+
+    print(f"\nAll dot plots generated in: {output_path}")
+    
+
+import os
+import re
+import glob
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+
+def plot_jaccard_distribution_evolution(dataset_name, graph_data_folder, output_path=None):
+    """
+    Directly scans the graph folder to extract Jaccard distributions per split.
+    Path logic: trial_00X / split_YW.npy
+    """
+    full_graph_data_folder = os.path.join(graph_data_folder, dataset_name)
+    
+    if not os.path.exists(full_graph_data_folder):
+        print(f"Error: Path not found: {full_graph_data_folder}")
+        return
+
+    # Store Jaccard values grouped by split_idx
+    split_jaccards = {}
+    
+    # 1. Find all trial directories
+    trial_dirs = sorted([d for d in os.listdir(full_graph_data_folder) 
+                        if os.path.isdir(os.path.join(full_graph_data_folder, d)) and d.startswith('trial_')])
+
+    for trial_dir in tqdm(trial_dirs, desc="Processing Trials"):
+        trial_path = os.path.join(full_graph_data_folder, trial_dir)
+        
+        # 2. Find all split W matrices in this trial
+        # We look for files matching split_*W.npy
+        w_files = glob.glob(os.path.join(trial_path, "split_*W.npy"))
+        
+        for w_path in w_files:
+            # Extract split_idx using regex from the filename (e.g., split_1W.npy -> 1)
+            filename = os.path.basename(w_path)
+            match = re.search(r'split_(\d+)W\.npy', filename)
+            if not match: 
+                print(f"Warning: Could not parse split index from filename: {filename}")
+                continue
+            
+            split_idx = int(match.group(1))
+            
+            try:
+                # Load and binarize the adjacency matrix
+                W = np.load(w_path)
+                W_bool = (W > 0)
+                
+                # Find all active edges (node pairs)
+                rows, cols = np.where(W > 0)
+                
+                # Sample node pairs if the graph is very large to keep calculation fast
+                if len(rows) > 5000:
+                    idx = np.random.choice(len(rows), 5000, replace=False)
+                    rows, cols = rows[idx], cols[idx]
+
+                current_j_values = []
+                for i, j in zip(rows, cols):
+                    if i >= j:
+                        print("Skipping redundant pair or self-loop")
+                        continue # Avoid self-loops and double counting
+                    
+                    # Compute Jaccard: Intersection over Union of neighbors
+                    inter = np.sum(W_bool[i] & W_bool[j])
+                    union = np.sum(W_bool[i] | W_bool[j])
+                    
+                    if union > 0:
+                        current_j_values.append(inter / union)
+                
+                # Aggregate results by split index across all trials
+                if split_idx not in split_jaccards:
+                    split_jaccards[split_idx] = []
+                split_jaccards[split_idx].extend(current_j_values)
+                
+            except Exception as e:
+                print(f"Error processing {w_path}: {e}")
+
+    # --- PLOTTING ---
+    if not split_jaccards:
+        print("No Jaccard data extracted. Check your file patterns.")
+        return
+
+    plt.figure(figsize=(10, 6))
+    sorted_splits = sorted(split_jaccards.keys())
+    # Generate a color gradient to represent the parameter sweep progression
+    colors = sns.color_palette("plasma", n_colors=len(sorted_splits))
+
+    
+
+    for i, s_idx in enumerate(sorted_splits):
+        data = split_jaccards[s_idx]
+        if len(data) < 2: continue # KDE needs at least two points
+        
+        sns.kdeplot(
+            data, 
+            label=f"Split {s_idx}", 
+            color=colors[i],
+            alpha=0.7,
+            linewidth=2
+        )
+
+    plt.title(f"Structural Evolution: Jaccard Distribution by Split\nDataset: {dataset_name}", fontsize=14, fontweight='bold')
+    plt.xlabel("Jaccard Index (Node Neighbor Similarity)", fontsize=12)
+    plt.ylabel("Density", fontsize=12)
+    plt.xlim(0, 1.0)
+    plt.grid(True, linestyle=':', alpha=0.6)
+    plt.legend(title="Split Index", bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+
+    if output_path:
+        os.makedirs(output_path, exist_ok=True)
+        save_name = os.path.join(output_path, f"{dataset_name}_jaccard_dist_evolution.png")
+        plt.savefig(save_name, dpi=300)
+        print(f"Plot saved to: {save_name}")
+    
+    plt.show()
+
+
+
+def analyze_crossover_points_per_split(summary_folder, dataset_name, base_path, save_path_root=None):
+    """
+    Aggregates edge data across trials for EACH split and prints crossover tables.
+    Bins by Jaccard Mean and Degree Ratio to identify structural transition points.
+    """
+    
+    full_graph_data_folder = os.path.join(base_path, dataset_name)
+    
+    # 1. ORGANIZE FILES BY SPLIT
+    # pattern: summary_run_{trial}_split_{split}_
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_to_files = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            split_idx = int(match.group(2))
+            split_to_files[split_idx].append(f)
+
+    if not split_to_files:
+        print("Error: No split-specific result files found.")
+        return
+
+    # Cache for Topology to avoid re-loading W for every edge
+    topology_cache = {}
+
+    # 2. PROCESS EACH SPLIT
+    sorted_splits = sorted(split_to_files.keys())
+    
+    for split_idx in sorted_splits:
+        print(f"\n\n{'#'*30}\n ANALYZING SPLIT: {split_idx} \n{'#'*30}")
+        data_points = []
+        trial_files = split_to_files[split_idx]
+
+        for file_path in tqdm(trial_files, desc=f"Split {split_idx} Trials"):
+            match = filename_regex.search(os.path.basename(file_path))
+            fold = int(match.group(1))
+            
+            # Load JSON
+            try:
+                with open(file_path, 'r') as f:
+                    res_json = json.load(f)
+            except: continue
+            if 'per_edge' not in res_json: continue
+
+            # Load/Cache Topology for this (Trial, Split)
+            cache_key = (fold, split_idx)
+            if cache_key not in topology_cache:
+                # Path construction based on your provided loading logic
+                w_path = os.path.join(full_graph_data_folder, f"trial_00{fold:03d}", f"split_{split_idx:03d}W.npy")
+                print('original w path',w_path)
+                if not os.path.exists(w_path):
+                    print("Alternative Path for W")
+                    w_path = os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}W.npy")
+                    print('w path',w_path)
+                if os.path.exists(w_path):
+                    try:
+                        W = np.load(w_path)
+                        W_bool = (W > 0)
+                        all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                        map_path = w_path.replace("W.npy", "node_map.npy")
+                        node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                        topology_cache[cache_key] = (W_bool, node_map, all_degrees)
+                    except:
+                        print('No path for W found') 
+                        topology_cache[cache_key] = None
+                else:
+                    print('No path for W found')  
+                    topology_cache[cache_key] = None
+
+            topo = topology_cache[cache_key]
+            if topo is None: continue
+            W_bool, node_map, all_degrees = topo
+
+            # Process Edges in this JSON
+            for edge in res_json['per_edge']:
+                h_f1 = float(edge.get('H_f1', 0))
+                c_f1 = float(edge.get('C_f1', 0))
+                
+                winner = None
+                if c_f1 > h_f1: winner = 'Clique'
+                elif h_f1 > c_f1: winner = 'Hyperwalk'
+                else: continue # Tie
+
+                # Resolve Nodes
+                def resolve(n_list):
+                    ids = []
+                    for n in n_list:
+                        tid = node_map.get(n)
+                        if tid is None: tid = node_map.get(str(n))
+                        if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                        if tid is not None: ids.append(tid)
+                    return ids
+
+                m_ids = resolve(edge.get('missing', []))
+                p_ids = resolve(edge.get('preserved', []))
+                if not m_ids or not p_ids: continue
+
+                # Metrics
+                j_scores = []
+                for m in m_ids:
+                    for p in p_ids:
+                        if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                            inter = np.sum(W_bool[m] & W_bool[p])
+                            union = np.sum(W_bool[m] | W_bool[p])
+                            j_scores.append(inter/union if union > 0 else 0)
+                
+                if not j_scores: continue
+                
+                target_deg = np.mean(all_degrees[m_ids])
+                context_deg = np.mean(all_degrees[p_ids])
+                
+                data_points.append({
+                    'winner': winner,
+                    'jaccard_mean': np.mean(j_scores),
+                    'degree_ratio': target_deg / context_deg if context_deg > 0 else 0
+                })
+
+        # 3. GENERATE TABLES FOR THE CURRENT SPLIT
+        if not data_points: 
+            print(f"No valid data points for Split {split_idx}")
+            continue
+            
+        df_split = pd.DataFrame(data_points)
+        
+        # Jaccard Bins
+        bins_j = [0., 0.005, 0.01, 0.015, 0.02, 0.15, 0.175, 0.20, 1.0]
+        labels_j = [f"{bins_j[i]}-{bins_j[i+1]}" for i in range(len(bins_j)-1)]
+        df_split['j_bin'] = pd.cut(df_split['jaccard_mean'], bins=bins_j, labels=labels_j, include_lowest=True)
+
+        # Degree Ratio Bins
+        bins_deg = [0.0, 0.8, 1.2, 5.0, 1000.0]
+        labels_deg = ["Down (<0.8)", "Peer (0.8-1.2)", "Up (1.2-5.0)", "High Up (>5.0)"]
+        df_split['deg_bin'] = pd.cut(df_split['degree_ratio'], bins=bins_deg, labels=labels_deg)
+
+        # Print Output
+        for col, title in [('j_bin', 'JACCARD MEAN'), ('deg_bin', 'DEGREE RATIO')]:
+            print(f"\n--- Split {split_idx}: {title} Crossover ---")
+            counts = pd.crosstab(df_split[col], df_split['winner'])
+            # Ensure both columns exist for calculation
+            for w in ['Clique', 'Hyperwalk']:
+                if w not in counts: counts[w] = 0
+                
+            rates = counts.div(counts.sum(axis=1), axis=0) * 100
+            
+            print(f"{'Range':<20} | {'N':<6} | {'Clique%':<8} | {'Hyper%':<8} | {'Winner'}")
+            print("-" * 60)
+            for lbl in rates.index:
+                n_total = counts.loc[lbl].sum()
+                c_p = rates.loc[lbl]['Clique']
+                h_p = rates.loc[lbl]['Hyperwalk']
+                win = "HYPER" if h_p > c_p else "CLIQUE"
+                print(f"{str(lbl):<20} | {n_total:<6} | {c_p:<8.1f} | {h_p:<8.1f} | {win}")
+
+        if save_path_root:
+            if not os.path.exists(save_path_root):
+                os.makedirs(save_path_root)
+            
+            df_split.to_csv(os.path.join(save_path_root, f"crossover_data_split_{split_idx}.csv"), index=False)
+
+    return topology_cache # Optional return to reuse cache
+
+import os
+import glob
+import re
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from collections import defaultdict
+
+def plot_win_rates_panel(summary_folder, cfg, dataset_name, base_path, output_plots_path):
+    """
+    Generates a large panel of plots where each subplot represents a Jaccard bin (0.05 width).
+    Each subplot shows the win rate of Clique vs Hyperwalk across the different splits.
+    """
+    full_graph_data_folder = os.path.join(base_path, dataset_name)
+    if not os.path.exists(output_plots_path):
+        os.makedirs(output_plots_path)
+
+    # 1. ORGANIZE FILES
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    # 2. DATA COLLECTION
+    all_data = []
+    topology_cache = {}
+
+    print("Collecting data and calculating Jaccard scores...")
+    for f_path in files:
+        match = filename_regex.search(os.path.basename(f_path))
+        if not match: continue
+        fold, split_idx = int(match.group(1)), int(match.group(2))
+        
+        with open(f_path, 'r') as f:
+            res_json = json.load(f)
+        if 'per_edge' not in res_json: continue
+
+        # Topology Logic
+        cache_key = (fold, split_idx)
+        if cache_key not in topology_cache:
+            w_path = os.path.join(full_graph_data_folder, f"trial_00{fold:03d}", f"split_{split_idx:03d}W.npy")
+            if not os.path.exists(w_path):
+                w_path = os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}W.npy")
+            
+            if os.path.exists(w_path):
+                W_bool = (np.load(w_path) > 0)
+                map_path = w_path.replace("W.npy", "node_map.npy")
+                node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W_bool.shape[0])}
+                topology_cache[cache_key] = (W_bool, node_map)
+            else: topology_cache[cache_key] = None
+
+        topo = topology_cache[cache_key]
+        if not topo: continue
+        W_bool, node_map = topo
+
+        for edge in res_json['per_edge']:
+            h_f1, c_f1 = float(edge.get('H_f1', 0)), float(edge.get('C_f1', 0))
+            if h_f1 == c_f1: continue 
+            winner = 'Hyperwalk' if h_f1 > c_f1 else 'Clique'
+
+            def resolve(nl):
+                return [node_map.get(n) if node_map.get(n) is not None else node_map.get(str(n)) for n in nl]
+            
+            m_ids, p_ids = resolve(edge.get('missing', [])), resolve(edge.get('preserved', []))
+            if None in m_ids or None in p_ids or not m_ids or not p_ids: continue
+
+            # Vectorized Jaccard calculation
+            m_vec = W_bool[m_ids]
+            p_vec = W_bool[p_ids]
+            
+            # Compute Jaccard for all pairs and take mean
+            j_scores = []
+            for i in range(m_vec.shape[0]):
+                inter = np.sum(m_vec[i] & p_vec, axis=1)
+                union = np.sum(m_vec[i] | p_vec, axis=1)
+                j_scores.extend(inter / np.where(union > 0, union, 1))
+            
+            all_data.append({
+                'split': split_idx,
+                'winner': winner,
+                'jaccard': np.mean(j_scores)
+            })
+
+    df = pd.DataFrame(all_data)
+    
+    # 3. BINNING (0.05 steps)
+    bins_j = np.arange(0, 1.05, 0.05)
+    labels_j = [f"{bins_j[i]:.2f}-{bins_j[i+1]:.2f}" for i in range(len(bins_j) - 1)]
+    df['bin'] = pd.cut(df['jaccard'], bins=bins_j, labels=labels_j, include_lowest=True)
+
+    # 4. GRID PLOTTING
+    n_bins = len(labels_j)
+    cols = 5
+    rows = int(np.ceil(n_bins / cols))
+    
+    fig, axes = plt.subplots(rows, cols, figsize=(25, 5 * rows), sharey=True)
+    axes = axes.flatten()
+
+    all_splits = sorted(df['split'].unique())
+
+    for i, bin_label in enumerate(labels_j):
+        ax = axes[i]
+        bin_df = df[df['bin'] == bin_label]
+        
+        if bin_df.empty:
+            ax.text(0.5, 0.5, 'No Data', ha='center', va='center')
+            ax.set_title(f"Bin: {bin_label}")
+            continue
+
+        # Calculate win rates per split for this specific bin
+        counts = pd.crosstab(bin_df['split'], bin_df['winner'], dropna=False)
+        for w in ['Clique', 'Hyperwalk']:
+            if w not in counts.columns: counts[w] = 0
+        
+        # Ensure all splits are represented
+        counts = counts.reindex(all_splits, fill_value=0)
+        row_totals = counts.sum(axis=1)
+        rates = counts.div(row_totals, axis=0).fillna(0) * 100
+
+        # Subplot bars
+        ax.bar(all_splits, rates['Clique'], width=0.4, label='Clique', color='#e74c3c', alpha=0.7)
+        ax.bar(np.array(all_splits) + 0.4, rates['Hyperwalk'], width=0.4, label='Hyperwalk', color='#3498db', alpha=0.7)
+
+        ax.set_title(f"Jaccard: {bin_label}", fontsize=12, fontweight='bold')
+        ax.set_ylim(0, 100)
+        if i % cols == 0: ax.set_ylabel("Win Rate (%)")
+        if i >= (rows - 1) * cols: ax.set_xlabel("Split Index")
+
+    # Legend for the whole figure
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='upper center', ncol=2, fontsize=16)
+    
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    plt.savefig(os.path.join(output_plots_path, "jaccard_bins_panel.png"), dpi=300)
+    plt.show()
+
+
+import os
+import glob
+import re
+import json
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import defaultdict
+
+def plot_total_win_rates_across_splits(summary_folder, dataset_name, output_plots_path):
+    """
+    Aggregates winners across all edges for each split and plots the 
+    total win rate percentage for Clique vs Hyperwalk across the split indices.
+    """
+    if not os.path.exists(output_plots_path):
+        os.makedirs(output_plots_path)
+
+    # 1. ORGANIZE FILES BY SPLIT
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_to_files = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            split_to_files[int(match.group(2))].append(f)
+
+    aggregate_results = []
+
+    # 2. PROCESS EACH SPLIT
+    for split_idx in sorted(split_to_files.keys()):
+        clique_wins = 0
+        hyperwalk_wins = 0
+        total_decisions = 0
+        
+        trial_files = split_to_files[split_idx]
+
+        for file_path in trial_files:
+            with open(file_path, 'r') as f:
+                res_json = json.load(f)
+            
+            if 'per_edge' not in res_json: 
+                continue
+
+            for edge in res_json['per_edge']:
+                h_f1 = float(edge.get('H_f1', 0))
+                c_f1 = float(edge.get('C_f1', 0))
+                
+                if h_f1 == c_f1: 
+                    continue  # Ignore ties
+                
+                total_decisions += 1
+                if h_f1 > c_f1:
+                    hyperwalk_wins += 1
+                else:
+                    clique_wins += 1
+
+        if total_decisions > 0:
+            aggregate_results.append({
+                'Split': split_idx,
+                'Clique Win Rate': (clique_wins / total_decisions) * 100,
+                'Hyperwalk Win Rate': (hyperwalk_wins / total_decisions) * 100,
+                'Total Edges': total_decisions
+            })
+
+    if not aggregate_results:
+        print("No data found to plot.")
+        return
+
+    # 3. CONVERT TO DATAFRAME
+    df_results = pd.DataFrame(aggregate_results)
+
+    # 4. PLOTTING
+    plt.figure(figsize=(12, 6))
+    
+    # Plotting both lines
+    plt.plot(df_results['Split'], df_results['Clique Win Rate'], 
+             marker='o', linestyle='-', color='#e74c3c', label='Clique Win Rate', linewidth=2)
+    plt.plot(df_results['Split'], df_results['Hyperwalk Win Rate'], 
+             marker='s', linestyle='-', color='#3498db', label='Hyperwalk Win Rate', linewidth=2)
+
+    # Add labels for total edge count at each point (optional)
+    for i, row in df_results.iterrows():
+        plt.text(row['Split'], max(row['Clique Win Rate'], row['Hyperwalk Win Rate']) + 2, 
+                 f"n={int(row['Total Edges'])}", ha='center', fontsize=8, alpha=0.7)
+
+    # Formatting
+    plt.title(f"Performance Comparison Across Splits: {dataset_name}", fontsize=14)
+    plt.xlabel("Split Index", fontsize=12)
+    plt.ylabel("Win Rate (%)", fontsize=12)
+    plt.ylim(0, 105) # Extra room for text labels
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.legend()
+    plt.xticks(df_results['Split'])
+    
+    plt.tight_layout()
+    
+    # Save the plot
+    save_path = os.path.join(output_plots_path, f"total_win_rate_across_splits.png")
+    plt.savefig(save_path)
+    plt.show()
+    
+    print(f"Total win rate plot saved to: {save_path}")
+
+
+
+def summarize_hypergraph_splits(hypergraphs: list, dataset_name: str, output_folder: str):
+    """
+    Analyzes a list of hypergraphs and saves a summary of their features,
+    including detailed statistics for degrees and hyperedge sizes.
+    """
+    target_dir = os.path.join(output_folder, dataset_name)
+    os.makedirs(target_dir, exist_ok=True)
+    
+    summary_data = []
+
+    for i, H in enumerate(tqdm(hypergraphs, desc=f"Analyzing {dataset_name} splits")):
+        n_nodes = H.num_nodes
+        n_edges = H.num_edges
+        
+        # --- 1. Degree Distribution Stats ---
+        degrees = np.array(list(H.degree().values()))
+        
+        # --- 2. Hyperedge Size Distribution Stats ---
+        # xgi allows accessing edge sizes directly via the size property
+        edge_sizes = np.array([len(edge) for edge in H.edges.members()])
+        if len(degrees) == 0:
+            stats = {"split_index": i, "nodes": 0, "edges": 0}
+            # Fill with 0s/NaNs if empty
+        else:
+            stats = {
+                "split_index": i,
+                "nodes": n_nodes,
+                "edges": n_edges,
+                
+                # Degree Stats
+                "deg_mean":   np.mean(degrees),
+                "deg_median": np.median(degrees),
+                "deg_std":    np.std(degrees),
+                "deg_min":    np.min(degrees),
+                "deg_max":    np.max(degrees),
+                
+                # Edge Size Stats
+                "edge_size_mean":   np.mean(edge_sizes) if n_edges > 0 else 0,
+                "edge_size_median": np.median(edge_sizes) if n_edges > 0 else 0,
+                "edge_size_std":    np.std(edge_sizes) if n_edges > 0 else 0,
+                "edge_size_min":    np.min(edge_sizes) if n_edges > 0 else 0,
+                "edge_size_max":    np.max(edge_sizes) if n_edges > 0 else 0,
+
+                # Original Metrics
+                "density": np.mean(degrees) / n_nodes if n_nodes > 0 else 0,
+                "hub_threshold_95": np.percentile(degrees, 95),
+                "degree_skewness": skew(degrees),
+                "degree_kurtosis": kurtosis(degrees)
+            }
+            
+            # Assortativity
+            try:
+                stats["assortativity"] = xgi.degree_assortativity(
+                    H, kind="uniform", exact=True, num_samples=1000
+                )
+            except Exception:
+                stats["assortativity"] = np.nan
+        
+        summary_data.append(stats)
+
+    # 3. Create DataFrame and Save
+    df = pd.DataFrame(summary_data)
+    
+    # Organising columns logically: Basics -> Degrees -> Edge Sizes -> Advanced
+    cols = [
+        "split_index", "nodes", "edges", "density",
+        "deg_mean", "deg_median", "deg_std", "deg_min", "deg_max",
+        "edge_size_mean", "edge_size_median", "edge_size_std", "edge_size_min", "edge_size_max",
+        "hub_threshold_95", "assortativity", "degree_skewness", "degree_kurtosis"
+    ]
+    df = df[cols]
+    
+    output_filename = os.path.join(target_dir, f"{dataset_name}_splits_features.csv")
+    df.to_csv(output_filename, index=False)
+    
+    print(f"\n[Success] Detailed summary for {dataset_name} saved to: {output_filename}")
+    return df

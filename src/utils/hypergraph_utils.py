@@ -1,10 +1,12 @@
-import xgi
+import xgi as xgi
 import pandas as pd
 import os
 import warnings
 from src.utils.scrapping import mapping_variations, mapping_variations_clean
 from omegaconf import DictConfig
 import numpy as np
+from scipy.special import comb
+import matplotlib.pyplot as plt
 
 def deduplicate_preserve_order(items):
     seen = set()
@@ -33,6 +35,7 @@ def filter_cables_by_year(cables, year_range_str):
     return filtered
 
 def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> xgi.Hypergraph:
+    import xgi as xgi
 
     allowed_datasets = {
         'US_Cables', 'WORLDREP', 'US_Cables_Unclassified',
@@ -43,6 +46,9 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
     }
 
     if dataset_name in allowed_datasets:
+        print('allowed dataset selected:', dataset_name)
+        # Load the CSV file
+        print('Loading dataset from folder:', path_folder)
         csv_files = [f for f in os.listdir(path_folder) if f.endswith('.csv')]
         
         if len(csv_files) != 1:
@@ -61,7 +67,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         H = xgi.Hypergraph()
         H.add_edges_from(countries_groups)
         print(f"Hypergraph created with {len(countries_groups)} hyperedges.")
-        return H, None, None, None, None
+        return [H], None, None, None, None
 
     elif dataset_name == 'US_Cables' or dataset_name == 'US_Cables_Unclassified':
         (
@@ -320,10 +326,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             print('Shape of R:', R.shape)
             print('Shape of W:', W.shape)
 
-            return H, R, W, edge_role_mapping, node_map, edge_ID_mapping
+            return [H], R, W, edge_role_mapping, node_map, edge_ID_mapping
         else:
             print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
-            return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+            return [H], None, W, edge_role_mapping, node_map, edge_ID_mapping
 
     elif dataset_name == 'US_Cables_Clean' or dataset_name == 'US_Cables_Clean_Ind':
             (
@@ -520,10 +526,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 print('Shape of R:', R.shape)
                 print('Shape of W:', W.shape)
 
-                return H, R, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], R, W, edge_role_mapping, node_map, edge_ID_mapping
             else:
                 print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
-                return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], None, W, edge_role_mapping, node_map, edge_ID_mapping
             
     elif dataset_name == 'US_Cables_Clean_Country' or dataset_name == 'US_Cables_Clean_Ind_Country':
             (
@@ -718,10 +724,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 print('Shape of R:', R.shape)
                 print('Shape of W:', W.shape)
 
-                return H, R, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], R, W, edge_role_mapping, node_map, edge_ID_mapping
             else:
                 print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
-                return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], None, W, edge_role_mapping, node_map, edge_ID_mapping
 
     elif dataset_name == 'US_Cables_Clean_City' or dataset_name == 'US_Cables_Clean_City_Ind' or dataset_name == 'US_Cables_Clean_City_test':
             (
@@ -917,10 +923,10 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 print('Shape of R:', R.shape)
                 print('Shape of W:', W.shape)
 
-                return H, R, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], R, W, edge_role_mapping, node_map, edge_ID_mapping
             else:
                 print("EDVW is set to False, returning only the hypergraph and W with cables entities.")
-                return H, None, W, edge_role_mapping, node_map, edge_ID_mapping
+                return [H], None, W, edge_role_mapping, node_map, edge_ID_mapping
             
     elif dataset_name == 'email-enron':
 
@@ -967,7 +973,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         node_map = {node: i for i, node in enumerate(H.nodes)}
 
         print(f"Hypergraph created with {len(H.edges)} unique hyperedges and {len(H.nodes)} nodes.")
-        return H, None, None, edge_role_mapping, node_map, None
+        return [H], None, None, edge_role_mapping, node_map, None
     
     elif dataset_name == 'email-enron-core':
         nverts_file = os.path.join(path_folder, "email-Enron-full-nverts.txt")
@@ -1034,9 +1040,9 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                     if idx is not None:
                         R[i, idx] = 1 if 'From' in roles else 2
 
-            return H, R, W, edge_role_mapping, node_map, None
+            return [H], R, W, edge_role_mapping, node_map, None
         else:
-            return H, None, W, None, node_map, None
+            return [H], None, W, None, node_map, None
 
     elif dataset_name == 'co-authors-mag':
         nverts_file = os.path.join(path_folder, "coauth-MAG-Geology-full-nverts.txt")
@@ -1094,7 +1100,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 key = frozenset(entity_roles.keys())
                 edge_role_mapping[key] = entity_roles
 
-        return H, None, None, edge_role_mapping, node_map, None
+        return [H], None, None, edge_role_mapping, node_map, None
 
     elif dataset_name == 'email-eu':
         nverts_file = os.path.join(path_folder, "email-Eu-full-nverts.txt")
@@ -1163,7 +1169,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                 key = frozenset(entity_roles.keys())
                 edge_role_mapping[key] = entity_roles
 
-        return H, None, None, edge_role_mapping, node_map, None
+        return [H], None, None, edge_role_mapping, node_map, None
 
 
     elif dataset_name == 'email-enron':
@@ -1228,7 +1234,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                     key = frozenset(entity_roles.keys())
                     edge_role_mapping[key] = entity_roles
 
-            return H, None, None, edge_role_mapping, node_map, None
+            return [H], None, None, edge_role_mapping, node_map, None
 
     elif dataset_name == 'coauth-DBLP':
         nverts_file = os.path.join(path_folder, "coauth-DBLP-nverts.txt")
@@ -1292,7 +1298,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         else:
             edge_role_mapping = None
 
-        return H, None, None, edge_role_mapping, node_map, None
+        return [H], None, None, edge_role_mapping, node_map, None
 
     elif dataset_name in ['senate-bills', 'senate-committees']: 
         node_labels_file = os.path.join(path_folder, f"node-labels-{dataset_name}.txt")
@@ -1353,123 +1359,109 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         print(f"Loaded unique hypergraph with {len(edge_list)} hyperedges.")
         print(f"Number of nodes: {len(H.nodes)}")
 
-        return H, None, None, edge_roles_final, node_map, None
+        return [H], None, None, edge_roles_final, node_map, None
 
-    # --- LOGIC FOR SYNTHETIC DATASETS ---
-    elif dataset_name.startswith("synthetic_"):
-        
-        # 1. Parse the motif type from the string
-        # distinct part comes after "synthetic_"
-        motif_type = dataset_name.replace("synthetic_", "")
-        
-        # 2. Define settings based on the motif type (Nodes per motif, etc.)
-        # You can adjust 'num_motifs' to change the graph size
-        num_motifs = 20 
-        
-        if 'h3' in motif_type:
-            nodes_per_motif = 3
-        elif 'h4' in motif_type:
-            nodes_per_motif = 4
-        elif 'h10' in motif_type:
-            nodes_per_motif = 10
-        else:
-            # Default fallback if naming is unclear
-            print(f"Warning: Could not infer order from '{motif_type}'. Assuming order 3.")
-            nodes_per_motif = 3
-
-        # 3. Generate the motifs
-        current_node = 0
-        for _ in range(num_motifs):
-            nodes = list(range(current_node, current_node + nodes_per_motif))
-            
-            # --- MOTIF CONSTRUCTION RULES ---
-            
-            # H-3 (3 Nodes)
-            if motif_type == 'h3_wedge':
-                # A-B, B-C (Open chain)
-                H.add_edge((nodes[0], nodes[1]))
-                H.add_edge((nodes[1], nodes[2]))
-                
-            elif motif_type == 'h3_cycle':
-                # A-B, B-C, C-A (Triangle loop, no green face)
-                H.add_edge((nodes[0], nodes[1]))
-                H.add_edge((nodes[1], nodes[2]))
-                H.add_edge((nodes[2], nodes[0]))
-                
-            elif motif_type == 'h3_pure':
-                # Green face only
-                H.add_edge(tuple(nodes))
-                
-            elif motif_type == 'h3_supported_wedge':
-                # Green face + 2 edges
-                H.add_edge(tuple(nodes))
-                H.add_edge((nodes[0], nodes[1]))
-                H.add_edge((nodes[1], nodes[2]))
-                
-            elif motif_type == 'h3_full_simplex':
-                # Green face + 3 edges
-                H.add_edge(tuple(nodes))
-                H.add_edge((nodes[0], nodes[1]))
-                H.add_edge((nodes[1], nodes[2]))
-                H.add_edge((nodes[2], nodes[0]))
-
-            # H-4 (4 Nodes)
-            elif motif_type == 'h4_empty_tetrahedron':
-                # 4 Faces (Triangles), Empty Volume
-                H.add_edge((nodes[0], nodes[1], nodes[2]))
-                H.add_edge((nodes[0], nodes[1], nodes[3]))
-                H.add_edge((nodes[0], nodes[2], nodes[3]))
-                H.add_edge((nodes[1], nodes[2], nodes[3]))
-                
-            elif motif_type == 'h4_boss_subordinates':
-                # 1 Volume + 3 pairwise to node 0
-                H.add_edge(tuple(nodes))
-                H.add_edge((nodes[0], nodes[1]))
-                H.add_edge((nodes[0], nodes[2]))
-                H.add_edge((nodes[0], nodes[3]))
-
-            # H-10 (10 Nodes)
-            elif motif_type == 'h10_matryoshka':
-                # Nested: H10 contains two H5s
-                H.add_edge(tuple(nodes))        # The 10-node edge
-                H.add_edge(tuple(nodes[0:5]))   # First 5
-                H.add_edge(tuple(nodes[5:10]))  # Last 5
-                
-            else:
-                raise ValueError(f"Motif pattern '{motif_type}' is not implemented.")
-
-            current_node += nodes_per_motif
-            
-        print(f"Generated synthetic graph '{motif_type}': {H.num_nodes} nodes, {H.num_edges} edges.")
-        return H, None, None, None, None, None
-
-    elif dataset_name == 'watts_strogatz_hypergraph_probability': 
+    elif 'synthetic_watts_strogatz_hypergraph_fixed' in dataset_name: 
         n = cfg["networks"][dataset_name]["n"]
         d = cfg["networks"][dataset_name]["d"] # Edge size
-        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        density = cfg["networks"][dataset_name]["density"] # density 
+        k = int(density * n)
         l = cfg["networks"][dataset_name]["l"] # Overlap between edges
-        prange = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
+        p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
         nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
-        plist = np.linspace(prange[0],prange[1],num=nb_p_values)
+        plist = np.logspace(np.log10(p_min), np.log10(p_max), num=nb_p_values)
+        print('plist', plist)
         seed = cfg["networks"][dataset_name]["seed"]
         Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for p in plist]
 
         return Hlist, None, None, None, None, None
     
-    elif dataset_name == 'watts_strogatz_hypergraph_size': 
+    
+    
+    elif 'synthetic_watts_strogatz_hypergraph_probability' in dataset_name: 
+        n = cfg["networks"][dataset_name]["n"]
+        d = cfg["networks"][dataset_name]["d"] # Edge size
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        l = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
+        p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        plist = np.logspace(np.log10(p_min), np.log10(p_max), num=nb_p_values)
+        print('plist', plist)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for p in plist]
+
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_heterogeneous_watts_strogatz_hypergraph' in dataset_name: 
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]        
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        lratio = cfg["networks"][dataset_name]["lratio"] # Overlap between edges
+        p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
+        p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        plist = np.logspace(np.log10(p_min), np.log10(p_max), num=nb_p_values)
+        orders_list = np.arange(min_order,max_order+1,step=order_step)
+        print('order list',orders_list)
+        print('plist', plist)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = []
+        for p in plist:
+            H_union = xgi.Hypergraph()
+            for d in orders_list:
+                l = int(d / lratio)
+                H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
+            Hlist.append(H_union)
+
+        return Hlist, None, None, None, None, None
+
+
+    
+    elif 'synthetic_watts_strogatz_hypergraph_node' in dataset_name:
+        nrange = cfg["networks"][dataset_name]["n"]
+        node_step = cfg["networks"][dataset_name]["node_step"]
+        d = cfg["networks"][dataset_name]["d"]
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        l = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nlist = np.arange(nrange[0],nrange[1]+1,step=node_step)
+        seed = cfg["networks"][dataset_name]["seed"]
+
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for n in nlist]
+        return Hlist, None, None, None, None, None
+    
+    elif 'synthetic_watts_strogatz_hypergraph_degree' in dataset_name:
+        n = cfg["networks"][dataset_name]["n"]
+        d = cfg["networks"][dataset_name]["d"]
+        krange = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        kstep = cfg['networks'][dataset_name]["kstep"]
+        l = cfg["networks"][dataset_name]["l"] # Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        klist = np.arange(krange[0],krange[1]+1,step=kstep)
+        print('klist',klist)
+        seed = cfg["networks"][dataset_name]["seed"]
+
+        Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for k in klist]
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_watts_strogatz_hypergraph_size' in dataset_name: 
         n = cfg["networks"][dataset_name]["n"]
         drange = cfg["networks"][dataset_name]["d"] # Edge size
         k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
         l = cfg["networks"][dataset_name]["l"] # Overlap between edges
         p = cfg["networks"][dataset_name]["p"] # The rewiring probability
-        nb_d_values = cfg["networks"][dataset_name]["nb_d_values"]
-        dlist = np.linspace(drange[0],drange[1],num=nb_d_values).astype(int)
+        dstep = cfg["networks"][dataset_name]["dstep"]
+        dlist = np.arange(drange[0],drange[1]+1,step=dstep)
         seed = cfg["networks"][dataset_name]["seed"]
         Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for d in dlist]
-
+        print('dlist',dlist)
         return Hlist, None, None, None, None, None
 
-    elif dataset_name == 'watts_strogatz_hypergraph_overlap': 
+    elif 'synthetic_watts_strogatz_hypergraph_overlap' in dataset_name: 
         n = cfg["networks"][dataset_name]["n"]
         d = cfg["networks"][dataset_name]["d"] # Edge size
         k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
@@ -1481,6 +1473,329 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         Hlist = [xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed) for l in llist]
 
         return Hlist, None, None, None, None, None
+
+
+    elif 'synthetic_random_hypergraph_probability' in dataset_name:
+        
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]
+        pmin = cfg["networks"][dataset_name]["pmin"]
+        pmax = cfg["networks"][dataset_name]["pmax"]
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        seed = cfg["networks"][dataset_name]["seed"]
+        max_comb = cfg["networks"][dataset_name]["max_comb"]
+        plist = np.logspace(np.log10(pmin), np.log10(pmax), num=nb_p_values)
+        orders_list = np.arange(min_order,max_order,step=order_step)
+        Hlist = [fast_random_hypergraph(n=n,order=orders_list,ps=[p]*len(orders_list), seed=seed, max_comb=max_comb ) for p in plist]
+
+        ## Check validity of hypergraphs 
+        for idx, p in enumerate(plist):
+            H = Hlist[idx]
+            if p < 1/np.sqrt(H.num_nodes*H.num_edges):
+               print('number of components:', len(list(xgi.connected_components(H))))
+               Warning(f"Generated hypergraph at p={p} for graph {idx} with {H.num_nodes} nodes and {H.num_edges} edges may be disconnected. Consider increasing p or n.")
+
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_random_hypergraph_size' in dataset_name:
+        
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order_range  = cfg["networks"][dataset_name]["max_order"]
+        max_order_step = cfg["networks"][dataset_name]["max_order_step"]
+        order_step = cfg["networks"][dataset_name]["order_step"]
+        pmin = cfg["networks"][dataset_name]["pmin"]
+        pmax = cfg["networks"][dataset_name]["pmax"]
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        seed = cfg["networks"][dataset_name]["seed"]
+        max_comb = cfg["networks"][dataset_name]["max_comb"]
+        plist = np.logspace(np.log10(pmin), np.log10(pmax), num=nb_p_values)
+        orders_list = np.arange(min_order,max_order,step=order_step)
+        Hlist = [fast_random_hypergraph(n=n,order=orders_list,ps=[p]*len(orders_list), seed=seed, max_comb=max_comb ) for p in plist]
+        return Hlist, None, None, None, None, None
+
+
+    # --- AXIS 1: DCSBM VARYING ASSORTATIVITY ---
+    elif 'synthetic_dcsbm_varying_assortativity' in dataset_name:
+        import xgi
+        
+        n = cfg["networks"][dataset_name]["n"]
+        num_groups = cfg["networks"][dataset_name]["num_communities"] 
+        seed = cfg["networks"][dataset_name]["seed"]
+        
+        rho_range = cfg["networks"][dataset_name]["rho_range"]
+        nb_rho_values = cfg["networks"][dataset_name]["nb_rho_values"]
+        rholist = np.linspace(rho_range[0], rho_range[1], num=nb_rho_values)
+        
+        avg_degree = cfg["networks"][dataset_name]["avg_degree"] 
+        avg_edge_size = cfg["networks"][dataset_name]["avg_edge_size"]
+        
+        rng = np.random.default_rng(seed)
+        
+        Hlist = []
+        for rho in rholist:
+            g1 = {i: i % num_groups for i in range(n)}
+            total_volume = n * avg_degree
+            num_edges = int(total_volume / avg_edge_size)
+            g2 = {i: i % num_groups for i in range(num_edges)}
+            
+            # Generate target degrees/sizes
+            k1_vals = rng.poisson(avg_degree, n)
+            k1_vals = np.maximum(k1_vals, 1) 
+            k2_vals = rng.poisson(avg_edge_size, num_edges)
+            k2_vals = np.maximum(k2_vals, 2) 
+            
+            # Match Sums
+            diff = sum(k1_vals) - sum(k2_vals)
+            if diff > 0:
+                indices = rng.choice(num_edges, diff, replace=True)
+                for i in indices: k2_vals[i] += 1
+            elif diff < 0:
+                indices = rng.choice(n, abs(diff), replace=True)
+                for i in indices: k1_vals[i] += 1
+                
+            k1 = {i: v for i, v in enumerate(k1_vals)}
+            k2 = {i: v for i, v in enumerate(k2_vals)}
+            
+            # Build Omega
+            M = sum(k1_vals)
+            omega = np.zeros((num_groups, num_groups))
+            base_share = M / (num_groups * num_groups)
+            
+            if rho >= 0:
+                p_in = base_share * (1 + rho * (num_groups - 1))
+                p_out = (M - (p_in * num_groups)) / (num_groups * (num_groups - 1)) if num_groups > 1 else 0
+            else:
+                factor = abs(rho)
+                p_diag = base_share * (1 - factor)
+                p_off = (M - (p_diag * num_groups)) / (num_groups * (num_groups - 1))
+                p_in = p_diag
+                p_out = p_off
+
+            for i in range(num_groups):
+                for j in range(num_groups):
+                    omega[i, j] = p_in if i == j else p_out
+            
+            omega_sum = np.sum(omega)
+            omega[0, 0] += (M - omega_sum)
+            
+            try:
+                H = xgi.dcsbm_hypergraph(k1, k2, g1, g2, omega, seed=seed)
+                
+                # --- FIX: CLEANUP INVALID EDGES ---
+                # Use len(H.edges.members(e)) instead of H.edges.size(e)
+                invalid_edges = [e for e in H.edges if len(H.edges.members(e)) < 2]
+                if invalid_edges:
+                    H.remove_edges_from(invalid_edges)
+                
+                if H.num_edges == 0:
+                    print(f"Warning: Graph collapsed to empty (rho={rho})")
+                    continue
+                    
+                Hlist.append(H)
+            except Exception as e:
+                print(f"DCSBM Assortativity failed rho={rho}: {e}")
+
+        return Hlist, None, None, None, None, None
+
+
+    # --- AXIS 2: DCSBM VARYING DENSITY ---
+    elif dataset_name == 'synthetic_dcsbm_varying_density':
+        import xgi
+        
+        n = cfg["networks"][dataset_name]["n"]
+        num_groups = cfg["networks"][dataset_name]["num_communities"] 
+        seed = cfg["networks"][dataset_name]["seed"]
+        
+        ratio_range = cfg["networks"][dataset_name]["density_ratio_range"]
+        nb_ratio_values = cfg["networks"][dataset_name]["nb_ratio_values"]
+        ratiolist = np.linspace(ratio_range[0], ratio_range[1], num=nb_ratio_values)
+        
+        fixed_rho = 0.8 
+        avg_edge_size = 3
+        
+        rng = np.random.default_rng(seed)
+        
+        Hlist = []
+        for ratio in ratiolist:
+            current_avg_degree = int(n * ratio)
+            if current_avg_degree < 1: current_avg_degree = 1
+            
+            g1 = {i: i % num_groups for i in range(n)}
+            total_volume = n * current_avg_degree
+            num_edges = int(total_volume / avg_edge_size)
+            if num_edges < num_groups: num_edges = num_groups
+            g2 = {i: i % num_groups for i in range(num_edges)}
+            
+            k1_vals = rng.poisson(current_avg_degree, n)
+            k1_vals = np.maximum(k1_vals, 1)
+            k2_vals = rng.poisson(avg_edge_size, num_edges)
+            k2_vals = np.maximum(k2_vals, 2)
+            
+            diff = sum(k1_vals) - sum(k2_vals)
+            if diff > 0:
+                indices = rng.choice(num_edges, diff, replace=True)
+                for i in indices: k2_vals[i] += 1
+            elif diff < 0:
+                indices = rng.choice(n, abs(diff), replace=True)
+                for i in indices: k1_vals[i] += 1
+                
+            k1 = {i: v for i, v in enumerate(k1_vals)}
+            k2 = {i: v for i, v in enumerate(k2_vals)}
+            
+            M = sum(k1_vals)
+            omega = np.zeros((num_groups, num_groups))
+            base_share = M / (num_groups * num_groups)
+            
+            p_in = base_share * (1 + fixed_rho * (num_groups - 1))
+            p_out = (M - (p_in * num_groups)) / (num_groups * (num_groups - 1)) if num_groups > 1 else 0
+            
+            for i in range(num_groups):
+                for j in range(num_groups):
+                    omega[i,j] = p_in if i == j else p_out
+            
+            omega_sum = np.sum(omega)
+            omega[0,0] += (M - omega_sum)
+            
+            try:
+                H = xgi.dcsbm_hypergraph(k1, k2, g1, g2, omega, seed=seed)
+                
+                # --- FIX: CLEANUP INVALID EDGES ---
+                # Use len(H.edges.members(e))
+                invalid_edges = [e for e in H.edges if len(H.edges.members(e)) < 2]
+                if invalid_edges:
+                    H.remove_edges_from(invalid_edges)
+
+                if H.num_edges == 0:
+                    print(f"Warning: Graph collapsed to empty (ratio={ratio})")
+                    continue
+                    
+                Hlist.append(H)
+            except Exception as e:
+                print(f"DCSBM Density failed ratio={ratio}: {e}")
+
+        return Hlist, None, None, None, None, None
+    
+
+    elif dataset_name == 'synthetic_dcsbm_2d_space':
+        import xgi     
+        # --- CONFIGURATION ---
+        n = cfg["networks"][dataset_name]["n"]
+        num_groups = cfg["networks"][dataset_name]["num_communities"] 
+        seed = cfg["networks"][dataset_name]["seed"]
+        
+        # Axis 1: Assortativity (Structure)
+        # -0.9 (Disassortative Stars) to +0.9 (Assortative Silos)
+        rho_range = cfg["networks"][dataset_name]["rho_range"]
+        nb_rho_values = cfg["networks"][dataset_name]["nb_rho_values"]
+        rholist = np.linspace(rho_range[0], rho_range[1], num=nb_rho_values)
+        
+        # Axis 2: Density Ratio (Volume)
+        # 0.1 (Sparse) to 3.0 (Saturated)
+        ratio_range = cfg["networks"][dataset_name]["density_ratio_range"]
+        nb_ratio_values = cfg["networks"][dataset_name]["nb_ratio_values"]
+        ratiolist = np.linspace(ratio_range[0], ratio_range[1], num=nb_ratio_values)
+        
+        avg_edge_size = 3
+        rng = np.random.default_rng(seed)
+        
+        Hlist = []
+        
+        # --- NESTED SWEEP ---
+        # Order: For each Structure (rho), test all Densities (ratio)
+        for rho in rholist:
+            for ratio in ratiolist:
+                
+                # 1. Determine Target Volume (M)
+                current_avg_degree = int(n * ratio)
+                if current_avg_degree < 1: current_avg_degree = 1
+                
+                # 2. Assign Groups
+                g1 = {i: i % num_groups for i in range(n)}
+                
+                total_volume = n * current_avg_degree
+                num_edges = int(total_volume / avg_edge_size)
+                if num_edges < num_groups: num_edges = num_groups
+                g2 = {i: i % num_groups for i in range(num_edges)}
+                
+                # 3. Generate Degrees (Poisson)
+                k1_vals = rng.poisson(current_avg_degree, n)
+                k1_vals = np.maximum(k1_vals, 1)
+                
+                k2_vals = rng.poisson(avg_edge_size, num_edges)
+                k2_vals = np.maximum(k2_vals, 2)
+                
+                # Match Sums (k1 vs k2)
+                diff = sum(k1_vals) - sum(k2_vals)
+                if diff > 0:
+                    indices = rng.choice(num_edges, diff, replace=True)
+                    for i in indices: k2_vals[i] += 1
+                elif diff < 0:
+                    indices = rng.choice(n, abs(diff), replace=True)
+                    for i in indices: k1_vals[i] += 1
+                
+                k1 = {i: v for i, v in enumerate(k1_vals)}
+                k2 = {i: v for i, v in enumerate(k2_vals)}
+                M = sum(k1_vals)
+                
+                # 4. Construct Omega (Mixing Matrix)
+                # Calculates how much mass is on Diagonal (A) vs Off-Diagonal (B)
+                omega = np.zeros((num_groups, num_groups))
+                
+                # Random Baseline Share per cell
+                base_share = M / (num_groups * num_groups) 
+                
+                if rho >= 0:
+                    # ASSORTATIVE: Boost Diagonal
+                    # Mass on diagonal scales from Random (M/k) to Full (M)
+                    # p_in = base_share * (1 + rho*(k-1))
+                    p_in = base_share * (1 + rho * (num_groups - 1))
+                    if num_groups > 1:
+                        p_out = (M - (p_in * num_groups)) / (num_groups * (num_groups - 1))
+                    else:
+                        p_out = 0
+                else:
+                    # DISASSORTATIVE: Deplete Diagonal
+                    # Mass on diagonal scales from Random (M/k) to Zero
+                    factor = abs(rho)
+                    p_in = base_share * (1 - factor)
+                    if num_groups > 1:
+                        p_out = (M - (p_in * num_groups)) / (num_groups * (num_groups - 1))
+                    else:
+                        p_out = 0
+
+                # Fill Matrix
+                for i in range(num_groups):
+                    for j in range(num_groups):
+                        omega[i, j] = p_in if i == j else p_out
+                
+                # Rounding Fix
+                omega_sum = np.sum(omega)
+                omega[0, 0] += (M - omega_sum)
+                
+                # 5. Generate & Clean
+                try:
+                    H = xgi.dcsbm_hypergraph(k1, k2, g1, g2, omega, seed=seed)
+                    
+                    # Cleanup invalid edges (<2 nodes)
+                    invalid_edges = [e for e in H.edges if len(H.edges.members(e)) < 2]
+                    if invalid_edges:
+                        H.remove_edges_from(invalid_edges)
+
+                    if H.num_edges == 0:
+                        print(f"Warning: Empty Graph at rho={rho:.2f}, ratio={ratio:.2f}")
+                        # Append empty H to maintain list alignment, or handle in analysis
+                        
+                    Hlist.append(H)
+                    
+                except Exception as e:
+                    print(f"Gen Failed (rho={rho:.2f}, ratio={ratio:.2f}): {e}")
+                    # You might want to append None or an empty graph to keep indices aligned
+
+        return Hlist, None, None, None, None, None
+
     else:
         raise ValueError(f"Unknown dataset name: {dataset_name}")
 
@@ -1632,3 +1947,266 @@ def get_selected_hyperedge_ids(H, selected_hyperedges):
         results = list(executor.map(check_edge, H.edges))
 
     return [edge for edge in results if edge is not None]
+
+
+def plot_clustering_across_splits(split_list, output_path="cc_progression.png"):
+    """
+    Plots the mean local clustering coefficient across a sequence of hypergraph splits.
+    
+    Parameters:
+    - split_list: A list of (Eo, Em) tuples, where Eo is the observed edge list.
+    - output_path: Filename for the saved plot.
+    """
+    clustering_values = []
+    split_indices = list(range(len(split_list)))
+
+    for s_idx, split in enumerate(split_list):
+        Eo, _ = split # We only analyze the observed hypergraph (Eo)
+        
+        # 1. Initialize the XGI hypergraph
+        H = xgi.Hypergraph()
+        H.add_edges_from(Eo)
+        
+        # 2. Compute local clustering coefficients
+        # Returns a dict: {node_id: value}
+        cc_dict = xgi.local_clustering_coefficient(H)
+        
+        # 3. FIX: Cast dict_values to list before computing mean
+        if cc_dict:
+            mean_cc = np.mean(list(cc_dict.values()))
+        else:
+            mean_cc = 0.0
+            
+        clustering_values.append(mean_cc)
+        print(f"Split {s_idx}: Mean CC = {mean_cc:.4f}")
+
+    # --- PLOTTING ---
+    plt.figure(figsize=(10, 5))
+    plt.plot(split_indices, clustering_values, marker='s', markersize=6, 
+             linestyle='-', linewidth=2, color='#e67e22', label='Local CC')
+    
+    # Styling
+    plt.title("Hypergraph Structural Evolution: Clustering Coefficient", fontsize=14)
+    plt.xlabel("Split Index", fontsize=12)
+    plt.ylabel("Mean Clustering Coefficient", fontsize=12)
+    plt.grid(True, which='both', linestyle='--', alpha=0.5)
+    plt.xticks(split_indices)
+    plt.legend()
+    
+    plt.tight_layout()
+    if output_path:
+        os.makedirs(output_path, exist_ok=True)
+        plt.savefig(os.path.join(output_path,'clustering_coefficient.png'))
+    plt.show()
+
+    return clustering_values
+
+
+def calculate_custom_cc(H):
+    """
+    Calculates Ci based on the formula: 
+    Ci = (actual edges among neighbors) / (all possible edges size 2 to |N(i)|)
+   
+    """
+    nodes = list(H.nodes)
+    cc_dict = {}
+    
+    # Pre-fetch all edges as sets for membership testing
+    # We only care about edges with size >= 2
+    all_edges = [set(H.edges.members(e)) for e in H.edges if len(H.edges.members(e)) >= 2]
+
+    for i in nodes:
+        # N(i): nodes that share at least one hyperedge with i (excluding i)
+        neighbors = set(H.nodes.neighbors(i))
+        K = len(neighbors)
+
+        # If there are fewer than 2 neighbors, no hyperedge of size >= 2 can exist
+        if K < 2:
+            cc_dict[i] = 0.0
+            continue
+
+        # 1. Count existing hyperedges that are entirely contained within N(i)
+        #
+        actual_count = sum(1 for e in all_edges if e.issubset(neighbors))
+
+        # 2. Calculate all possible hyperedges from size 2 to K
+        # Formula: 2^K - (size 0) - (size 1) = 2^K - 1 - K
+        #
+        possible_count = (2**K) - K - 1
+
+        cc_dict[i] = actual_count / possible_count if possible_count > 0 else 0.0
+    
+    return cc_dict
+
+def plot_ws_clustering_across_splits(split_list, output_path="cc_progression"):
+    """
+    Plots the mean clustering coefficient across splits using the custom formula.
+   
+    """
+    clustering_values = []
+    split_indices = list(range(len(split_list)))
+
+    for s_idx, split in enumerate(split_list):
+        Eo, _ = split 
+        
+        H = xgi.Hypergraph()
+        H.add_edges_from(Eo)
+        
+        # Calculate local Ci and then average them for C
+        cc_dict = calculate_custom_cc(H)
+        
+        if cc_dict:
+            mean_cc = np.mean(list(cc_dict.values()))
+        else:
+            mean_cc = 0.0
+            
+        clustering_values.append(mean_cc)
+        print(f"Split {s_idx}: Mean CC (Size 2 to |N(i)|) = {mean_cc:.6f}")
+
+    # Normalize clustering coefficients
+    clustering_values = clustering_values / clustering_values[0]
+    # --- PLOTTING ---
+    plt.figure(figsize=(10, 5))
+    plt.plot(split_indices, clustering_values, marker='o', markersize=6, 
+             linestyle='-', linewidth=2, color='#2980b9', label='Custom CC')
+    
+    plt.title("Hypergraph Evolution: Neighborhood Density (Size 2 to K)", fontsize=14)
+    plt.xlabel("Split Index", fontsize=12)
+    plt.ylabel("Mean Clustering Coefficient $C$", fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.xticks(split_indices)
+    plt.legend()
+    
+    plt.tight_layout()
+    
+    # Handle directory and filename
+    if output_path:
+        os.makedirs(output_path, exist_ok=True)
+        save_file = os.path.join(output_path, 'custom_ws_clustering_coefficient.png')
+        plt.savefig(save_file)
+        print(f"Plot saved to: {save_file}")
+        
+    plt.show()
+
+    return clustering_values
+
+
+
+
+
+import xgi
+import random
+from math import log, floor, comb
+from itertools import combinations
+from tqdm.auto import tqdm  # Works in both scripts and Jupyter notebooks
+
+def fast_random_hypergraph(n, ps, order=None, seed=None, max_comb=None, show_progress=True):
+    if seed is not None:
+        random.seed(seed)
+    
+    H = xgi.Hypergraph()
+    H.add_nodes_from(range(n))
+
+    # Outer loop for different edge orders
+    order_iterator = zip(order, ps)
+    if show_progress:
+        order_iterator = tqdm(list(order_iterator), desc="Orders", leave=True)
+
+    for d, p in order_iterator:
+        if p <= 0:
+            continue
+            
+        k = d + 1
+        if max_comb is not None:
+            max_index = min(comb(n, k),max_comb)
+        else:
+            max_index = comb(n, k)
+        
+        if p == 1:
+            H.add_edges_from(combinations(range(n), k))
+            continue
+
+        log_1_p = log(1.0 - p)
+        edges_to_add = []
+        current_index = floor(log(random.random()) / log_1_p)
+        
+        # Inner progress bar tracking the index skip-counting
+        pbar = None
+        if show_progress:
+            pbar = tqdm(total=max_index, desc=f"Order {d}", unit="edge_pos", leave=False)
+
+        while current_index < max_index:
+            edge = _index_to_edge_comb(current_index, n, k)
+            edges_to_add.append(edge)
+            
+            if len(edges_to_add) >= 1000:
+                H.add_edges_from(edges_to_add)
+                edges_to_add = []
+            
+            # Calculate next jump
+            jump = floor(log(random.random()) / log_1_p) + 1
+            prev_index = current_index
+            current_index += jump
+            
+            # Update progress bar by the size of the jump
+            if pbar:
+                pbar.update(min(jump, max_index - prev_index))
+
+        if pbar:
+            pbar.close()
+
+        if edges_to_add:
+            H.add_edges_from(edges_to_add)
+
+    # return main component
+    H_gcc = xgi.largest_connected_hypergraph(H)
+    return H_gcc
+
+def _index_to_edge_comb(index, n, m):
+    """Generate a hyperedge from an index given the number of nodes and size of hyperedges.
+
+    Imagine that there is a hypergraph with 4 nodes and an edge size of 3.
+    We write out each edge incrementing the last entry first, followed by the
+    second-to-last entry and so on, with each edge corresponding to an index
+    starting at zero. For example, (0, 1, 2) has index 0, (0, 1, 3) has index 0,
+    (0, 2, 3) has index 2, and (1, 2, 3) has index 3. This function will, for instance,
+    return (0, 2, 3) for index 2, network size 4, and edge size 3.
+
+
+    In this function, we prohibit multiedges, so each edge corresponds to a
+    unique index.
+
+    Parameters
+    ----------
+    index : int >= 0
+        The index of the hyperedge in the list of all possible hyperedges.
+    n : int > 0
+        The number of nodes
+    m : int > 0
+        The hyperedge size.
+
+    Returns
+    -------
+    list
+        The hyperedge to which that index corresponds
+
+    See Also
+    --------
+    _index_to_edge_partition
+    _index_to_edge_prod
+
+    References
+    ----------
+    https://math.stackexchange.com/questions/1227409/indexing-all-combinations-without-making-list
+    """
+    c = []
+    r = index + 1  # makes it zero indexed
+    j = -1
+    for s in range(1, m + 1):
+        cs = j + 1
+        while r - comb(n - 1 - cs, m - s) > 0:
+            r -= comb(n - 1 - cs, m - s)
+            cs += 1
+        c.append(cs)
+        j = cs
+    return c

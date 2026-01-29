@@ -10,14 +10,16 @@ import matplotlib.pyplot as plt
 from collections import defaultdict
 import os
 from src.utils.utils import compute_hyperedge_scores_steps, generate_connected_Em_Eo_split_from_H_list
-from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, write_comprehensive_report, summarize_performances, summarize_hypergraph_performance
-
+from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, plot_jaccard_distribution_evolution, summarize_performances, summarize_hypergraph_performance, summarize_performances_two_folders, investigate_model_superiority, analyze_shortest_paths, analyze_crossover_points, analyze_centrality_disparity, analyze_degree_assortativity, analyze_assortativity_by_regime, analyze_hierarchical_scaling_hypergraph, plot_regime_distributions, analyze_synthetic_structural_evolution, analyze_synthetic_global_topology, analyze_synthetic_2d_regimes, analyze_synthetic_structural_evolution_per_split, analyze_crossover_points_per_split, summarize_hypergraph_splits, plot_total_win_rates_across_splits
+from src.utils.hypergraph_utils import create_hypergraph
 from collections import defaultdict
 import os
 import matplotlib.pyplot as plt
 from collections import Counter
 import scipy.sparse as sp
-
+from pathlib import Path
+import seaborn as sns
+import matplotlib.patches as patches
 
 def generate_connected_Em_Eo_split_old(hyperedges, num_trials=10, ratio=0.1, seed=42):
     """
@@ -449,67 +451,152 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
 
 
 
-def diagnostic(splits, edge_role_mapping, cfg, K, size_range):
+def run_diagnostic_TASK_2(cfg):
 
-    if 'watts_strogatz' not in cfg.networks.dataset_name:
-        plot_corpus_degree_distribution("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",cfg)
-        ### Setup experiment scoring parameters ###
-        res_struct = analyze_structural_drivers_of_multi_k(
-            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-            cfg=cfg,
+    # Datasets to process
+    diag_type = cfg.diagnostics.diagnostics_type
+    datasets = cfg['diagnostics'][diag_type]['datasets']
+    RESULTS_ROOT = Path("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic")
+    results_summary = {}
+
+    for dataset_name in datasets:
+        ## Reset directories
+        input_dir = cfg['diagnostics'][diag_type]['input_dir']
+        output_dir = cfg['diagnostics'][diag_type]['output_dir']
+
+        print(f"Running TASK 2 Diagnostic on dataset: {dataset_name}")
+        results_dir = RESULTS_ROOT / dataset_name / "no_hubs_removed"
+        hyper_clique_dir = results_dir / "beaming_deterministic_Hyperwalk_Clique"
+        edvw_dir = results_dir / "beaming_deterministic_EDVW_Hypergraph"
+        base_path = cfg['diagnostics'][diag_type]['non_markov_P_Path']
+        size_bins = cfg['diagnostics'][diag_type]['size_bins']
+        input_dir = os.path.join(input_dir, dataset_name)
+        output_dir = os.path.join(output_dir, dataset_name)
+        # 1. Load the Hypergraph using your custom loader
+
+        H_list, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
+            input_dir, dataset_name, cfg
         )
-        res_hub = analyze_k_selection_vs_hub_density(
-            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-            cfg=cfg,
-        )
-        res_impact = analyze_single_vs_multi_k_impact(
-            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/",
-            cfg=cfg,
-        )
-        df_results = summarize_performances(
-            summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/no_hubs_removed/test/"
-        )
-        
-        # 2. Generate the Report
-        write_comprehensive_report(
-            res_struct, 
-            res_hub, 
-            res_impact, 
-            output_file="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/senate-bills/no_hubs_removed/beaming_deterministic/TASK2_senate_bills_Report.txt"
-        )
-
-    else:
-        summarize_hypergraph_performance(cfg,results_folder_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/",
-                                         output_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/",
-                                         plot_path=f"/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/{cfg.networks.dataset_name}/no_hubs_removed/deterministic_beaming/")
-
-    """
-    final_df, final_summary = analyze_k_strategy_per_trial(
-        summary_folder="/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/US_Cables_Clean_City/11-11-10duplicates",
-        splits=splits,
-        cfg=cfg
-    )
-    print("Final summary:")
-    print(final_summary)
-    """
-
-    try:
-        supra_results = {}
-
-        for method in scoring_methods:
-            supra_results[method] = {
-                "hyperwalk": hyperwalk_global_summary,
-                "EDVW_hyper": EDVW_hypergraph_global_summary,
-                "EDVW_clique": EDVW_clique_global_summary,
-                "random": random_global_summary,
-            }
-
-    except Exception as e:
-        print(f"Error during summary scoring: {e}")
-        return None
+        plot_corpus_degree_distribution(cfg=cfg,dataset_name=dataset_name, input_dir=input_dir)
+        summarize_hypergraph_splits(hypergraphs=H_list, dataset_name=dataset_name, output_folder=output_dir)
+        if 'watts_strogatz' not in dataset_name and 'synthetic' not in dataset_name:
+            # --- STANDARD ANALYSIS ---
 
 
-    return supra_results
+            
+            """
+            res_struct = analyze_structural_drivers_of_multi_k(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+                size_bins=size_bins
+            )
+            
+            res_hub = analyze_k_selection_vs_hub_density(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+                size_bins=size_bins
+            )
+            
+            res_impact = analyze_single_vs_multi_k_impact(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+                size_bins=size_bins
+            )
+            """
+            clique_vs_hyperwalk_comparison = analyze_crossover_points(
+                summary_folder=str(hyper_clique_dir),
+                dataset_name=dataset_name,
+                save_path=output_dir,
+                base_path=base_path
+            )
+            """
+            analyze_assortativity_by_regime_results = analyze_assortativity_by_regime(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+            )
+
+            
+            analyze_regime_features_results = plot_regime_distributions(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+            )
+            analyze_hierarchical_scaling_hypergraph_results = analyze_hierarchical_scaling_hypergraph(cfg=cfg,dataset_name=dataset_name, input_dir=input_dir)
+            pagerank_results = analyze_centrality_disparity(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+                save_path=str(hyper_clique_dir / "centrality_analysis.csv")
+            )
+
+            analyze_crossover_points_summary_results = analyze_crossover_points_summary(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+                save_path=str(hyper_clique_dir / "summary_analysis.csv")
+            )
+            
+            df_results = summarize_performances_two_folders(
+                hyperwalk_folder=str(hyper_clique_dir),
+                edvw_folder=str(edvw_dir),
+                size_bins=size_bins,
+            )
+            
+            shortest_path_results = analyze_shortest_paths(
+                summary_folder=str(hyper_clique_dir),
+                cfg=cfg,
+                dataset_name=dataset_name,
+                base_path=base_path,
+            )
+            
+            degree_assortativity_results = analyze_degree_assortativity(cfg=cfg,dataset_name=dataset_name, input_dir=input_dir)
+            # Generate the Report
+            write_comprehensive_report(
+                res_struct, 
+                res_hub, 
+                res_impact, 
+                output_file=str(hyper_clique_dir / f"TASK2_{dataset_name}_Report.txt")
+            )
+            """
+        else:
+            # WATTS-STROGATZ / SYNTHETICS HYPERGRAPHS ANALYSIS
+            det_beaming_dir = results_dir / "deterministic_beaming"
+            #plot_jaccard_distribution_evolution(dataset_name=dataset_name, graph_data_folder=base_path,output_path=det_beaming_dir) 
+            """
+            summarize_hypergraph_performance(
+                cfg,
+                results_folder_path=str(det_beaming_dir),
+                output_path=str(det_beaming_dir),
+                plot_path=str(det_beaming_dir)
+            )
+            """
+            analyze_crossover_points_results = analyze_crossover_points_per_split(
+                summary_folder=str(det_beaming_dir),
+                dataset_name=dataset_name,
+                save_path_root=str(det_beaming_dir / "crossover_analysis_split"),
+                base_path=base_path)
+            
+            #results = plot_win_rates_panel(summary_folder=str(det_beaming_dir),cfg=cfg,dataset_name=dataset_name, base_path=base_path, output_plots_path=str(det_beaming_dir))
+            plot_total_win_rates_across_splits(summary_folder=str(det_beaming_dir), dataset_name=dataset_name, output_plots_path=str(det_beaming_dir))
+            analyze_synthetic_structural_evolution_per_split(dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir)
+            #analyze_synthetic_2d_regimes(cfg=cfg, dataset_name=dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir)
+            #compare_synthetic_vs_real(cfg=cfg, dataset_name=dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir,real_results_folder='/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/')
+            #analyze_synthetic_global_topology(dataset_name=dataset_name, graph_data_folder=base_path)
+    #plot_comparative_structural_regimes(results_summary, "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/phase_diagram.png")
+
+    return None        
+
 
 
 
@@ -8296,112 +8383,6 @@ def guess_neighbors_random(Em, Vpool, trial, alpha=0.5, seed=42, report_duplicat
 
 
 
-def run_diagnostic(
-    H, 
-    edge_role_mapping, 
-    cfg,
-    K, 
-    num_folds,
-    ratio_split,
-    size_bins: Optional[List[Tuple[int, int]]] = None,  # <- safe default
-    seeds: Optional[List[int]] = None
-    ):
-
-    ### Generate Eo and Em splits for each trial ###
-    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
-
-    results_by_bin = defaultdict(list)
-    all_results = []
-
-
-    if size_bins is None or len(size_bins) == 0:
-        all_sizes_edges = [len(H.edges.members(e)) for e in H.edges]
-        size_bins = [(size,size) for size in np.unique(all_sizes_edges).tolist()]
-
-    
-    for bin_idx, size_range in enumerate(size_bins):
-        label = f"{int(size_range[0])}–{int(size_range[1])}" if size_range[1] != float('inf') else f"{int(size_range[0])}–∞"
-        print(f"\n### Size bin: {label}")
-
-        # RESET per-bin trials
-        trial_supras = []
-
-        bin_seed = seeds  # keep your seed if you prefer
-
-        diag_report = diagnostic(splits, edge_role_mapping, cfg, K, size_range)
-        
-
-        # Aggregate *only the trials of this bin*
-        print('trial_supras',trial_supras)
-        agg = aggregate_supra_results_per_fold(trial_supras)  # typo? ensure it's trial_supras
-        print('agg',agg)
-        negative_samp_method = cfg['experiments'][cfg['experiments']['experiment_type']]['negative_sampling_method']
-
-
-
-        for fold_idx, methods in agg.items():
-            for method, models in methods.items():
-                for model_name, rec in models.items():
-                    flat = _flatten_entry(rec)
-
-                    # results_by_bin (compact)
-                    results_by_bin[label].append({
-                        'K': -1,
-                        'method': method,
-                        'model': model_name,
-                        'fold': fold_idx,
-                        'level': 'per_fold',
-                        **flat,
-                    })
-
-                    # all_results (detailed with metadata)
-                    all_results.append({
-                        'experiment_type': cfg['experiments']['experiment_type'],
-                        'dataset_name': cfg['networks']['dataset_name'],
-                        'negative_sampling_method': negative_samp_method,
-                        'params_negative_sampling': cfg['experiments'][cfg['experiments']['experiment_type']][negative_samp_method]['param'],
-                        'Number_of_folds': num_trials,
-                        'Number_of_trials_per_guess': cfg['experiments'][cfg['experiments']['experiment_type']]['params']['guess_trials'],
-                        'n_passes': cfg['experiments'][cfg['experiments']['experiment_type']]['params']['n_passes'],
-                        'k_step': k_step,
-                        'k_range': str(k_range),
-                        'size_bin': label,
-                        'K': -1,
-                        'split_seeds': seeds,
-                        'split_ratio': ratio_split,
-                        'score_methods': cfg['experiments'][cfg['experiments']['experiment_type']]['score_methods'],
-                        'model': model_name,
-                        'method': method,
-                        'fold': fold_idx,
-                        'level': 'per_fold',
-                        **flat,
-                    })
-    # ---- save CSV ----
-    experiment_type = cfg['experiments']['experiment_type']
-    output_dir = cfg['experiments'][experiment_type]['output_dir']
-    os.makedirs(output_dir, exist_ok=True)
-
-    base_filename = "edge_prediction_summary.csv"
-    csv_path = os.path.join(output_dir, base_filename)
-
-    # If file exists, append a suffix number
-    if os.path.exists(csv_path):
-        counter = 1
-        base_name, ext = os.path.splitext(base_filename)
-        while True:
-            new_filename = f"{base_name}_{counter}{ext}"
-            new_csv_path = os.path.join(output_dir, new_filename)
-            if not os.path.exists(new_csv_path):
-                csv_path = new_csv_path
-                break
-            counter += 1
-
-    pd.DataFrame(all_results).to_csv(csv_path, index=False)
-    print(f"\nSaved detailed results to {csv_path}")
-
-    return results_by_bin
-
-
 from itertools import combinations
 from itertools import combinations as it_combinations
 
@@ -9567,3 +9548,104 @@ def extract_intra_edge_features(V_pres, V_miss, node_map, R, W, Eo_list):
         'distractor_volume': total_external_volume - (bridges * np.mean([len(V_miss), 1])),
         'pres_centrality': len(incident_e)
     }
+
+
+
+def plot_comparative_structural_regimes(results_dict: dict, save_path: str = None):
+    """
+    Plots the structural phase diagram for multiple datasets to resolve the 'Low Jaccard' paradox.
+    
+    Axes:
+    - X: Jaccard Similarity (Topology)
+    - Y: Log10 Degree Ratio (Hierarchy: Target / Context)
+    
+    Visualizes why 'Stars' (High Ratio) favor Clique while 'Bridges' (Low Ratio) favor Hyperwalk.
+    """
+    
+    # 1. Load and Aggregate
+    combined_dfs = []
+    print("Building Comparative Phase Diagram...")
+    
+    for name, data in results_dict.items():
+        if isinstance(data, str):
+            df = pd.read_csv(data)
+        else:
+            df = data.copy()
+            
+        df['Dataset'] = name
+        # Log ratio for plotting (Target Size relative to Context)
+        df['log_ratio'] = np.log10(df['degree_ratio'].replace(0, 0.1) + 1e-9)
+        
+        # Filter Ties to clean up plot
+        df_clean = df[df['winner'].isin(['Clique', 'Hyperwalk'])]
+        
+        # Downsample large datasets for clearer scatter plots
+        if len(df_clean) > 15000:
+            df_clean = df_clean.sample(15000, random_state=42)
+            
+        combined_dfs.append(df_clean)
+        
+    full_df = pd.concat(combined_dfs, ignore_index=True)
+
+    # 2. Setup FacetGrid
+    sns.set_style("whitegrid")
+    g = sns.FacetGrid(
+        full_df, 
+        col="Dataset", 
+        hue="winner", 
+        palette={'Clique': '#D62728', 'Hyperwalk': '#1F77B4'}, # Red vs Blue
+        col_wrap=3, 
+        height=5, 
+        aspect=1.0,
+        sharex=True, 
+        sharey=True
+    )
+
+    # 3. Scatter Plot
+    g.map(sns.scatterplot, "jaccard_mean", "log_ratio", alpha=0.5, s=15, linewidth=0)
+
+    # 4. Define Structural Zones (The "Theory")
+    # Low Jaccard Cutoff
+    J_LOW = 0.04 
+    # High Ratio Cutoff (Log10(10) = 1.0) -> Target is 10x larger than Source
+    R_HIGH = 1.0 
+    
+    for ax in g.axes.flatten():
+        # --- ZONE 1: THE STAR (US Cables) ---
+        # Low Jaccard + High Ratio -> Clique Wins (Preferential Attachment)
+        rect_star = patches.Rectangle((0, R_HIGH), J_LOW, 4.0, 
+                                      linewidth=1.5, edgecolor='red', facecolor='none', linestyle='--')
+        ax.add_patch(rect_star)
+        ax.text(0.01, 2.5, "STAR REGIME\n(Leaf -> Hub)\nClique Wins", 
+                color='darkred', fontsize=9, fontweight='bold', va='center')
+
+        # --- ZONE 2: THE BRIDGE (Email-EU) ---
+        # Low Jaccard + Low Ratio -> Hyperwalk Wins (Silo Crossing)
+        rect_bridge = patches.Rectangle((0, -2.0), J_LOW, R_HIGH + 2.0, 
+                                        linewidth=1.5, edgecolor='blue', facecolor='none', linestyle='--')
+        ax.add_patch(rect_bridge)
+        ax.text(0.01, -1.0, "BRIDGE REGIME\n(Peer -> Peer)\nHyperwalk Wins", 
+                color='darkblue', fontsize=9, fontweight='bold', va='center')
+
+        # --- ZONE 3: THE RICH CLUB (Senate) ---
+        # High Jaccard -> Clique Wins (Triadic Closure)
+        rect_club = patches.Rectangle((0.12, -2.0), 0.88, 6.0, 
+                                      linewidth=1.5, edgecolor='purple', facecolor='none', linestyle='--')
+        ax.add_patch(rect_club)
+        ax.text(0.15, 2.0, "RICH CLUB\n(Triangles)\nClique Wins", 
+                color='purple', fontsize=9, fontweight='bold', va='center')
+
+        # Formatting
+        ax.set_xlim(-0.01, 0.30) # Focus on the critical transition zone
+        ax.set_ylim(-1.5, 3.5)   # Focus on Down-prediction to strong Up-prediction
+
+    # 5. Final Polish
+    g.set_axis_labels("Jaccard Similarity (Topology)", "Log10 Degree Ratio (Hierarchy)")
+    g.add_legend(title="Best Strategy", loc='upper right')
+    g.fig.suptitle("Structural Phase Diagram: Resolving the 'Low Jaccard' Paradox", fontsize=16, fontweight='bold', y=1.05)
+
+    if save_path:
+        g.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"Phase diagram saved to: {save_path}")
+    
+    plt.show()

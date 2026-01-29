@@ -632,23 +632,34 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
         # Note: Recalculating R, W on the fly for the clique projection if needed
         _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
 
-        # --- LOADING PREVIOUS R, W (FIXED PATH as requested) ---
-        dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
-        R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
-        W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
-        
-        print(f"Loading stored matrices from: {dir_RW + 'trial_00' + str(trial)}")
-        R1 = np.load(R1_path)
-        W1 = np.load(W1_path)
+        ##
+        if 'watts_strogatz' in dataset_name or 'synthetic' in dataset_name:
+            print('Saving generated R and W matrices for WS or BA datasets')
+            dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+            RW_save_path = dir_RW + 'trial_00' + str(trial)
+            Path(RW_save_path).mkdir(parents=True, exist_ok=True)
+            np.save(RW_save_path +  '/split_' + str(split_idx) + 'R.npy', R)
+            np.save(RW_save_path + '/split_' + str(split_idx) + 'W.npy', W)
+            np.save(RW_save_path + '/split_' + str(split_idx) + 'node_map.npy', node_map)
+            np.save(RW_save_path + '/split_' + str(split_idx) + 'edge_map.npy', edge_map)
+        else:
+            # --- LOADING PREVIOUS R, W (FIXED PATH as requested) ---
+            dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+            R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
+            W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
+            
+            print(f"Loading stored matrices from: {dir_RW + 'trial_00' + str(trial)}")
+            R1 = np.load(R1_path)
+            W1 = np.load(W1_path)
 
-        from pathlib import Path
-        dir_RW_path = Path(dir_RW + 'trial_00' + str(trial))
-        node_map_saved = np.load(dir_RW_path/'node_map.npy', allow_pickle=True).item()
-        edge_map_saved = np.load(dir_RW_path/'edge_map.npy', allow_pickle=True).item()
+            from pathlib import Path
+            dir_RW_path = Path(dir_RW + 'trial_00' + str(trial))
+            node_map_saved = np.load(dir_RW_path/'node_map.npy', allow_pickle=True).item()
+            edge_map_saved = np.load(dir_RW_path/'edge_map.npy', allow_pickle=True).item()
 
-        if node_map_saved != node_map:
-            print("Warning: Generated node_map differs from saved node_map (could be a permutation or different split).")
-        print('Matrices R and W generated/loaded successfully.')
+            if node_map_saved != node_map:
+                print("Warning: Generated node_map differs from saved node_map (could be a permutation or different split).")
+            print('Matrices R and W generated/loaded successfully.')
 
         if cfg.experiments[experiment_type]['loading_NMC_RW']:
             print('Loading Non-Markovian transition matrix for Hyperwalk')    
@@ -683,7 +694,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             S_steps_EDVW_hypergraph, _ = steps_score_propflow_weighted(P_EDVW_Hyper, K) # Added for completeness if needed
         
         ### LIKEHOOD GUESSING ###
-        deg_v = np.asarray(W1.sum(axis=1), dtype=float).ravel()
+        deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
 
         degree_threshold = np.percentile(deg_v, 95)
         print(f"Degree threshold for top 5% hubs: {degree_threshold}")
@@ -711,6 +722,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             candidate_pool=None,
             verbose_edges=False,
             MAX_COMBOS_PER_EM=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_COMBOS_PER_EM'],
+            MAX_NUMBER_EDGES_TO_GUESS=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_NUMBER_EDGES_TO_GUESS'],
             include_greedy_baseline = cfg['experiments'][experiment_type]['params']['greedy_baseline']['include_greedy_baseline'],
             K_greedy_hyperwalk = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_hyperwalk'],
             K_greedy_clique = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_clique'],
