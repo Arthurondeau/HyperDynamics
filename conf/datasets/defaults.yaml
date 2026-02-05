@@ -1,0 +1,6 @@
+#Config file for the datasets 
+dataset_name: US_Cables
+output_dir: ${hydra:runtime.cwd}/datasets/${datasets.dataset_name}
+list_of_datasets: 
+  # - WORLDREP
+  # - US_Cables

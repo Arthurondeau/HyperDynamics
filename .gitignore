@@ -4,8 +4,8 @@ HyperDM/
 
 # Ignore Hydra configuration files
 outputs/
-datasets/
-networks/
+/datasets/
+/networks/
 logfile
 *.pdf
 results/
@@ -50,4 +50,4 @@ dist/
 .idea/
 
 # Ignore Experiments Outputs
-experiments/
+/experiments/
