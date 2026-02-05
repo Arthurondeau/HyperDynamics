@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 from collections import defaultdict
 import os
 from src.utils.utils import compute_hyperedge_scores_steps, generate_connected_Em_Eo_split_from_H_list
-from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, analyze_k_selection_vs_hub_density, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, plot_jaccard_distribution_evolution, summarize_performances, summarize_hypergraph_performance, summarize_performances_two_folders, investigate_model_superiority, analyze_shortest_paths, analyze_crossover_points, analyze_centrality_disparity, analyze_degree_assortativity, analyze_assortativity_by_regime, analyze_hierarchical_scaling_hypergraph, plot_regime_distributions, analyze_synthetic_structural_evolution, analyze_synthetic_global_topology, analyze_synthetic_2d_regimes, analyze_synthetic_structural_evolution_per_split, analyze_crossover_points_per_split, summarize_hypergraph_splits, plot_total_win_rates_across_splits
+from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, calculate_model_gap_with_ci, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, plot_jaccard_distribution_evolution, summarize_performances, summarize_hypergraph_performance, summarize_performances_two_folders, investigate_model_superiority, analyze_shortest_paths, analyze_crossover_points, analyze_centrality_disparity, analyze_degree_assortativity, analyze_assortativity_by_regime, analyze_hierarchical_scaling_hypergraph, plot_regime_distributions, analyze_synthetic_structural_evolution, analyze_k_selection_vs_hub_density, analyze_synthetic_2d_regimes, analyze_synthetic_structural_evolution_per_split, analyze_crossover_points_per_split, summarize_hypergraph_splits, plot_performance_comparison_across_splits, plot_phase_diagram, plot_gap_analysis
 from src.utils.hypergraph_utils import create_hypergraph
 from collections import defaultdict
 import os
@@ -450,6 +450,20 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
     return Ef
 
 
+def run_diagnostic_phase_diagram(cfg):
+    diag_type = cfg.diagnostics.diagnostics_type
+    datasets = cfg['diagnostics'][diag_type]['datasets']
+    save_dir = cfg['diagnostics'][diag_type]['save_dir']
+    plot_phase_diagram(dataset_names=datasets,save_path=save_dir)
+
+def run_size_influence(cfg):
+    diag_type = cfg.diagnostics.diagnostics_type
+    datasets = cfg['diagnostics'][diag_type]['datasets']
+    base_root = cfg['diagnostics'][diag_type]['base_root']
+    plot_gap_analysis(dataset_names=datasets,base_root=base_root)
+
+
+
 
 def run_diagnostic_TASK_2(cfg):
 
@@ -474,17 +488,19 @@ def run_diagnostic_TASK_2(cfg):
         output_dir = os.path.join(output_dir, dataset_name)
         # 1. Load the Hypergraph using your custom loader
 
+        
         H_list, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
             input_dir, dataset_name, cfg
         )
         plot_corpus_degree_distribution(cfg=cfg,dataset_name=dataset_name, input_dir=input_dir)
         summarize_hypergraph_splits(hypergraphs=H_list, dataset_name=dataset_name, output_folder=output_dir)
+        
         if 'watts_strogatz' not in dataset_name and 'synthetic' not in dataset_name:
             # --- STANDARD ANALYSIS ---
 
 
             
-            """
+            
             res_struct = analyze_structural_drivers_of_multi_k(
                 summary_folder=str(hyper_clique_dir),
                 cfg=cfg,
@@ -508,6 +524,8 @@ def run_diagnostic_TASK_2(cfg):
                 base_path=base_path,
                 size_bins=size_bins
             )
+            
+            calculate_model_gap_with_ci(summary_folder=str(hyper_clique_dir))
             """
             clique_vs_hyperwalk_comparison = analyze_crossover_points(
                 summary_folder=str(hyper_clique_dir),
@@ -515,6 +533,7 @@ def run_diagnostic_TASK_2(cfg):
                 save_path=output_dir,
                 base_path=base_path
             )
+            """
             """
             analyze_assortativity_by_regime_results = analyze_assortativity_by_regime(
                 summary_folder=str(hyper_clique_dir),
@@ -586,10 +605,14 @@ def run_diagnostic_TASK_2(cfg):
                 dataset_name=dataset_name,
                 save_path_root=str(det_beaming_dir / "crossover_analysis_split"),
                 base_path=base_path)
-            
+            plot_performance_comparison_across_splits(
+                summary_folder=str(det_beaming_dir),
+                dataset_name=dataset_name,
+                save_path=str(det_beaming_dir),
+            )
             #results = plot_win_rates_panel(summary_folder=str(det_beaming_dir),cfg=cfg,dataset_name=dataset_name, base_path=base_path, output_plots_path=str(det_beaming_dir))
-            plot_total_win_rates_across_splits(summary_folder=str(det_beaming_dir), dataset_name=dataset_name, output_plots_path=str(det_beaming_dir))
-            analyze_synthetic_structural_evolution_per_split(dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir)
+            #plot_total_win_rates_across_splits(summary_folder=str(det_beaming_dir), dataset_name=dataset_name, output_plots_path=str(det_beaming_dir))
+            #analyze_synthetic_structural_evolution_per_split(dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir)
             #analyze_synthetic_2d_regimes(cfg=cfg, dataset_name=dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir)
             #compare_synthetic_vs_real(cfg=cfg, dataset_name=dataset_name,results_folder_path=det_beaming_dir, graph_data_folder=base_path,output_path=det_beaming_dir,real_results_folder='/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic/')
             #analyze_synthetic_global_topology(dataset_name=dataset_name, graph_data_folder=base_path)

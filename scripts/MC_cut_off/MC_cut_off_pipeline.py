@@ -3,6 +3,7 @@ from src.utils.utils import (
     generate_connected_Em_Eo_split_from_H_list,
     random_walk_P_from_hyperedges,
     compute_EDVW_Hyper_P,
+    compute_clique_P,
     )
 from src.utils.MC_utils import compute_stationary_distribution
 import xgi 
@@ -65,9 +66,197 @@ def inspect_cut_off(H,
 
 
 
-
-
 def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, trial):
+    dataset_name = cfg['networks']['dataset_name']
+    experiment_type = cfg.experiments.experiment_type
+    save_dir = os.path.join(cfg['experiments'][experiment_type]['output_dir'], f'trial_00{trial}')
+    os.makedirs(save_dir, exist_ok=True)
+
+    # Dictionaries to store d(t) arrays for plotting
+    dt_history_hyper = {}
+    dt_history_clique = {}
+    
+    max_t = cfg['experiments'][experiment_type]['params'].get('max_mixing_steps', 50)
+    tol = cfg['experiments'][experiment_type]['params'].get('tol', 1e-9)
+
+    for split_idx, split in enumerate(split_list):
+        print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
+        Eo, Em = split
+
+        ##### Sanity checks ##### 
+        Heo = xgi.Hypergraph()
+        Heo.add_edges_from(Eo)
+
+        ## Check connectivity of Eo
+        components = list(xgi.connected_components(Heo))
+        if len(components) > 1:
+            raise ValueError(
+                f"Hypergraph Eo is not connected. Number of components: {len(components)}"
+            )
+        ## Check connectivity of nodes in Em
+        Hem = xgi.Hypergraph()
+        Hem.add_edges_from(Em)
+        components_Em = list(xgi.connected_components(Hem))
+        print(f"Number of components in Hem: {len(components_Em)}")
+
+        ## Check for duplicate edges in Eo
+        all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+        duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+        if duplicates:
+            raise ValueError(
+                f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
+                "This is not allowed."
+            )
+        ## Check that non edge is empty
+        if any(len(e) == 0 for e in all_edges):
+            raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+        
+        Eo = canonicalize_edge_list(Eo)    
+        edge_map, node_map = build_maps(Eo)
+        
+        # Compute Transition Matrices
+        _, R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
+        P_hyper = compute_EDVW_Hyper_P(R, W)
+        P_clique = compute_clique_P(R, W)
+
+        # 1. Compute Stationary Distribution pi for both
+        pi_hyper, _ = compute_stationary_distribution(P_hyper, tol=tol)
+        pi_clique, _ = compute_stationary_distribution(P_clique, tol=tol)
+        
+        # 2. Compute d(t) over time
+        print(f"Tracking d(t) for Split {split_idx} (Hyper vs Clique)...")
+        dt_values_hyper = []
+        dt_values_clique = []
+        
+        # Initial P^0 is Identity
+        P_t_hyper = np.eye(P_hyper.shape[0])
+        P_t_clique = np.eye(P_clique.shape[0])
+        
+        for t in range(max_t):
+            # --- Hyper ---
+            tv_dist_hyper = 0.5 * np.sum(np.abs(P_t_hyper - pi_hyper), axis=1)
+            d_t_hyper = np.max(tv_dist_hyper)
+            dt_values_hyper.append(d_t_hyper)
+
+            # --- Clique ---
+            tv_dist_clique = 0.5 * np.sum(np.abs(P_t_clique - pi_clique), axis=1)
+            d_t_clique = np.max(tv_dist_clique)
+            dt_values_clique.append(d_t_clique)
+            
+            # Step forward
+            P_t_hyper = P_t_hyper @ P_hyper
+            P_t_clique = P_t_clique @ P_clique
+            
+            # Optimization: break if BOTH are mixed
+            if d_t_hyper < 1e-10 and d_t_clique < 1e-10:
+                remaining = max_t - len(dt_values_hyper)
+                dt_values_hyper.extend([0.0] * remaining)
+                dt_values_clique.extend([0.0] * remaining)
+                break
+        
+        # Safety pad
+        if len(dt_values_hyper) < max_t:
+            remaining = max_t - len(dt_values_hyper)
+            dt_values_hyper.extend([0.0] * remaining)
+            dt_values_clique.extend([0.0] * remaining)
+        
+        dt_history_hyper[split_idx] = dt_values_hyper
+        dt_history_clique[split_idx] = dt_values_clique
+
+    # Plot the full history curves (Hyper=Solid, Clique=Dashed)
+    plt.figure(figsize=(12, 7))
+    colors = cm.viridis(np.linspace(0, 1, len(dt_history_hyper)))
+
+    for i, split_idx in enumerate(dt_history_hyper.keys()):
+        plt.plot(range(max_t), dt_history_hyper[split_idx], 
+                 color=colors[i], alpha=0.8, lw=1.5, linestyle='-')
+        plt.plot(range(max_t), dt_history_clique[split_idx], 
+                 color=colors[i], alpha=0.8, lw=1.5, linestyle='--')
+
+    sm = plt.cm.ScalarMappable(cmap=cm.viridis, norm=plt.Normalize(vmin=0, vmax=len(dt_history_hyper)-1))
+    sm.set_array([])
+    cbar = plt.colorbar(sm, pad=0.02)
+    cbar.set_label('Split Index', rotation=270, labelpad=15)
+
+    plt.axhline(y=0.25, color='red', linestyle=':', alpha=0.6, label='Threshold (1/4)')
+    plt.yscale('log')
+    plt.xlabel('Time Step (t)')
+    plt.ylabel('d(t)')
+    plt.title(f'Mixing Convergence - Trial {trial}\n(Solid=Hyper, Dashed=Clique)')
+    plt.grid(True, which="both", ls="-", alpha=0.2)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, f'mixing_convergence_trial_{trial}_comparison.png'), dpi=300)
+    plt.show()
+
+    # Call the updated summary plotter
+    plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, threshold=0.25)
+    
+    return dt_history_hyper, dt_history_clique
+
+
+def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, threshold=0.25):
+    """
+    Plots t_mix (time to reach threshold) for each split, comparing Hyper vs Clique.
+    """
+    splits = []
+    tmix_hyper_vals = []
+    tmix_clique_vals = []
+
+    # Assuming keys are the same for both
+    for split_idx in dt_history_hyper.keys():
+        # Get d(t) arrays
+        vals_hyper = dt_history_hyper[split_idx]
+        vals_clique = dt_history_clique[split_idx]
+        
+        # Find first t where d(t) < threshold
+        tmix_h = next((t for t, val in enumerate(vals_hyper) if val < threshold), len(vals_hyper))
+        tmix_c = next((t for t, val in enumerate(vals_clique) if val < threshold), len(vals_clique))
+        
+        splits.append(split_idx)
+        tmix_hyper_vals.append(tmix_h)
+        tmix_clique_vals.append(tmix_c)
+
+    plt.figure(figsize=(10, 6))
+    
+    # Plot Hyper
+    plt.plot(splits, tmix_hyper_vals, 'bo-', label='EDVW Hyper', alpha=0.8)
+    
+    # Plot Clique
+    plt.plot(splits, tmix_clique_vals, 'rs--', label='EDVW Clique', alpha=0.8)
+    
+    plt.title(f"Mixing Time $t_{{mix}}$ per Split (Threshold={threshold}) - Trial {trial}")
+    plt.xlabel("Split Index (Increasing Hyperedge Order)")
+    plt.ylabel("Mixing Time ($t$ steps)")
+    plt.grid(True, linestyle='--', alpha=0.4)
+    plt.legend()
+
+    # Optional: Calculate Trendlines if more than 1 point
+    if len(splits) > 1:
+        # Hyper Trend
+        z_h = np.polyfit(splits, tmix_hyper_vals, 1)
+        p_h = np.poly1d(z_h)
+        plt.plot(splits, p_h(splits), "b:", alpha=0.5)
+        
+        # Clique Trend
+        z_c = np.polyfit(splits, tmix_clique_vals, 1)
+        p_c = np.poly1d(z_c)
+        plt.plot(splits, p_c(splits), "r:", alpha=0.5)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, f'tmix_scaling_trial_{trial}.png'))
+    plt.show()
+
+    ## Saving values to CSV
+    df_tmix = pd.DataFrame({
+        'split_idx': splits,
+        'tmix_hyper': tmix_hyper_vals,
+        'tmix_clique': tmix_clique_vals
+    })
+    df_tmix.to_csv(os.path.join(save_dir, f'tmix_scaling_trial_{trial}.csv'), index=False)
+    print(f"Saved t_mix comparison data to {save_dir}")
+
+
+def single_trial_cut_off_splits_old(split_list, edge_role_mapping, cfg, size_range, trial):
     dataset_name = cfg['networks']['dataset_name']
     experiment_type = cfg.experiments.experiment_type
     save_dir = os.path.join(cfg['experiments'][experiment_type]['output_dir'], f'trial_00{trial}')
@@ -115,7 +304,8 @@ def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, 
         
         _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
         P_hyper = compute_EDVW_Hyper_P(R, W)
-        
+        P_EDVW_clique = compute_clique_P(R,W)
+
         # 1. Compute Stationary Distribution pi
         pi_hyper, _ = compute_stationary_distribution(P_hyper, tol=cfg['experiments'][experiment_type]['params']['tol'])
         
@@ -181,7 +371,7 @@ def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, 
     
     return dt_history_all_splits
 
-def plot_tmix_over_splits(dt_history_all_splits, trial, save_dir, threshold=0.25):
+def plot_tmix_over_splits_old(dt_history_all_splits, trial, save_dir, threshold=0.25):
     """
     Plots t_mix (time to reach threshold) for each split.
     """
@@ -220,3 +410,5 @@ def plot_tmix_over_splits(dt_history_all_splits, trial, save_dir, threshold=0.25
     ## saving values
     df_tmix_values = pd.DataFrame(tmix_values)
     df_tmix_values.to_csv(os.path.join(save_dir, f'tmix_scaling_trial_{trial}.csv'))
+    print(f"Saved t_mix data to {save_dir}")
+    return None

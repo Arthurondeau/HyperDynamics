@@ -2,7 +2,7 @@ import hydra
 from omegaconf import DictConfig
 from src.hypergraph_generation import generate_hypergraph
 import xgi
-from diagnostic_TASK2_pipeline import run_diagnostic_TASK_2
+from diagnostic_TASK2_pipeline import run_diagnostic_TASK_2, run_diagnostic_phase_diagram, run_size_influence
 
 
 @hydra.main(config_path="../../conf", config_name="defaults", version_base="1.1")
@@ -23,9 +23,15 @@ def main(cfg: DictConfig):
     
     if diagnostics_type == 'TASK_2':
         run_diagnostic_TASK_2(cfg)
+
+    elif diagnostics_type == 'Phase_diagram':
+        run_diagnostic_phase_diagram(cfg)
+
+    elif diagnostics_type == 'size_influence':
+        run_size_influence(cfg)
     else:
         raise ValueError(f"Diagnostics type '{diagnostics_type}' is not recognized or not implemented.")
-
+        
 
 
 if __name__ == "__main__":

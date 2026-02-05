@@ -7,6 +7,9 @@ from omegaconf import DictConfig
 import numpy as np
 from scipy.special import comb
 import matplotlib.pyplot as plt
+import random
+from math import comb, log, floor
+from tqdm import tqdm
 
 def deduplicate_preserve_order(items):
     seen = set()
@@ -1411,14 +1414,45 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         seed = cfg["networks"][dataset_name]["seed"]
         Hlist = []
         for p in plist:
+            print('p',p)
             H_union = xgi.Hypergraph()
             for d in orders_list:
                 l = int(d / lratio)
                 H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
             Hlist.append(H_union)
-
+            orders = H_union.edges.order.aslist()
+        print('Hlist length', len(Hlist))
         return Hlist, None, None, None, None, None
 
+    elif 'synthetic_heterogeneous_watts_strogatz_overlap_hypergraph' in dataset_name: 
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]        
+        k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        lratio_min = cfg["networks"][dataset_name]["lratio_min"] # Overlap between edges
+        lratio_max = cfg["networks"][dataset_name]["lratio_max"] # Overlap between edges
+
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+
+        nb_l_values = cfg["networks"][dataset_name]["nb_l_values"]
+        lratio_list = np.linspace(lratio_min,lratio_max,num=nb_l_values)
+        orders_list = np.arange(min_order,max_order+1,step=order_step)
+        print('order list',orders_list)
+        print('lratio_list', lratio_list)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = []
+        for lratio in lratio_list:
+            print('p',p)
+            H_union = xgi.Hypergraph()
+            for d in orders_list:
+                l = int(d / lratio)
+                H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
+            Hlist.append(H_union)
+            orders = H_union.edges.order.aslist()
+        print('Hlist length', len(Hlist))
+        return Hlist, None, None, None, None, None
+    
 
     
     elif 'synthetic_watts_strogatz_hypergraph_node' in dataset_name:
@@ -1490,6 +1524,8 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         orders_list = np.arange(min_order,max_order,step=order_step)
         Hlist = [fast_random_hypergraph(n=n,order=orders_list,ps=[p]*len(orders_list), seed=seed, max_comb=max_comb ) for p in plist]
 
+
+        print('plist', plist)
         ## Check validity of hypergraphs 
         for idx, p in enumerate(plist):
             H = Hlist[idx]
@@ -1498,7 +1534,445 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                Warning(f"Generated hypergraph at p={p} for graph {idx} with {H.num_nodes} nodes and {H.num_edges} edges may be disconnected. Consider increasing p or n.")
 
         return Hlist, None, None, None, None, None
+    
+    elif 'synthetic_random_hypergraph_custom_jaccard' in dataset_name:
 
+        # --- Load Config ---
+        c = cfg["networks"][dataset_name]
+        n = c["n"]
+        min_order = c["min_order"]
+        max_order = c["max_order"]
+        order_step = c["order_step"]
+        seed = c["seed"]
+        max_comb = c["max_comb"]
+        
+        # Ranges for Random Search
+        pmin = c["pmin"]
+        pmax = c["pmax"]
+        
+        # How many random combinations to try?
+        # Use nb_p_values to control the number of trials
+        n_trials = c["nb_p_values"] 
+        target_jaccard = c["jaccard_range"] # e.g. [0.0, 0.5]
+
+        # ---------------------------------------------------------
+        # 1. HELPER: Fast Jaccard Estimation (Robust)
+        # ---------------------------------------------------------
+        def estimate_jaccard_stats(H, n_samples=200):
+            """Returns (min, mean, max) Jaccard index estimated from random pairs."""
+            if H.num_edges == 0: return 0.0, 0.0, 0.0
+
+            # --- FIX: Use H.nodes directly to handle non-contiguous IDs ---
+            adj = {n: set() for n in H.nodes} 
+            
+            # Build adjacency (sets of neighbors)
+            for edge in H.edges.members():
+                edge_members = list(edge)
+                for node in edge_members:
+                    if node in adj:
+                        adj[node].update(edge_members)
+            
+            scores = []
+            
+            # Sample random edges
+            all_edges = list(H.edges.members())
+            n_to_sample = min(len(all_edges), n_samples)
+            sampled_edges = random.sample(all_edges, n_to_sample)
+            
+            for edge in sampled_edges:
+                edge = list(edge)
+                if len(edge) < 2: continue
+                
+                # Pick 2 random nodes (simulating overlap check)
+                try:
+                    u, v = random.sample(edge, 2)
+                except ValueError:
+                    continue 
+                
+                if u not in adj or v not in adj: continue
+
+                nu = adj[u]
+                nv = adj[v]
+                
+                intersection = len(nu.intersection(nv))
+                union = len(nu.union(nv))
+                
+                if union > 0:
+                    scores.append(intersection / union)
+                else:
+                    scores.append(0.0)
+            
+            if not scores: return 0.0, 0.0, 0.0
+            return np.min(scores), np.mean(scores), np.max(scores)
+
+        # ---------------------------------------------------------
+        # 2. OPTIMIZER: Random Search for Best 'ps' Vector
+        # ---------------------------------------------------------
+        print(f"--- Optimizing {dataset_name} ---")
+        print(f"Goal: Jaccard Range {target_jaccard}")
+        print(f"Strategy: Random Search ({n_trials} trials)")
+        print(f"Constraint: p in [{pmin}, {pmax}] for each order independently")
+        
+        orders_list = np.arange(min_order, max_order + 1, step=order_step)
+        
+        best_H = None
+        best_score = float('inf')
+        best_ps = []
+        best_stats = (0,0,0)
+
+        # Use fixed seed for reproducibility of the SEARCH itself
+        rng = np.random.default_rng(seed)
+
+        for trial_i in tqdm(range(n_trials), desc="Searching Combinations"):
+            
+            # --- GENERATE RANDOM PS VECTOR ---
+            # For each order, pick a p independently between pmin and pmax.
+            # We use Log-Uniform sampling because probabilities vary by orders of magnitude.
+            # If pmin=0.001 and pmax=0.1, we want to explore 0.001, 0.01, 0.1 equally.
+            
+            exponent_min = np.log10(pmin)
+            exponent_max = np.log10(pmax)
+            
+            random_exponents = rng.uniform(exponent_min, exponent_max, size=len(orders_list))
+            ps_candidate = 10 ** random_exponents
+            
+            # Convert numpy array to list for generator
+            ps_candidate = ps_candidate.tolist()
+            
+            # Explicit Sanity Check: Ensure no p causes crashes
+            ps_clean = []
+            for p in ps_candidate:
+                if p < 1e-15: p = 0.0
+                if p > 1.0: p = 1.0
+                ps_clean.append(p)
+
+            # --- GENERATE GRAPH ---
+            # We use the clean ps list
+            H_curr = fast_random_hypergraph(
+                n=n, 
+                order=orders_list, 
+                ps=ps_clean, 
+                seed=seed + trial_i, # Vary seed for graph generation each time
+                max_comb=max_comb, 
+                show_progress=False
+            )
+
+            if H_curr.num_edges == 0: continue
+
+            # --- EVALUATE ---
+            j_min, j_mean, j_max = estimate_jaccard_stats(H_curr)
+            
+            # Score: Distance from target range [t_min, t_max]
+            t_min, t_max = target_jaccard
+            
+            # 1. Coverage Error: Are we covering the boundaries?
+            # We want j_min <= t_min (so we cover the low end)
+            # We want j_max >= t_max (so we cover the high end)
+            err_min = max(0, j_min - t_min) 
+            err_max = max(0, t_max - j_max) 
+            
+            # 2. Centering Error: Is the mean somewhat in the middle?
+            # This prevents finding a graph that is just a flat line at 0.0 or 0.5
+            center = (t_min + t_max) / 2
+            err_mean = abs(j_mean - center)
+            
+            # Total Error (Weighted)
+            total_err = err_min + err_max + (err_mean * 0.2)
+
+            if total_err < best_score:
+                best_score = total_err
+                best_H = H_curr
+                best_ps = ps_clean
+                best_stats = (j_min, j_mean, j_max)
+                
+                # Early stopping if perfect
+                if err_min < 0.01 and err_max < 0.01:
+                    print(f"Found perfect match at trial {trial_i}!")
+                    break
+
+        print("\n=== OPTIMIZATION RESULTS ===")
+        print(f"Best Error: {best_score:.4f}")
+        print(f"Jaccard Stats: Min={best_stats[0]:.3f}, Mean={best_stats[1]:.3f}, Max={best_stats[2]:.3f}")
+        print("Best Probability Vector (ps):")
+        print([f"{p:.5f}" for p in best_ps])
+
+        # Return format
+        Hlist = [best_H]
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_random_hypergraph_custom_jaccard_decay' in dataset_name:
+        import random
+        from math import comb, log, floor
+        from tqdm import tqdm
+        import xgi
+
+        # --- Load Config ---
+        c = cfg["networks"][dataset_name]
+        n = c["n"]
+        min_order = c["min_order"]
+        max_order = c["max_order"]
+        order_step = c["order_step"]
+        seed = c["seed"]
+        max_comb = c["max_comb"]
+        
+        # Search ranges
+        pmin = c["pmin"]
+        pmax = c["pmax"]
+        nb_p_values = c["nb_p_values"]
+        target_jaccard = c["jaccard_range"] # e.g. [0.0, 0.5]
+
+ # ---------------------------------------------------------
+        # 1. HELPER: Fast Jaccard Estimation (Clique Projection)
+        # ---------------------------------------------------------
+        def estimate_jaccard_stats(H, n_samples=200):
+            """Returns (min, mean, max) Jaccard index estimated from random pairs."""
+            if H.num_edges == 0: return 0.0, 0.0, 0.0
+
+            # --- FIX: Use H.nodes directly to handle non-contiguous IDs ---
+            adj = {n: set() for n in H.nodes} 
+            
+            # Build adjacency (sets of neighbors)
+            for edge in H.edges.members():
+                # XGI edges can be frozen sets; convert to list for iteration
+                edge_members = list(edge)
+                for node in edge_members:
+                    # Update neighbors for 'node' with all other nodes in this edge
+                    if node in adj:
+                        adj[node].update(edge_members)
+            
+            scores = []
+            
+            # Sample random edges to simulate "missing/preserved" split logic
+            all_edges = list(H.edges.members())
+            # Safety check if graph has fewer edges than n_samples
+            n_to_sample = min(len(all_edges), n_samples)
+            sampled_edges = random.sample(all_edges, n_to_sample)
+            
+            for edge in sampled_edges:
+                edge = list(edge)
+                if len(edge) < 2: continue
+                
+                # Pick 2 random nodes from this edge (simulating overlap check)
+                try:
+                    u, v = random.sample(edge, 2)
+                except ValueError:
+                    continue # Should not happen with len check, but safe
+                
+                # Verify nodes exist in GCC (sanity check)
+                if u not in adj or v not in adj:
+                    continue
+
+                nu = adj[u]
+                nv = adj[v]
+                
+                intersection = len(nu.intersection(nv))
+                union = len(nu.union(nv))
+                
+                if union > 0:
+                    scores.append(intersection / union)
+                else:
+                    scores.append(0.0)
+            
+            if not scores: return 0.0, 0.0, 0.0
+            return np.min(scores), np.mean(scores), np.max(scores)
+
+        # ---------------------------------------------------------
+        # 2. OPTIMIZER: Find Best Probability Curve
+        # ---------------------------------------------------------
+        print(f"--- Optimizing {dataset_name} for Jaccard Range {target_jaccard} ---")
+        
+        # Search Space
+        # 1. Base Probability (for order 2): Logspace from pmin to pmax
+        base_probs = np.logspace(np.log10(pmin), np.log10(pmax), num=nb_p_values)
+        
+        # 2. Structure Factors (Decay): How much p drops as order increases
+        # 0.0 = Uniform (Your old way), 3.0 = Strong decay (Structure)
+        decay_factors = [1.5, 2.0, 2.5, 3.0] 
+        
+        orders_list = np.arange(min_order, max_order + 1, step=order_step)
+        
+        best_H = None
+        best_score = float('inf')
+        best_params = {}
+
+        # Grid Search Loop
+        for decay in tqdm(decay_factors, desc="Structure Search"):
+            for base_p in base_probs:
+                
+                # --- Construct 'ps' List ---
+                # We calculate a specific probability for each order in 'orders_list'
+                ps_candidate = []
+                for d in orders_list:
+                    k = d + 1
+                    
+                    # Logic: Probability decreases as order increases to prevent clique explosion
+                    # Formula: p_k = p_base * (min_k / k)^decay
+                    scaling_factor = ((min_order + 1) / k) ** decay
+                    
+                    # Target probability
+                    raw_p = base_p * scaling_factor
+                    
+                    # IMPORTANT: Normalize by Combinations C(n,k)?
+                    # If we don't, large edges become statistically impossible or explode.
+                    # A standard approach for random hypergraphs is to keep expected DEGREE constant.
+                    # To do that, we usually need p to drop significantly.
+                    # The formula above handles the "physics", now we just clamp it.
+                    
+                    # Sanitize p to avoid ZeroDivision in your generator
+                    if raw_p < 1e-15: 
+                        p = 0.0
+                    else:
+                        p = min(1.0, raw_p)
+                    
+                    ps_candidate.append(p)
+
+                # --- Generate ---
+                # We use your generator exactly as defined
+                H_curr = fast_random_hypergraph(
+                    n=n, 
+                    order=orders_list, 
+                    ps=ps_candidate, 
+                    seed=seed, 
+                    max_comb=max_comb, 
+                    show_progress=False
+                )
+
+                if H_curr.num_edges == 0: continue
+
+                # --- Evaluate ---
+                j_min, j_mean, j_max = estimate_jaccard_stats(H_curr)
+                
+                # Score: Distance from target range [target_min, target_max]
+                t_min, t_max = target_jaccard
+                
+                # We penalize if the max observed jaccard is LOWER than target max
+                # We penalize if the min observed jaccard is HIGHER than target min
+                # We want the distribution to STRETCH across the range.
+                
+                err_min = max(0, j_min - t_min) # We want j_min <= t_min
+                err_max = max(0, t_max - j_max) # We want j_max >= t_max
+                
+                # Bonus: Penalize if mean is too far from center
+                center = (t_min + t_max) / 2
+                err_mean = abs(j_mean - center)
+                
+                total_err = err_min + err_max + (err_mean * 0.5)
+
+                if total_err < best_score:
+                    best_score = total_err
+                    best_H = H_curr
+                    best_params = {'base_p': base_p, 'decay': decay, 'stats': (j_min, j_mean, j_max)}
+
+        print(f"Optimal Parameters Found: Base P={best_params['base_p']:.4f}, Decay={best_params['decay']}")
+        print(f"Resulting Jaccard Stats: Min={best_params['stats'][0]:.3f}, Mean={best_params['stats'][1]:.3f}, Max={best_params['stats'][2]:.3f}")
+
+        # Return format expected by your pipeline
+        # Hlist is a list of 1 graph (the best one)
+        Hlist = [best_H]
+        
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_random_hypergraph_decay_probability' in dataset_name: 
+        from math import comb
+
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]
+        
+        # We treat these as "Target Average Degree" (k) for the smallest order
+        k_min = cfg["networks"][dataset_name]["pmin"]
+        k_max = cfg["networks"][dataset_name]["pmax"]
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        
+        seed = cfg["networks"][dataset_name]["seed"]
+        max_comb = cfg["networks"][dataset_name]["max_comb"]
+        decay_rate = cfg["networks"][dataset_name]["decay_rate"]
+        # Generate range of Target Degrees (Density)
+        target_k_list = np.linspace(k_min, k_max, num=nb_p_values)
+        orders_list = np.arange(min_order, max_order + 1, step=order_step)
+        
+        Hlist = []
+        
+        print(f"Generating {nb_p_values} hypergraphs with decay rate {decay_rate}...")
+
+        for target_avg_degree in tqdm(target_k_list, desc="Generating Hypergraphs"):
+            # Calculate dynamic probabilities 'ps' for this specific density
+            ps_dynamic = []
+            
+            # 1. Calculate how many edges we want for the SMALLEST order (the backbone)
+            m_base = (n * target_avg_degree) / (min_order + 1)
+            
+            for d in orders_list:
+                k_size = int(d + 1)
+                
+                # 2. Decay the Target Edge Count (M) for larger orders
+                # Power Law: M_k = M_base * (min_order / d)^decay
+                target_m = m_base * ((min_order / d) ** decay_rate)
+                
+                # 3. Convert Target M to Probability p
+                # p = Target_Edges / Possible_Combinations
+                total_possible = comb(n, k_size)
+                
+                # 4. Calculate raw probability
+                if total_possible > 0:
+                    raw_p = target_m / total_possible
+                else:
+                    raw_p = 0.0
+
+                # 5. Sanitize p
+                # If p is too small (causing log errors later), force it to 0.0
+                if raw_p < 1e-15:
+                    p = 0.0
+                else:
+                    p = min(1.0, raw_p)
+                    
+                ps_dynamic.append(p)
+
+            # Generate Graph using the clean probability list
+            H = fast_random_hypergraph(
+                n=n, 
+                order=orders_list, 
+                ps=ps_dynamic, 
+                seed=seed, 
+                max_comb=max_comb,
+                show_progress=False 
+            )
+            Hlist.append(H)
+
+        ## Check validity of hypergraphs 
+        for idx, H in enumerate(Hlist):
+            if H.num_edges == 0:
+               print(f"[Warning] Graph {idx} is empty. Increase pmin.")
+
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_random_hypergraph_preferential_probability' in dataset_name:
+        
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]
+        pmin = cfg["networks"][dataset_name]["pmin"]
+        pmax = cfg["networks"][dataset_name]["pmax"]
+        nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+        seed = cfg["networks"][dataset_name]["seed"]
+        max_comb = cfg["networks"][dataset_name]["max_comb"]
+        plist = np.logspace(np.log10(pmin), np.log10(pmax), num=nb_p_values)
+        orders_list = np.arange(min_order,max_order,step=order_step)
+        Hlist = [fast_random_hypergraph(n=n,order=orders_list,ps=[p]*len(orders_list), seed=seed, max_comb=max_comb ) for p in plist]
+
+
+        print('plist', plist)
+        ## Check validity of hypergraphs 
+        for idx, p in enumerate(plist):
+            H = Hlist[idx]
+            if p < 1/np.sqrt(H.num_nodes*H.num_edges):
+               print('number of components:', len(list(xgi.connected_components(H))))
+               Warning(f"Generated hypergraph at p={p} for graph {idx} with {H.num_nodes} nodes and {H.num_edges} edges may be disconnected. Consider increasing p or n.")
+
+        return Hlist, None, None, None, None, None
+    
     elif 'synthetic_random_hypergraph_size' in dataset_name:
         
         n = cfg["networks"][dataset_name]["n"]

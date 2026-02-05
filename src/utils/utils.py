@@ -13,7 +13,7 @@ import os
 from datasets import load_dataset
 from scipy.stats import mannwhitneyu
 import scipy.sparse as sp
-from typing import Union, Tuple, List
+from typing import Iterable, Sequence, Mapping, Any, Tuple, Optional, Dict, List, Union
 from tqdm import tqdm
 from src.utils.MC_utils import is_row_stochastic
 from collections import Counter, defaultdict
@@ -21,7 +21,7 @@ import itertools
 import warnings
 from math import comb
 import seaborn as sns
-
+import torch
 import time
 import os
 import functools
@@ -1590,6 +1590,900 @@ def compute_hyperedge_scores(hyperedges, S, node_map, methods):
 
 
         return scores
+def compute_gjs_scores_mps(S_tensor, preserved_indices, candidate_indices):
+    """
+    Computes 1 - GJS/log2(t) for all candidates in one GPU pass.
+    """
+    # Move indices to GPU
+    pres_idx = torch.as_tensor(preserved_indices, device='mps')
+    cand_idx = torch.as_tensor(candidate_indices, device='mps')
+    
+    # 1. Distributions for preserved nodes and candidates
+    pres_dists = S_tensor[pres_idx]  # (num_pres, D)
+    cand_dists = S_tensor[cand_idx]  # (num_cand, D)
+    
+    t = len(preserved_indices) + 1
+    
+    # 2. Entropy helper: H(P) = -sum(P * log2(P))
+    def entropy(x, dim=-1):
+        return -torch.sum(x * torch.log2(x + 1e-12), dim=dim)
+
+    # 3. Calculate Mean Distribution M for each candidate
+    # M = (sum(preserved) + candidate) / t
+    sum_pres = pres_dists.sum(dim=0)          # (D,)
+    M = (sum_pres + cand_dists) / t           # (num_cand, D)
+    
+    # 4. GJS = H(M) - [sum(H(Pi)) / t]
+    term1 = entropy(M)                        # (num_cand,)
+    sum_h_pres = entropy(pres_dists).sum()    # scalar
+    h_cands = entropy(cand_dists)             # (num_cand,)
+    term2 = (sum_h_pres + h_cands) / t
+    
+    gjs = term1 - term2
+    # Normalize and invert to get similarity score
+    scores = 1.0 - (gjs / np.log2(t))
+    return scores # Stays on MPS
+
+
+## GPU ACCELERATED BEAM STEP ##
+def evaluate_combos_batch_mps(combo_list, perK_tensor, candidates_all_idx, missing_true_mask, N, agg="mean"):
+    """
+    combo_list: List of tuples (Ks)
+    perK_tensor: (Num_K, Num_Candidates) tensor on GPU
+    missing_true_mask: Boolean mask (Num_Candidates) where True = is in missing_true_set
+    """
+    # 1. Gather all combos into a batch
+    # combo_indices: (Batch_Size, Combo_Size)
+    combo_indices = torch.tensor(combo_list, device='mps') - 1 # 0-indexed
+    
+    # 2. Aggregate across K
+    # batch_S: (Batch_Size, Combo_Size, Num_Candidates)
+    batch_S = perK_tensor[combo_indices]
+    
+    if agg == "mean":
+        v = batch_S.mean(dim=1) # (Batch_Size, Num_Candidates)
+    elif agg == "max":
+        v = batch_S.max(dim=1).values
+    
+    # 3. Get Top N for each combo in batch
+    # top_indices: (Batch_Size, N)
+    _, top_indices = torch.topk(v, k=N, dim=1)
+    
+    # 4. Calculate Hits
+    # Map top_indices to boolean mask of hits
+    hits_mask = missing_true_mask[top_indices] # (Batch_Size, N)
+    hits_counts = hits_mask.sum(dim=1)          # (Batch_Size,)
+    
+    return hits_counts.cpu().numpy()
+
+def normalize_minmax_safe(x):
+    # x shape: (Batch, K) or (K,)
+    
+    # 1. Find min and max
+    min_val = x.min(dim=1, keepdim=True).values
+    max_val = x.max(dim=1, keepdim=True).values
+    
+    # 2. Calculate Range
+    delta = max_val - min_val
+    
+    # 3. Handle "Zero Range" (max == min)
+    # If delta is 0 (or super tiny), set it to 1.0 temporarily to avoid NaN
+    # We will mask the output later.
+    delta_safe = torch.where(delta > 0, delta, torch.tensor(1.0, device=x.device))
+    
+    # 4. Perform Division (Pure, no eps addition)
+    # (x - min) / delta
+    norm = (x - min_val) / delta_safe
+    
+    # 5. Zero out cases where delta was effectively 0
+    # If max == min, the normalized score should be 0.0 (or 0.5, your choice)
+    norm = torch.where(delta > 0, norm, torch.tensor(0.0, device=x.device))
+    
+    return norm
+    
+def best_K_combo_for_true_nodes_gpu(
+    Em,
+    S_tensor_stack,                   
+    Vpool,
+    node_map,
+    *,
+    method: str,               
+    alpha: float,
+    seed: int,
+    missing_true_set=None,
+    N_top_mode: str = "missing",
+    objective: str = "hits",   
+    K_candidates=None,
+    normalize: str = "rank",   
+    agg: str = "mean",         
+    search: str = "beam",      
+    combo_sizes,
+    beam_width: int,
+    candidate_pool=None,
+    return_log: bool = True,
+    device: str = "mps",
+    eps: float = 1e-12,
+):
+    """
+    M3 Max Optimized: Strictly enforces float32 and returns full metadata 
+    required by the summary dictionary.
+    """
+
+    """
+    device = torch.device("mps")
+    
+    # --- 1. Float32 CPU-side conversion (The Fix) ---
+    S_tensor_stack = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps
+    ])
+    eps = torch.tensor([1e-12], device=device, dtype=torch.float32)
+    """
+    # --- 1. Setup and Ground Truth ---
+    Em_list = list(Em)
+    Em_set = set(Em_list)
+
+    if missing_true_set is None:
+        rng = np.random.default_rng(seed)
+        m = len(Em_list)
+        n_pres = max(1, min(int(alpha * m), m - 1))
+        preserved = set(rng.choice(Em_list, size=n_pres, replace=False))
+        missing_true_set = Em_set - preserved
+    else:
+        missing_true_set = set(missing_true_set)
+
+    candidates_all = [v for v in Vpool if v not in (Em_set - missing_true_set)]
+    if candidate_pool is not None:
+        allowed = set(candidate_pool)
+        candidates_all = [c for c in candidates_all if c in allowed]
+
+    cand_idx_gpu = torch.tensor([node_map[c] for c in candidates_all], device=device)
+    pres_idx_gpu = torch.tensor([node_map[n] for n in (Em_set - missing_true_set)], device=device)
+    missing_mask_gpu = torch.tensor([c in missing_true_set for c in candidates_all], device=device)
+    
+    N = len(missing_true_set)
+    t_nodes = float(len(pres_idx_gpu) + 1)
+    log_t = torch.tensor(np.log2(t_nodes), device=device, dtype=torch.float32)
+
+    # --- 2. Vectorized GJS Scorer ---
+    def compute_gjs_batch_per_K(K_idx):
+        S_k = S_tensor_stack[K_idx]
+        pres_dists = S_k[pres_idx_gpu]
+        cand_dists = S_k[cand_idx_gpu]
+        
+        def entropy(x):
+            mask = x > 1.18e-38 # float32 min positive
+            x_safe = torch.where(mask, x, torch.tensor(1.0, device=x.device))
+            return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+        sum_pres = pres_dists.sum(dim=0)
+        M = (sum_pres + cand_dists) / t_nodes
+        
+        term1 = entropy(M)
+        sum_h_pres = entropy(pres_dists).sum()
+        h_cands = entropy(cand_dists)
+        term2 = (sum_h_pres + h_cands) / t_nodes
+        
+        gjs = term1 - term2
+        return 1.0 - (gjs / log_t)
+
+    # --- 3. Pre-compute and Normalize ---
+    perK_list = []
+    for k in K_candidates:
+        s_vec = compute_gjs_batch_per_K(k-1)
+        if normalize == "rank":
+            ranks = torch.argsort(torch.argsort(s_vec, descending=True))
+            s_vec = 1.0 - (ranks.float() / max(1, len(s_vec) - 1))
+        elif normalize == "minmax":
+            s_vec = normalize_minmax_safe(s_vec)
+        perK_list.append(s_vec)
+    
+    perK_tensor = torch.stack(perK_list)
+
+    # --- 4. GPU Batch Evaluator ---
+    def evaluate_combos_batch(combo_idx_list):
+        idx_t = torch.tensor(combo_idx_list, device=device)
+        batch_scores = perK_tensor[idx_t]
+        
+        if agg == "mean":
+            v = batch_scores.mean(dim=1)
+        elif agg == "max":
+            v = batch_scores.max(dim=1).values
+        else:
+            v = batch_scores.median(dim=1).values
+        
+        _, top_i = torch.topk(v, k=N, dim=1)
+        hits = missing_mask_gpu[top_i].sum(dim=1)
+        return hits.cpu().numpy()
+
+    # --- 6. Beam Search ---
+    log = []
+    best_overall_meta = {"score": -1.0, "hits": 0, "Ks": ()}
+    k_to_idx = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for size in actual_sizes:
+        candidates_beam = []
+        for base in beams:
+            for k in K_candidates:
+                if k not in base:
+                    candidates_beam.append(tuple(sorted(base + (k,))))
+        
+        candidates_beam = list(set(candidates_beam))
+        if not candidates_beam: break
+        
+        combo_idx_list = [[k_to_idx[k] for k in c] for c in candidates_beam]
+        chunk_size = 1024
+        all_hits = []
+        for i in range(0, len(combo_idx_list), chunk_size):
+            all_hits.extend(evaluate_combos_batch(combo_idx_list[i:i+chunk_size]))
+        
+        scored_trials = []
+        for hits, ks in zip(all_hits, candidates_beam):
+            hits_int = int(hits)
+            prec = hits_int / N if N > 0 else 0.0
+            rec = hits_int / len(missing_true_set) if len(missing_true_set) > 0 else 0.0
+            f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            score_val = hits_int if objective == "hits" else f1
+            
+            res_entry = {"Ks": ks, "hits": hits_int, "f1": f1, "precision": prec, "recall": rec}
+            if return_log: log.append(res_entry)
+            
+            if score_val > best_overall_meta["score"]:
+                best_overall_meta = {**res_entry, "score": score_val}
+            
+            scored_trials.append((score_val, ks))
+        
+        scored_trials.sort(key=lambda x: -x[0])
+        beams = [ks for (_, ks) in scored_trials[:beam_width]]
+
+    # We re-run the best Ks once to get the actual Top N node names
+    best_ks = best_overall_meta["Ks"]
+    if best_ks:
+        best_idx = torch.tensor([[k_to_idx[k] for k in best_ks]], device=device)
+        best_v = perK_tensor[best_idx].mean(dim=1) if agg == "mean" else perK_tensor[best_idx].max(dim=1).values
+        _, top_idx = torch.topk(best_v[0], k=N)
+        top_idx_list = top_idx.cpu().numpy()
+        
+        topN_nodes = [candidates_all[i] for i in top_idx_list]
+        corrects_nodes = set(topN_nodes) & missing_true_set
+    else:
+        topN_nodes = []
+        corrects_nodes = set()
+
+    
+    return {
+        "best": {
+            "Ks": best_overall_meta["Ks"],
+            "hits": best_overall_meta["hits"],
+            "precision": best_overall_meta["precision"],
+            "recall": best_overall_meta["recall"],
+            "f1": best_overall_meta["f1"],
+            "topN": topN_nodes,
+            "corrects_nodes": corrects_nodes,
+        },
+        "N_top": N,
+        "missing_true_set": missing_true_set,
+        "log": log if return_log else None,
+    }
+
+
+
+### BATCH IMPLEMENTATION 
+# --- HELPER: BATCHED GJS SCORE CALCULATOR ---
+def compute_batch_scores_gpu(
+    batch_preserved_indices: list[list[int]], 
+    batch_candidate_indices: list[list[int]], 
+    S_tensor_stack: torch.Tensor,             # Shape [Num_Ks, Num_Graph_Nodes, Num_Graph_Nodes]
+    device: torch.device
+):
+    """
+    Computes GJS scores for a batch of edges across ALL Ks simultaneously.
+    Handles variable numbers of preserved/candidate nodes via masking.
+    
+    Returns:
+        output_list (list[Tensor]): A list where the i-th element is a tensor of 
+                                    shape [Num_Ks, Num_Candidates_i] containing the scores
+                                    for the i-th edge in the batch.
+    """
+    batch_size = len(batch_preserved_indices)
+    num_ks, num_graph_nodes, _ = S_tensor_stack.shape
+    
+    # --- 1. Pad Preserved Nodes ---
+    len_p = [len(p) for p in batch_preserved_indices]
+    max_p = max(len_p) if len_p else 0
+    
+    pad_pres_idx = torch.zeros((batch_size, max_p), dtype=torch.long, device=device)
+    mask_p = torch.zeros((batch_size, max_p, 1), dtype=torch.float32, device=device)
+    
+    for i, p_list in enumerate(batch_preserved_indices):
+        if len(p_list) > 0:
+            pad_pres_idx[i, :len(p_list)] = torch.tensor(p_list, device=device)
+            mask_p[i, :len(p_list), 0] = 1.0
+
+    # t = |P| + 1
+    t_vals = torch.tensor([lp + 1.0 for lp in len_p], device=device).view(batch_size, 1, 1)
+    log_t = torch.log2(t_vals)
+
+    # --- 2. Pad Candidate Nodes ---
+    len_c = [len(c) for c in batch_candidate_indices]
+    max_c = max(len_c) if len_c else 0
+    
+    pad_cand_idx = torch.zeros((batch_size, max_c), dtype=torch.long, device=device)
+    
+    for i, c_list in enumerate(batch_candidate_indices):
+        if len(c_list) > 0:
+            pad_cand_idx[i, :len(c_list)] = torch.tensor(c_list, device=device)
+
+    # --- 3. Gather Distributions ---
+    
+    # A. Gather Preserved Distributions
+    # S[:, pad_pres_idx] -> Shape [Num_Ks, Batch, Max_P, N]
+    # We permute to [Batch, K, Max_P, N] to align with batch dim
+    dist_p = S_tensor_stack[:, pad_pres_idx].permute(1, 0, 2, 3) 
+    
+    # B. Gather Candidate Distributions
+    dist_c = S_tensor_stack[:, pad_cand_idx].permute(1, 0, 2, 3) # [Batch, K, Max_C, N]
+
+    # --- 4. Vectorized Entropy ---
+    def entropy_fn(x):
+        # x: [..., N]
+        mask_val = x > 1.18e-38
+        x_safe = torch.where(mask_val, x, torch.tensor(1.0, device=device))
+        return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+    # --- 5. Compute Terms ---
+
+    # Term 2: (Sum H(P) + H(C)) / t
+    h_p = entropy_fn(dist_p) # [Batch, K, Max_P]
+    
+    mask_p_squeeze = mask_p.squeeze(-1).unsqueeze(1) # [Batch, 1, Max_P]
+    sum_h_p = (h_p * mask_p_squeeze).sum(dim=2, keepdim=True) # [Batch, K, 1]
+
+    h_c = entropy_fn(dist_c) # [Batch, K, Max_C]
+    
+    term2 = (sum_h_p + h_c) / t_vals
+
+    # Term 1: H( (Sum(P) + C) / t )
+    mask_p_4d = mask_p.unsqueeze(1) # [Batch, 1, Max_P, 1]
+    sum_dist_p = (dist_p * mask_p_4d).sum(dim=2, keepdim=True) # [Batch, K, 1, N]
+    
+    # Broadcasting sum_dist_p [B,K,1,N] against dist_c [B,K,C,N]
+    M = (sum_dist_p + dist_c) / t_vals.unsqueeze(-1)
+    
+    term1 = entropy_fn(M) # [Batch, K, Max_C]
+
+    # --- 6. Final Score ---
+    gjs = term1 - term2
+    raw_scores = 1.0 - (gjs / log_t) # [Batch, K, Max_C]
+
+    # --- 7. Unpack ---
+    output_list = []
+    for i in range(batch_size):
+        valid_len = len_c[i]
+        # Slice out the valid candidates for this edge
+        valid_scores = raw_scores[i, :, :valid_len] 
+        output_list.append(valid_scores)
+        
+    return output_list
+
+# --- HELPER: FAST BEAM SEARCH (ON MATRIX) ---
+def run_fast_beam_search(
+    score_matrix_gpu: torch.Tensor,   # [Num_Ks, Num_Candidates]
+    missing_true: set,                # Set of true missing strings
+    candidate_strs: list,             # List of candidate strings matching matrix cols
+    K_candidates: list,               # List of K values matching matrix rows
+    combo_sizes: None,
+    beam_width: int,
+    objective: str,
+    agg: str = "mean"
+):
+    # 1. Normalize (Rank)
+    num_cands = score_matrix_gpu.shape[1]
+    if num_cands > 1:
+        # Sort descending to get rank 0 = max score
+        ranks = torch.argsort(torch.argsort(score_matrix_gpu, dim=1, descending=True), dim=1)
+        norm_scores = 1.0 - (ranks.float() / (num_cands - 1))
+    else:
+        norm_scores = torch.ones_like(score_matrix_gpu)
+
+    # Move to CPU
+    scores = norm_scores.cpu().numpy()
+    
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    
+    beams = [()] 
+    best_meta = {"score": -1.0, "Ks": (), "hits": 0, "f1": 0.0, "precision": 0.0, "recall": 0.0, "topN": [], "N_top": 0}
+    
+    # Determine N (Top N to select)
+    N_target = len(missing_true)
+    if N_target == 0: N_target = 1 # Safety
+    
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for size in actual_sizes:
+        candidates_beam = []
+        for base in beams:
+            for k in K_candidates:
+                if k not in base:
+                    candidates_beam.append(tuple(sorted(base + (k,))))
+        
+        candidates_beam = list(set(candidates_beam))
+        if not candidates_beam: break
+        
+        step_results = []
+        
+        for ks in candidates_beam:
+            # 1. Slice Rows
+            row_indices = [k_map[k] for k in ks]
+            sub_scores = scores[row_indices, :] # [Len_Combo, Num_Candidates]
+            
+            # 2. Aggregate
+            if agg == "mean":
+                agg_score = np.mean(sub_scores, axis=0)
+            elif agg == "max":
+                agg_score = np.max(sub_scores, axis=0)
+            else: # median
+                agg_score = np.median(sub_scores, axis=0)
+            
+            # 3. Top N
+            if len(agg_score) >= N_target:
+                # Optimized argpartition for top N
+                top_n_indices = np.argpartition(agg_score, -N_target)[-N_target:]
+            else:
+                top_n_indices = np.arange(len(agg_score))
+                
+            # 4. Check Hits
+            hits = 0
+            top_nodes = []
+            for idx in top_n_indices:
+                node = candidate_strs[idx]
+                top_nodes.append(node)
+                if node in missing_true:
+                    hits += 1
+            
+            # Metric
+            prec = hits / N_target if N_target > 0 else 0.0
+            rec = hits / len(missing_true) if len(missing_true) > 0 else 0.0
+            f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            
+            val = hits if objective == "hits" else f1
+            
+            step_results.append((val, ks))
+            
+            if val > best_meta["score"]:
+                best_meta = {
+                    "score": val, "Ks": ks, "hits": hits, "f1": f1,
+                    "topN": top_nodes, "N_top": N_target,
+                    "precision": prec, "recall": rec
+                }
+        
+        # Prune Beam
+        step_results.sort(key=lambda x: -x[0])
+        beams = [x[1] for x in step_results[:beam_width]]
+        
+    return best_meta
+
+def summarize_best_K_combo_over_edges_batch(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32, # Batch Size Parameter
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    from collections import Counter
+    # Note: select_balanced_tasks_by_jaccard assumed to be available in context
+    # as well as _safe_mean, _f1, _bootstrap_ci_mean, print_profile_stats
+
+    do_stats = (stats_mode == "full")
+    
+    # --- Helpers ---
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    # --- Pre-processing ---
+    per_edge = []
+    # Sample edges if needed
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    # Move Tensors to GPU (Float32 enforced)
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    
+    def to_tensor_stack(s_steps):
+        # Assuming s_steps is a list/sequence of numpy arrays
+        return torch.stack([
+            torch.from_numpy(s).float().to(device) for s in s_steps
+        ])
+
+    S_stack_h = to_tensor_stack(S_steps_hyperwalk)
+    S_stack_c = to_tensor_stack(S_steps_clique)
+    S_stack_e = to_tensor_stack(S_steps_edvw_hypergraph)
+
+    # Select Balanced Tasks
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed
+    )
+    
+    # Pre-calculate Vpool indices to speed up batch creation
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+    
+    # --- BATCH LOOP ---
+    num_tasks = len(balanced_tasks)
+    
+    for i in tqdm(range(0, num_tasks, BATCH_SIZE), desc="Processing Batches"):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        
+        b_pres_indices = []
+        b_cand_indices = []
+        b_cand_strs = []    # To map indices back to strings for beam search
+        b_missing_sets = []
+        b_keys = []
+        b_em = []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved'] # List of strings
+            missing_true = set(task['missing']) # Set of strings
+            
+            # Map preserved to indices
+            pres_ints = [node_map[n] for n in preserved]
+            pres_set_ints = set(pres_ints)
+            
+            # Identify Candidates for this edge:
+            # All valid nodes EXCEPT preserved nodes.
+            current_cands = [v for v in valid_candidates_set if node_map[v] not in pres_set_ints]
+            cand_ints = [node_map[v] for v in current_cands]
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints)
+            b_cand_strs.append(current_cands)
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            
+            key = ("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str))
+            b_keys.append(key)
+
+        # --- Compute Scores (Batched) ---
+        
+        # 1. Hyperwalk
+        scores_list_h = compute_batch_scores_gpu(
+            b_pres_indices, b_cand_indices, S_stack_h, device
+        )
+        
+        # 2. Clique
+        scores_list_c = compute_batch_scores_gpu(
+            b_pres_indices, b_cand_indices, S_stack_c, device
+        )
+        
+        # 3. EDVW
+        scores_list_e = compute_batch_scores_gpu(
+            b_pres_indices, b_cand_indices, S_stack_e, device
+        )
+
+        # --- Run Beam Search (CPU/Fast Loop) ---
+        for j in range(len(batch_tasks)):
+            # Hyperwalk
+            res_h = run_fast_beam_search(
+                scores_list_h[j], b_missing_sets[j], b_cand_strs[j], 
+                K_candidates, combo_sizes, beam_width, "hits" # or objective
+            )
+            # Clique
+            res_c = run_fast_beam_search(
+                scores_list_c[j], b_missing_sets[j], b_cand_strs[j], 
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+            # EDVW
+            res_e = run_fast_beam_search(
+                scores_list_e[j], b_missing_sets[j], b_cand_strs[j], 
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+
+            # --- Row Construction ---
+            preserved_strs = list(sorted(batch_tasks[j]['preserved'], key=str))
+            missing_strs = list(sorted(b_missing_sets[j], key=str))
+            
+            row = {
+                "edge": b_keys[j],
+                "em_nodes": b_em[j],
+                "missing": missing_strs,
+                "preserved": preserved_strs,
+                "m_true": len(missing_strs),
+
+                # Hyperwalk Results
+                "H_Ks": tuple(res_h["Ks"]),
+                "H_hits": int(res_h["hits"]),
+                "H_prec": float(res_h["precision"]),
+                "H_rec":  float(res_h["recall"]),
+                "H_f1":   float(res_h["f1"]),
+                "H_TOP_N": list(res_h["topN"]),
+                "H_corrects_nodes": list(sorted(set(res_h["topN"]) & b_missing_sets[j], key=str)),
+                "H_N":    int(res_h["N_top"]),
+
+                # Clique Results
+                "C_Ks": tuple(res_c["Ks"]),
+                "C_hits": int(res_c["hits"]),
+                "C_prec": float(res_c["precision"]),
+                "C_rec":  float(res_c["recall"]),
+                "C_f1":   float(res_c["f1"]),
+                "C_TOP_N": list(res_c["topN"]),
+                "C_corrects_nodes": list(sorted(set(res_c["topN"]) & b_missing_sets[j], key=str)),
+                "C_N":    int(res_c["N_top"]),
+
+                # EDVW Hypergraph Results
+                "EDVW_H_Ks": tuple(res_e["Ks"]),
+                "EDVW_H_hits": int(res_e["hits"]),
+                "EDVW_H_prec": float(res_e["precision"]),
+                "EDVW_H_rec":  float(res_e["recall"]),
+                "EDVW_H_f1":   float(res_e["f1"]),
+                "EDVW_H_TOP_N": list(res_e["topN"]),
+                "EDVW_H_corrects_nodes": list(sorted(set(res_e["topN"]) & b_missing_sets[j], key=str)),
+                "EDVW_H_N":    int(res_e["N_top"]),
+            }
+            per_edge.append(row)
+
+            if verbose_edges:
+                print(f"\nEdge {b_keys[j]} (|missing|={row['m_true']})")
+                print(f"  Hyperwalk  hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+                print(f"  Clique     hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+                print(f"  EDVW-Hyper hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
+
+    # ---------------- aggregate (macro/micro) ----------------
+    # Hyperwalk
+    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
+    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
+    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+    
+    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
+    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
+    H_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
+    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
+    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+
+    # Clique
+    C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
+    C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
+    C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
+
+    C_hits_sum = int(sum(r["C_hits"] for r in per_edge))
+    C_sel_sum  = int(sum(r["C_N"]    for r in per_edge))
+    C_true_sum = int(sum(r["m_true"] for r in per_edge))
+    C_prec_micro = C_hits_sum / C_sel_sum if C_sel_sum > 0 else 0.0
+    C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
+    C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
+
+    # EDVW Hypergraph
+    EDVW_prec_macro = _safe_mean([r["EDVW_H_prec"] for r in per_edge])
+    EDVW_rec_macro  = _safe_mean([r["EDVW_H_rec"]  for r in per_edge])
+    EDVW_f1_macro   = _safe_mean([r["EDVW_H_f1"]   for r in per_edge])
+
+    EDVW_hits_sum = int(sum(r["EDVW_H_hits"] for r in per_edge))
+    EDVW_sel_sum  = int(sum(r["EDVW_H_N"]    for r in per_edge))
+    EDVW_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    EDVW_prec_micro = EDVW_hits_sum / EDVW_sel_sum if EDVW_sel_sum > 0 else 0.0
+    EDVW_rec_micro  = EDVW_hits_sum / EDVW_true_sum if EDVW_true_sum > 0 else 0.0
+    EDVW_f1_micro   = _f1(EDVW_prec_micro, EDVW_rec_micro)
+
+    # ---------------- paired per-edge diffs (H − C) AND (EDVW − C) ----------------
+    # 1. Hyperwalk - Clique
+    D_hits_H = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_H = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_H  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_H   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # 2. EDVW - Clique
+    D_hits_E = [r["EDVW_H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_E = [r["EDVW_H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_E  = [r["EDVW_H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_E   = [r["EDVW_H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # ---- stats (optional) ----
+    size_results = {}
+    power_results = {}
+    
+    if do_stats:
+        # Standardize helper functions if not in global scope
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0: return float("nan"), float("nan")
+            from math import sqrt
+            z = 1.959963984540054
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
+
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            return (ci[0] <= x) and (x <= ci[1])
+
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            return rng.choice([-1.0, 1.0], size=n) * D[idx] + shift
+
+        def _estimate_size_or_power(D, ci_func, *, B, alpha_nominal, seed_local, shift=0.0):
+            n = len(D)
+            if n == 0: return {"rate": float("nan"), "rate_CI_95": (float("nan"),float("nan"))}
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)): rejections += 1
+            return {"rate": rejections / B, "rate_CI_95": _wilson_ci_for_rate(rejections, B)}
+
+        # Size check (using Hyperwalk-Clique diffs as proxy, or you could do both)
+        if size_check:
+            sc_seed = (seed + 1) if size_seed is None else size_seed
+            def _ci_wrapper(vals, a): return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
+            # Just checking H-C diffs for calibration
+            for name, D in (("hits", D_hits_H), ("f1", D_f1_H)):
+                size_results[f"H-C_{name}"] = _estimate_size_or_power(
+                    D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha, seed_local=sc_seed
+                )
+
+        # Bootstrap CIs for mean diffs
+        # Hyperwalk - Clique
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = _bootstrap_ci_mean(D_hits_H)
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = _bootstrap_ci_mean(D_f1_H)
+        
+        # EDVW - Clique
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = _bootstrap_ci_mean(D_hits_E)
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = _bootstrap_ci_mean(D_f1_E)
+
+    else:
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = (float("nan"), float("nan"))
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = (float("nan"), float("nan"))
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = (float("nan"), float("nan"))
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = (float("nan"), float("nan"))
+
+    # Histograms
+    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
+    E_combo_sizes = _combo_size_hist(per_edge, "EDVW_H_Ks")
+    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    C_K_hist = _k_usage_hist(per_edge, "C_Ks")
+    E_K_hist = _k_usage_hist(per_edge, "EDVW_H_Ks")
+
+    n_edges = len(per_edge)
+
+    if print_summary:
+        print("\n================ SUMMARY: Best K-combo (no leakage) ================")
+        print(f"Edges evaluated: {n_edges}")
+        
+        print("\n--- Hyperwalk ---")
+        print(f"Macro F1={H_f1_macro:.3f} | Micro F1={H_f1_micro:.3f}")
+        
+        print("\n--- EDVW Hypergraph ---")
+        print(f"Macro F1={EDVW_f1_macro:.3f} | Micro F1={EDVW_f1_micro:.3f}")
+
+        print("\n--- Clique ---")
+        print(f"Macro F1={C_f1_macro:.3f} | Micro F1={C_f1_micro:.3f}")
+
+        if do_stats:
+            print("\n--- Paired Differences (Mean per-edge) ---")
+            print(f"Hyperwalk - Clique: ΔF1={DH_f1_m:.3f} [{DH_f1_ci[0]:.3f}, {DH_f1_ci[1]:.3f}]")
+            print(f"EDVW - Clique:      ΔF1={DE_f1_m:.3f} [{DE_f1_ci[0]:.3f}, {DE_f1_ci[1]:.3f}]")
+
+    # Final Output Dict
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": n_edges,
+            "Hyperwalk": {
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
+                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro},
+                "winning_combo_sizes": H_combo_sizes,
+                "best_K_hist": H_K_hist,
+            },
+            "Clique": {
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
+                "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro},
+                "winning_combo_sizes": C_combo_sizes,
+                "best_K_hist": C_K_hist,
+            },
+            "EDVW_Hypergraph": {
+                "macro": {"precision": EDVW_prec_macro, "recall": EDVW_rec_macro, "f1": EDVW_f1_macro},
+                "micro": {"precision": EDVW_prec_micro, "recall": EDVW_rec_micro, "f1": EDVW_f1_micro},
+                "winning_combo_sizes": E_combo_sizes,
+                "best_K_hist": E_K_hist,
+            },
+            "Diffs_Hyperwalk_Clique": {
+                "mean_f1_diff": DH_f1_m,
+                "f1_ci": DH_f1_ci,
+            },
+            "Diffs_EDVW_Clique": {
+                "mean_f1_diff": DE_f1_m,
+                "f1_ci": DE_f1_ci,
+            }
+        },
+    }
+
+    if do_stats and size_results:
+        out["summary"]["size_check"] = size_results
+    # ---  ---
+    print_profile_stats()
+    return out
+
+def normalize_minmax_safe(x):
+    """
+    Robust MinMax normalizer that handles both 1D vectors and 2D batches.
+    """
+    # Auto-detect dimension: 0 for vector (V,), 1 for batch (Batch, V)
+    dim = 0 if x.ndim == 1 else 1
+    
+    # 1. Find min and max
+    min_val = x.min(dim=dim, keepdim=True).values
+    max_val = x.max(dim=dim, keepdim=True).values
+    
+    # 2. Calculate Range
+    delta = max_val - min_val
+    
+    # 3. Handle "Zero Range" (max == min)
+    delta_safe = torch.where(delta > 0, delta, torch.tensor(1.0, device=x.device))
+    
+    # 4. Perform Division
+    norm = (x - min_val) / delta_safe
+    
+    # 5. Mask zero-range cases
+    norm = torch.where(delta > 0, norm, torch.tensor(0.0, device=x.device))
+    
+    return norm
 
 from scipy.stats import gmean
 
@@ -1662,6 +2556,155 @@ def compute_hyperedge_scores_steps(hyperedges, S_step, node_map, methods):
         scores_step[str(step + 1)] = scores
 
     return scores_step
+
+
+def best_K_combo_for_true_nodes_gpu_optimized(
+    Em,
+    S_tensor_stack,            # Expects pre-loaded GPU Tensor
+    Vpool,
+    node_map,
+    *,
+    alpha: float,
+    seed: int,
+    missing_true_set=None,
+    objective: str = "hits",
+    K_candidates=None,
+    normalize: str = "rank",
+    agg: str = "mean",
+    combo_sizes,
+    beam_width: int,
+    candidate_pool=None,
+    return_log: bool = True,
+    device=None,
+    eps=None
+):
+    """
+    Fast GPU scorer. Assumes S_tensor_stack is already on VRAM.
+    """
+    if device is None: device = torch.device("mps")
+    if eps is None: eps = torch.tensor([1e-12], device=device, dtype=torch.float32)
+
+    # --- 1. Setup Ground Truth ---
+    Em_list = list(Em)
+    Em_set = set(Em_list)
+    K_max = S_tensor_stack.shape[0]
+    K_candidates = K_candidates or list(range(1, K_max + 1))
+    
+    if missing_true_set is None:
+        rng = np.random.default_rng(seed)
+        n_pres = max(1, min(int(alpha * len(Em_list)), len(Em_list)-1))
+        preserved = set(rng.choice(Em_list, size=n_pres, replace=False))
+        missing_true_set = Em_set - preserved
+    else:
+        missing_true_set = set(missing_true_set)
+
+    candidates_all = [v for v in Vpool if v not in (Em_set - missing_true_set)]
+    if candidate_pool:
+        candidates_all = [c for c in candidates_all if c in set(candidate_pool)]
+
+    # --- 2. Indices Preparation (Small CPU->GPU transfer) ---
+    cand_idx_gpu = torch.tensor([node_map[c] for c in candidates_all], device=device)
+    pres_idx_gpu = torch.tensor([node_map[n] for n in (Em_set - missing_true_set)], device=device)
+    missing_mask_gpu = torch.tensor([c in missing_true_set for c in candidates_all], device=device)
+    
+    N = len(missing_true_set)
+    t_nodes = float(len(pres_idx_gpu) + 1)
+    log_t = torch.tensor(np.log2(t_nodes), device=device, dtype=torch.float32)
+
+    # --- 3. Vectorized GJS Scorer ---
+    def compute_gjs_batch_per_K(K_idx):
+        S_k = S_tensor_stack[K_idx] # Zero-copy view
+        pres_dists = S_k[pres_idx_gpu]
+        cand_dists = S_k[cand_idx_gpu]
+        
+        def entropy(x):
+            return -torch.sum(x * torch.log2(x + eps), dim=-1)
+
+        sum_pres = pres_dists.sum(dim=0)
+        M = (sum_pres + cand_dists) / t_nodes
+        
+        term1 = entropy(M)
+        sum_h_pres = entropy(pres_dists).sum()
+        h_cands = entropy(cand_dists)
+        term2 = (sum_h_pres + h_cands) / t_nodes
+        
+        return 1.0 - ((term1 - term2) / log_t)
+
+    # --- 4. Normalize ---
+    perK_list = []
+    for k in K_candidates:
+        s_vec = compute_gjs_batch_per_K(k-1)
+        if normalize == "rank":
+            ranks = torch.argsort(torch.argsort(s_vec, descending=True))
+            s_vec = 1.0 - (ranks.float() / max(1, len(s_vec) - 1))
+        elif normalize == "minmax":
+            v_min, v_max = s_vec.min(), s_vec.max()
+            s_vec = (s_vec - v_min) / (v_max - v_min + eps)
+        perK_list.append(s_vec)
+    
+    perK_tensor = torch.stack(perK_list)
+
+    # --- 5. Batch Eval ---
+    def evaluate_combos_batch(combo_idx_list):
+        idx_t = torch.tensor(combo_idx_list, device=device)
+        batch_scores = perK_tensor[idx_t]
+        v = batch_scores.mean(dim=1) if agg == "mean" else batch_scores.max(dim=1).values
+        _, top_i = torch.topk(v, k=N, dim=1)
+        return missing_mask_gpu[top_i].sum(dim=1).cpu().numpy()
+
+    # --- 6. Beam Search ---
+    log = []
+    best_meta = {"score": -1.0, "hits": 0, "Ks": ()}
+    k_to_idx = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for size in actual_sizes:
+        candidates_beam = list(set(tuple(sorted(base + (k,))) for base in beams for k in K_candidates if k not in base))
+        if not candidates_beam: break
+        
+        combo_idx_list = [[k_to_idx[k] for k in c] for c in candidates_beam]
+        
+        # High chunk size since tensors are persistent
+        chunk_size = 2048 
+        all_hits = []
+        for i in range(0, len(combo_idx_list), chunk_size):
+            all_hits.extend(evaluate_combos_batch(combo_idx_list[i:i+chunk_size]))
+        
+        scored_trials = []
+        for hits, ks in zip(all_hits, candidates_beam):
+            hits_int = int(hits)
+            prec = hits_int / N if N > 0 else 0.0
+            rec = hits_int / len(missing_true_set)
+            f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            score_val = hits_int if objective == "hits" else f1
+            
+            res_entry = {"Ks": ks, "hits": hits_int, "f1": f1, "precision": prec, "recall": rec}
+            if return_log: log.append(res_entry)
+            if score_val > best_meta["score"]: best_meta = {**res_entry, "score": score_val}
+            scored_trials.append((score_val, ks))
+        
+        scored_trials.sort(key=lambda x: -x[0])
+        beams = [ks for (_, ks) in scored_trials[:beam_width]]
+
+    # --- 7. Reconstruction ---
+    best_ks = best_meta["Ks"]
+    if best_ks:
+        best_idx = torch.tensor([[k_to_idx[k] for k in best_ks]], device=device)
+        best_v = perK_tensor[best_idx].mean(dim=1) if agg == "mean" else perK_tensor[best_idx].max(dim=1).values
+        _, top_idx = torch.topk(best_v[0], k=N)
+        topN_nodes = [candidates_all[i] for i in top_idx.cpu().numpy()]
+        corrects_nodes = set(topN_nodes) & missing_true_set
+    else:
+        topN_nodes, corrects_nodes = [], set()
+
+    del perK_tensor
+    # torch.mps.empty_cache() # Optional
+
+    return {
+        "best": {**best_meta, "topN": topN_nodes, "corrects_nodes": corrects_nodes},
+        "N_top": N, "missing_true_set": missing_true_set, "log": log
+    }
 
 
 def compute_hyperedge_scores_steps(hyperedges, S_step, node_map, methods):
@@ -2762,13 +3805,29 @@ def generate_connected_Em_Eo_split_from_H_list(H_list: List[xgi.Hypergraph], num
             # 4. Filter Isolates (Standard Link Pred requirement)
             isolated_nodes = H_Eo.nodes.isolates()
             if len(isolated_nodes) > 0:
-                # print(f"    Graph {i}: Removing {len(isolated_nodes)} isolated nodes.")
+                print(f"    Graph {i}: Removing {len(isolated_nodes)} isolated nodes.")
                 pass
 
-            # Use frozenset immediately for safe deduplication logic
             Em_filtered = [e for e in raw_Em if not any(node in isolated_nodes for node in e)]
             Eo_filtered = [e for e in raw_Eo if not any(node in isolated_nodes for node in e)]
 
+            # Use frozenset immediately for safe deduplication logic
+            #Check if singleton edges exist in Em or Eo
+            singleton_Em = [e for e in Em_filtered if len(e) == 1]
+            singleton_Eo = [e for e in Eo_filtered if len(e) == 1]
+
+
+
+            if singleton_Em:
+                print(f"    Graph {i}: Warning - {len(singleton_Em)} singleton edges in Em.")
+            if singleton_Eo:
+                print(f"    Graph {i}: Warning - {len(singleton_Eo)} singleton edges in Eo.")
+            
+            # Remove singleton edges if any exist
+            Em_filtered = [e for e in Em_filtered if len(e) > 1]
+            Eo_filtered = [e for e in Eo_filtered if len(e) > 1]
+
+            # Sanity check sizes after filtering
             # 5. DEDUPLICATION (Critical Step)
             # Ensure Eo has no duplicates and Em contains nothing from Eo
             
@@ -24082,7 +25141,8 @@ def best_K_combo_for_true_nodes(
         
         # Depending on implementation of compute_hyperedge_scores, 
         # passing 'edges' might be the bottleneck if it copies data.
-        out = compute_hyperedge_scores_fast(edges, S_k, node_map, methods=[method])
+        #out = compute_hyperedge_scores_fast(edges, S_k, node_map, methods=[method])
+        out = compute_hyperedge_scores(edges, S_k, node_map, methods=[method])
         vec = np.asarray(out[method], dtype=float)
 
         if normalize == "rank":
@@ -24925,8 +25985,10 @@ def summarize_best_K_combo_over_edges_parallel(
 
 #### NON PARALLEL ####
 @manual_profile
+
 def summarize_best_K_combo_over_edges(
     Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
     Vpool: Sequence[Any],
     node_map: Mapping[Any, int],
     *,
@@ -24948,17 +26010,8 @@ def summarize_best_K_combo_over_edges(
 
     MAX_COMBOS_PER_EM: int,
     MAX_NUMBER_EDGES_TO_GUESS: int,
-    # --- greedy baselines ---
-    include_greedy_baseline: bool = False,
-    K_greedy_hyperwalk: int = 1,
-    K_greedy_clique: int = 1,
-    K_greedy_edvw: int = 1,                  # <--- NEW PARAM
-    greedy_trials: int = 1,
-    greedy_passes: int = 1,
-    greedy_pivot: str = "cycle",
-    greedy_early_stop: bool = True,
-    greedy_patience: int = 10,
-    greedy_dedupe_by: str = "node",
+    jaccard_range: list[float, float],
+    jaccard_bins: int,
 
     # --- stats controls ---
     stats_mode: str = "full",            # {"full","prediction_only"}
@@ -25028,170 +26081,118 @@ def summarize_best_K_combo_over_edges(
         return dict(sorted(c.items(), key=lambda kv: kv[0]))
 
     # ---------------- per-edge loop ----------------
-    per_edge: List[Dict[str, Any]] = []
-    Em_list = random.sample(Em_list, MAX_NUMBER_EDGES_TO_GUESS) if len(Em_list) > MAX_NUMBER_EDGES_TO_GUESS else list(Em_list)
-    for em in tqdm(Em_list, desc="Best K-combo search", unit="edge"):
-        em_sorted = tuple(sorted(em, key=str))
-        m = len(em_sorted)
-        n_pres = max(1, min(int(alpha * m), m - 1))
+    per_edge = []
+    # Sample edges if needed
+    Em_list = list(Em_list)
+    if len(Em_list) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list = rng_loc.sample(Em_list, MAX_NUMBER_EDGES_TO_GUESS)
 
-        total_c = comb(m, n_pres)
+    
+    ### STORE MATRIXES AS TENSORS FOR GPU PROCESSING ###
+    device = torch.device("mps")
 
-        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
-            preserved_iter = combinations(em_sorted, n_pres)
-        else:
-            em_str = str(em_sorted).encode('utf-8')
-            stable_hash = zlib.adler32(em_str)
-            deterministic_seed = (stable_hash ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
-            preserved_iter = _sample_preserved_sets_uniform(
-                em_sorted, n_pres, MAX_COMBOS_PER_EM, seed=deterministic_seed
-            )
+    # --- 1. Float32 CPU-side conversion (The Fix) ---
+    S_steps_hyperwalk = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_hyperwalk
+    ])
+    S_steps_clique = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_clique
+    ])
+    S_steps_edvw_hypergraph = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_edvw_hypergraph
+    ])
+    
 
-        for preserved_tuple in preserved_iter:
-            preserved = set(preserved_tuple)
-            missing_true = set(em_sorted) - preserved
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed
+    )
 
-            key = ("em",) + em_sorted + ("pres",) + tuple(sorted(preserved_tuple, key=str))
-            seeded = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+    # 2. Iterate directly
+    for task in tqdm(balanced_tasks, desc="Evaluating Balanced Tasks"):
+        em = task['em']
+        preserved = task['preserved']
+        missing_true = task['missing']
+        key = ("em",) + em + ("pres",) + tuple(sorted(preserved, key=str))
+        task_seed = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
 
-            # 1. Hyperwalk Search
-            res_h = best_K_combo_for_true_nodes(
-                em, S_steps_hyperwalk, Vpool, node_map,
-                method=method, alpha=alpha, seed=seeded,
-                K_candidates=K_candidates, normalize=normalize, agg=agg,
-                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
-                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
-                missing_true_set=missing_true,
-            )
-            # 2. Clique Search
-            res_c = best_K_combo_for_true_nodes(
-                em, S_steps_clique, Vpool, node_map,
-                method=method, alpha=alpha, seed=seeded,
-                K_candidates=K_candidates, normalize=normalize, agg=agg,
-                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
-                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
-                missing_true_set=missing_true,
-            )
-            # 3. EDVW Hypergraph Search
-            res_edvw = best_K_combo_for_true_nodes(
-                em, S_steps_edvw_hypergraph, Vpool, node_map,
-                method=method, alpha=alpha, seed=seeded,
-                K_candidates=K_candidates, normalize=normalize, agg=agg,
-                search=search, beam_width=beam_width, combo_sizes=combo_sizes,
-                N_top_mode=N_top_mode, candidate_pool=candidate_pool,
-                missing_true_set=missing_true,
-            )
+        # 1. Hyperwalk Search
+        res_h = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_hyperwalk, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
+        # 2. Clique Search
+        res_c = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_clique, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
+        # 3. EDVW Hypergraph Search
+        res_edvw = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_edvw_hypergraph, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
 
-            # --- Greedy Baselines ---
-            if include_greedy_baseline:
-                # Hyperwalk Greedy
-                trials_h, _ = guess_neighbors_K_greedy(
-                    Em=em, S_steps=S_steps_hyperwalk, Vpool=Vpool, node_map=node_map,
-                    K=K_greedy_hyperwalk, alpha=alpha, seed=seeded,
-                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
-                    early_stop=greedy_early_stop, patience=greedy_patience,
-                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
-                )
-                best_h = _pick_best_trial(trials_h)
-                H_g_hits, _, _, H_g_prec, H_g_rec, H_g_f1 = _as_hits_prec_rec_f1(best_h)
+        # --- Row Construction ---
+        row = {
+            "edge": key,
+            "em_nodes": em,
+            "missing": list(sorted(missing_true, key=str)),
+            "preserved": list(sorted(preserved, key=str)),
+            "m_true": len(res_h["missing_true_set"]),
 
-                # Clique Greedy
-                trials_c, _ = guess_neighbors_K_greedy(
-                    Em=em, S_steps=S_steps_clique, Vpool=Vpool, node_map=node_map,
-                    K=K_greedy_clique, alpha=alpha, seed=seeded,
-                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
-                    early_stop=greedy_early_stop, patience=greedy_patience,
-                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
-                )
-                best_c = _pick_best_trial(trials_c)
-                C_g_hits, _, _, C_g_prec, C_g_rec, C_g_f1 = _as_hits_prec_rec_f1(best_c)
+            # Hyperwalk Results
+            "H_Ks": tuple(res_h["best"]["Ks"]),
+            "H_hits": int(res_h["best"]["hits"]),
+            "H_prec": float(res_h["best"]["precision"]),
+            "H_rec":  float(res_h["best"]["recall"]),
+            "H_f1":   float(res_h["best"]["f1"]),
+            "H_TOP_N": list(res_h["best"]["topN"]),
+            "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+            "H_N":    int(res_h["N_top"]),
 
-                # EDVW Greedy
-                trials_edvw, _ = guess_neighbors_K_greedy(
-                    Em=em, S_steps=S_steps_edvw_hypergraph, Vpool=Vpool, node_map=node_map,
-                    K=K_greedy_edvw, alpha=alpha, seed=seeded,
-                    n_passes=greedy_passes, pivot_strategy=greedy_pivot,
-                    early_stop=greedy_early_stop, patience=greedy_patience,
-                    report_trace=False, dedupe_by=greedy_dedupe_by, missing_true_set=missing_true,
-                )
-                best_edvw = _pick_best_trial(trials_edvw)
-                EDVW_g_hits, _, _, EDVW_g_prec, EDVW_g_rec, EDVW_g_f1 = _as_hits_prec_rec_f1(best_edvw)
-            else:
-                H_g_hits = H_g_prec = H_g_rec = H_g_f1 = 0.0
-                C_g_hits = C_g_prec = C_g_rec = C_g_f1 = 0.0
-                EDVW_g_hits = EDVW_g_prec = EDVW_g_rec = EDVW_g_f1 = 0.0
+            # Clique Results
+            "C_Ks": tuple(res_c["best"]["Ks"]),
+            "C_hits": int(res_c["best"]["hits"]),
+            "C_prec": float(res_c["best"]["precision"]),
+            "C_rec":  float(res_c["best"]["recall"]),
+            "C_f1":   float(res_c["best"]["f1"]),
+            "C_TOP_N": list(res_c["best"]["topN"]),
+            "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+            "C_N":    int(res_c["N_top"]),
 
-            # --- Row Construction ---
-            row = {
-                "edge": key,
-                "em_nodes": em_sorted,
-                "missing": list(sorted(missing_true, key=str)),
-                "preserved": list(sorted(preserved, key=str)),
-                "m_true": len(res_h["missing_true_set"]),
+            # EDVW Hypergraph Results
+            "EDVW_H_Ks": tuple(res_edvw["best"]["Ks"]),
+            "EDVW_H_hits": int(res_edvw["best"]["hits"]),
+            "EDVW_H_prec": float(res_edvw["best"]["precision"]),
+            "EDVW_H_rec":  float(res_edvw["best"]["recall"]),
+            "EDVW_H_f1":   float(res_edvw["best"]["f1"]),
+            "EDVW_H_TOP_N": list(res_edvw["best"]["topN"]),
+            "EDVW_H_corrects_nodes": list(sorted(res_edvw["best"]["corrects_nodes"], key=str)),
+            "EDVW_H_N":    int(res_edvw["N_top"]),
+        }
 
-                # Hyperwalk Results
-                "H_Ks": tuple(res_h["best"]["Ks"]),
-                "H_hits": int(res_h["best"]["hits"]),
-                "H_prec": float(res_h["best"]["precision"]),
-                "H_rec":  float(res_h["best"]["recall"]),
-                "H_f1":   float(res_h["best"]["f1"]),
-                "H_TOP_N": list(res_h["best"]["topN"]),
-                "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
-                "H_N":    int(res_h["N_top"]),
+        per_edge.append(row)
 
-                # Clique Results
-                "C_Ks": tuple(res_c["best"]["Ks"]),
-                "C_hits": int(res_c["best"]["hits"]),
-                "C_prec": float(res_c["best"]["precision"]),
-                "C_rec":  float(res_c["best"]["recall"]),
-                "C_f1":   float(res_c["best"]["f1"]),
-                "C_TOP_N": list(res_c["best"]["topN"]),
-                "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
-                "C_N":    int(res_c["N_top"]),
-
-                # EDVW Hypergraph Results
-                "EDVW_H_Ks": tuple(res_edvw["best"]["Ks"]),
-                "EDVW_H_hits": int(res_edvw["best"]["hits"]),
-                "EDVW_H_prec": float(res_edvw["best"]["precision"]),
-                "EDVW_H_rec":  float(res_edvw["best"]["recall"]),
-                "EDVW_H_f1":   float(res_edvw["best"]["f1"]),
-                "EDVW_H_TOP_N": list(res_edvw["best"]["topN"]),
-                "EDVW_H_corrects_nodes": list(sorted(res_edvw["best"]["corrects_nodes"], key=str)),
-                "EDVW_H_N":    int(res_edvw["N_top"]),
-            }
-
-            if include_greedy_baseline:
-                row.update({
-                    "H_greedy_K": int(K_greedy_hyperwalk),
-                    "H_greedy_hits": int(H_g_hits),
-                    "H_greedy_prec": float(H_g_prec),
-                    "H_greedy_rec":  float(H_g_rec),
-                    "H_greedy_f1":   float(H_g_f1),
-
-                    "C_greedy_K": int(K_greedy_clique),
-                    "C_greedy_hits": int(C_g_hits),
-                    "C_greedy_prec": float(C_g_prec),
-                    "C_greedy_rec":  float(C_g_rec),
-                    "C_greedy_f1":   float(C_g_f1),
-
-                    "EDVW_H_greedy_K": int(K_greedy_edvw),
-                    "EDVW_H_greedy_hits": int(EDVW_g_hits),
-                    "EDVW_H_greedy_prec": float(EDVW_g_prec),
-                    "EDVW_H_greedy_rec":  float(EDVW_g_rec),
-                    "EDVW_H_greedy_f1":   float(EDVW_g_f1),
-                })
-
-            per_edge.append(row)
-
-            if verbose_edges:
-                print(f"\nEdge {key} (|missing|={row['m_true']})")
-                print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
-                print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
-                print(f"  EDVW-Hyper Ks={row['EDVW_H_Ks']} | hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
-                if include_greedy_baseline:
-                    print(f"  H-Greedy   K={row['H_greedy_K']} | hits={row['H_greedy_hits']} | P={row['H_greedy_prec']:.3f} R={row['H_greedy_rec']:.3f} F1={row['H_greedy_f1']:.3f}")
-                    print(f"  C-Greedy   K={row['C_greedy_K']} | hits={row['C_greedy_hits']} | P={row['C_greedy_prec']:.3f} R={row['C_greedy_rec']:.3f} F1={row['C_greedy_f1']:.3f}")
-                    print(f"  E-Greedy   K={row['EDVW_H_greedy_K']} | hits={row['EDVW_H_greedy_hits']} | P={row['EDVW_H_greedy_prec']:.3f} R={row['EDVW_H_greedy_rec']:.3f} F1={row['EDVW_H_greedy_f1']:.3f}")
+        if verbose_edges:
+            print(f"\nEdge {key} (|missing|={row['m_true']})")
+            print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+            print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+            print(f"  EDVW-Hyper Ks={row['EDVW_H_Ks']} | hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
 
     # ---------------- aggregate (macro/micro) ----------------
     # Hyperwalk
@@ -25366,9 +26367,6 @@ def summarize_best_K_combo_over_edges(
         },
     }
 
-    if include_greedy_baseline:
-        out["summary"]["Greedy"] = {"note": "Greedy metrics are stored per row."}
-    
     if do_stats and size_results:
         out["summary"]["size_check"] = size_results
     # ---  ---
@@ -25376,6 +26374,822 @@ def summarize_best_K_combo_over_edges(
     return out
 
 
+
+#### BATCH IMPLEMENTATION #### 
+def run_fast_beam_search(
+    score_matrix_gpu,   # [Num_Ks, Num_Candidates]
+    missing_true,       # Set of true missing strings
+    candidate_strs,     # List of candidate strings matching the matrix columns
+    K_candidates,       # List of K values matching matrix rows
+    combo_sizes,
+    beam_width,
+    objective,
+    agg="mean"
+):
+    # 1. Normalize Matrix (Rank or MinMax)
+    # Perform on GPU for speed
+    # Rank Normalize across Candidates (dim 1)
+    # argsort(argsort) gives rank (0 is smallest). We want descending.
+    ranks = torch.argsort(torch.argsort(score_matrix_gpu, dim=1, descending=True), dim=1)
+    norm_scores = 1.0 - (ranks.float() / (score_matrix_gpu.shape[1] - 1))
+    
+    # Move to CPU for combinatorial beam search (fast enough usually)
+    scores = norm_scores.cpu().numpy()
+    
+    # Map K value to row index
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    
+    beams = [()] 
+    best_meta = {"score": -1.0, "Ks": (), "hits": 0}
+    N_target = len(missing_true)
+    
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for size in actual_sizes:
+        candidates_beam = []
+        for base in beams:
+            for k in K_candidates:
+                if k not in base:
+                    candidates_beam.append(tuple(sorted(base + (k,))))
+        
+        candidates_beam = list(set(candidates_beam))
+        if not candidates_beam: break
+        
+        step_results = []
+        
+        for ks in candidates_beam:
+            # 1. Slice Rows corresponding to Ks
+            row_indices = [k_map[k] for k in ks]
+            sub_scores = scores[row_indices, :] # [Len_Combo, Num_Candidates]
+            
+            # 2. Aggregate
+            if agg == "mean":
+                agg_score = np.mean(sub_scores, axis=0)
+            elif agg == "max":
+                agg_score = np.max(sub_scores, axis=0)
+            
+            # 3. Top N
+            # argpartition is faster than sort for just getting top N
+            top_n_indices = np.argpartition(agg_score, -N_target)[-N_target:]
+            
+            # 4. Check Hits
+            hits = 0
+            top_nodes = []
+            for idx in top_n_indices:
+                node = candidate_strs[idx]
+                top_nodes.append(node)
+                if node in missing_true:
+                    hits += 1
+            
+            # Metric
+            prec = hits / N_target if N_target > 0 else 0
+            rec = hits / len(missing_true)
+            f1 = 2*prec*rec/(prec+rec) if (prec+rec)>0 else 0
+            
+            val = hits if objective=="hits" else f1
+            
+            step_results.append((val, ks, hits, f1, top_nodes))
+            
+            if val > best_meta["score"]:
+                best_meta = {
+                    "score": val, "Ks": ks, "hits": hits, "f1": f1,
+                    "topN": top_nodes, "N_top": N_target,
+                    "precision": prec, "recall": rec
+                }
+        
+        # Prune
+        step_results.sort(key=lambda x: -x[0])
+        beams = [x[1] for x in step_results[:beam_width]]
+        
+    return best_meta
+
+def compute_batch_scores_gpu(
+    batch_preserved_indices: list[list[int]], 
+    batch_candidate_indices: list[list[int]], # Can be different per edge
+    S_tensor_stack: torch.Tensor,             # Shape [Num_Ks, Num_Graph_Nodes, Num_Graph_Nodes]
+    device: torch.device
+):
+    """
+    Computes GJS scores for a batch of edges across ALL Ks simultaneously.
+    Handles variable numbers of preserved/candidate nodes via masking.
+    
+    Returns:
+        scores_list (list[Tensor]): A list where the i-th element is a tensor of 
+                                    shape [Num_Ks, Num_Candidates_i] containing the scores
+                                    for the i-th edge in the batch.
+    """
+    batch_size = len(batch_preserved_indices)
+    num_ks, num_graph_nodes, _ = S_tensor_stack.shape
+    
+    # --- 1. Pad Preserved Nodes ---
+    # We need to stack the preserved indices. Since edges have different |P|, we pad.
+    len_p = [len(p) for p in batch_preserved_indices]
+    max_p = max(len_p)
+    
+    # pad_pres_idx: [Batch, Max_P]
+    pad_pres_idx = torch.zeros((batch_size, max_p), dtype=torch.long, device=device)
+    # mask_p: [Batch, Max_P, 1] (Expanded for broadcasting later)
+    mask_p = torch.zeros((batch_size, max_p, 1), dtype=torch.float32, device=device)
+    
+    for i, p_list in enumerate(batch_preserved_indices):
+        if len(p_list) > 0:
+            pad_pres_idx[i, :len(p_list)] = torch.tensor(p_list, device=device)
+            mask_p[i, :len(p_list), 0] = 1.0
+
+    # t_nodes: [Batch, 1, 1] (Each edge has a different normalization factor t = |P| + 1)
+    # Note: t is |P| + 1 (the +1 is for the candidate being tested)
+    t_vals = torch.tensor([lp + 1.0 for lp in len_p], device=device).view(batch_size, 1, 1)
+    log_t = torch.log2(t_vals)
+
+    # --- 2. Pad Candidate Nodes ---
+    # Similarly, the set of valid candidates (Vpool - Preserved) varies per edge.
+    len_c = [len(c) for c in batch_candidate_indices]
+    max_c = max(len_c)
+    
+    pad_cand_idx = torch.zeros((batch_size, max_c), dtype=torch.long, device=device)
+    # mask_c: [Batch, 1, Max_C] (Expanded for broadcasting)
+    mask_c = torch.zeros((batch_size, 1, max_c), dtype=torch.bool, device=device)
+    
+    for i, c_list in enumerate(batch_candidate_indices):
+        if len(c_list) > 0:
+            pad_cand_idx[i, :len(c_list)] = torch.tensor(c_list, device=device)
+            mask_c[i, 0, :len(c_list)] = True
+
+    # --- 3. Gather Distributions (The Heavy Lifting) ---
+    
+    # A. Gather Preserved Distributions
+    # S_tensor_stack: [Num_Ks, N, N] -> Expand to [Batch, Num_Ks, N, N] is too big!
+    # Optimization: We treat (Batch * Num_Ks) as the batch dimension for gathering.
+    
+    # We need: distributions for preserved nodes.
+    # Target Shape: [Batch, Num_Ks, Max_P, Num_Graph_Nodes]
+    
+    # Expand S: [1, Num_Ks, N, N]
+    # This is tricky memory-wise. Better approach: Index select per batch is slow.
+    # Best approach: Flatten Batch and K for gather, then reshape.
+    
+    # Gather indices must handle the K dimension.
+    # pad_pres_idx: [Batch, Max_P] -> expand to [Batch, Num_Ks, Max_P]
+    gather_idx_p = pad_pres_idx.unsqueeze(1).expand(-1, num_ks, -1) # [B, K, Max_P]
+    
+    # We perform gather on the NODE dimension (dim 1 of S).
+    # S: [K, N, N]
+    # We want to efficiently lookup rows.
+    # Since S is shared across the batch, we can iterate or use advanced indexing.
+    # Advanced indexing: S[:, pad_pres_idx] -> Shape [Batch, K, Max_P, N]
+    
+    # S_tensor_stack[:, pad_pres_idx] will perform "integer array indexing"
+    # Result: [Num_Ks, Batch, Max_P, Num_Graph_Nodes] -> Permute to [Batch, Num_Ks, Max_P, N]
+    # Note: pad_pres_idx is [Batch, Max_P]. 
+    # S[:, pad_pres_idx] broadcasts K against [Batch, Max_P].
+    
+    dist_p = S_tensor_stack[:, pad_pres_idx].permute(1, 0, 2, 3) # [Batch, K, Max_P, N]
+    
+    # B. Gather Candidate Distributions
+    # pad_cand_idx is [Batch, Max_C]
+    dist_c = S_tensor_stack[:, pad_cand_idx].permute(1, 0, 2, 3) # [Batch, K, Max_C, N]
+
+    # --- 4. Vectorized Entropy ---
+    def entropy_fn(x):
+        # x: [..., N] (distributions over graph nodes)
+        mask_val = x > 1.18e-38
+        x_safe = torch.where(mask_val, x, torch.tensor(1.0, device=device))
+        return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+    # --- 5. Compute Terms ---
+
+    # Term 2 (Individual Entropies)
+    # H(P): [Batch, K, Max_P]
+    h_p = entropy_fn(dist_p)
+    # Sum H(P): Sum over Max_P, masking out padding
+    # mask_p: [Batch, Max_P, 1]. Squeeze to [Batch, Max_P] -> Expand to [Batch, 1, Max_P]
+    mask_p_squeeze = mask_p.squeeze(-1).unsqueeze(1) # [Batch, 1, Max_P]
+    sum_h_p = (h_p * mask_p_squeeze).sum(dim=2, keepdim=True) # [Batch, K, 1]
+
+    # H(C): [Batch, K, Max_C]
+    h_c = entropy_fn(dist_c) # [Batch, K, Max_C]
+    
+    # Term 2 Result: [Batch, K, Max_C] (Broadcasting sum_h_p against h_c)
+    term2 = (sum_h_p + h_c) / t_vals
+
+    # Term 1 (Entropy of Mixture)
+    # M = (Sum(P) + C) / t
+    
+    # Sum(P): Sum distributions of preserved nodes
+    # dist_p: [Batch, K, Max_P, N]
+    # mask_p: [Batch, Max_P, 1] -> [Batch, 1, Max_P, 1]
+    mask_p_4d = mask_p.unsqueeze(1) 
+    sum_dist_p = (dist_p * mask_p_4d).sum(dim=2, keepdim=True) # [Batch, K, 1, N]
+    
+    # dist_c: [Batch, K, Max_C, N]
+    # M: [Batch, K, Max_C, N]
+    M = (sum_dist_p + dist_c) / t_vals.unsqueeze(-1)
+    
+    term1 = entropy_fn(M) # [Batch, K, Max_C]
+
+    # --- 6. Final GJS and Cleanup ---
+    # GJS: [Batch, K, Max_C]
+    gjs = term1 - term2
+    # Score: [Batch, K, Max_C]
+    raw_scores = 1.0 - (gjs / log_t)
+
+    # --- 7. Unpack Padding ---
+    # The output is a dense tensor, but each batch element has a different number of valid candidates.
+    # We return a list of tensors to adhere to the variable size nature.
+    output_list = []
+    
+    # We move valid parts to CPU or keep on GPU as needed. Keeping on GPU for beam search.
+    for i in range(batch_size):
+        valid_len = len_c[i]
+        # Slice: [Num_Ks, Valid_Candidates]
+        valid_scores = raw_scores[i, :, :valid_len] 
+        output_list.append(valid_scores)
+        
+    return output_list
+
+
+@manual_profile
+def summarize_best_K_combo_over_edges_batch_old(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          # {"exhaustive","forward","beam"}
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      # {"missing", int}
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE = int, # Tunable parameter
+    jaccard_range: list[float, float],
+    jaccard_bins: int,
+
+    # --- stats controls ---
+    stats_mode: str = "full",            # {"full","prediction_only"}
+    print_summary: bool = True,
+
+    # kept for API compatibility; ignored if stats_mode="prediction_only"
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+    """
+    Evaluates Best-K Combinations for THREE models: 
+    Hyperwalk (H), Clique (C), and EDVW Hypergraph (EDVW_H).
+    """
+    from collections import Counter
+    from tqdm import tqdm
+    import numpy as np
+    from itertools import combinations
+    from math import comb
+    import zlib
+
+    stats_mode = (stats_mode or "full").strip().lower()
+    do_stats = (stats_mode == "full")
+
+    # ---------------- helpers ----------------
+
+    def _safe_mean(xs: Sequence[float]) -> float:
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p: float, r: float) -> float:
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+
+    def _normalize_trials(trials):
+        if trials is None: return []
+        if isinstance(trials, dict): return [trials]
+        if isinstance(trials, (list, tuple)): return [t for t in trials if isinstance(t, dict)]
+        return []
+
+    def _pick_best_trial(trials):
+        trials_norm = _normalize_trials(trials)
+        if not trials_norm: return None
+        return max(trials_norm, key=lambda t: (t.get("correct_count", 0), t.get("score", float("-inf"))))
+
+    def _as_hits_prec_rec_f1(best_trial: Optional[Dict[str, Any]]) -> Tuple[int, int, int, float, float, float]:
+        if best_trial is None: return 0, 0, 0, 0.0, 0.0, 0.0
+        hits = int(best_trial.get("correct_count", 0))
+        true_m = len(best_trial.get("target_missing", ()))
+        selected = true_m
+        prec = hits / selected if selected > 0 else 0.0
+        rec = hits / true_m if true_m > 0 else 0.0
+        return hits, selected, true_m, prec, rec, _f1(prec, rec)
+
+    def _combo_size_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows: List[Dict[str, Any]], key: str) -> Dict[int, int]:
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    # ---------------- per-edge loop ----------------
+    per_edge: List[Dict[str, Any]] = []
+    Em_list = random.sample(Em_list, MAX_NUMBER_EDGES_TO_GUESS) if len(Em_list) > MAX_NUMBER_EDGES_TO_GUESS else list(Em_list)
+
+    
+    ### STORE MATRIXES AS TENSORS FOR GPU PROCESSING ###
+    device = torch.device("mps")
+
+    # --- 1. Float32 CPU-side conversion (The Fix) ---
+    S_steps_hyperwalk = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_hyperwalk
+    ])
+    S_steps_clique = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_clique
+    ])
+    S_steps_edvw_hypergraph = torch.stack([
+        torch.from_numpy(s).float().to(device) 
+        for s in S_steps_edvw_hypergraph
+    ])
+    
+
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed
+    )
+
+    BATCH_SIZE = BATCH_SIZE
+    # 2. Iterate directly
+    for task in tqdm(balanced_tasks, desc="Evaluating Balanced Tasks"):
+        em = task['em']
+        preserved = task['preserved']
+        missing_true = task['missing']
+        key = ("em",) + em + ("pres",) + tuple(sorted(preserved, key=str))
+        task_seed = (hash(key) ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+
+        # 1. Hyperwalk Search
+        res_h = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_hyperwalk, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
+        # 2. Clique Search
+        res_c = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_clique, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
+        # 3. EDVW Hypergraph Search
+        res_edvw = best_K_combo_for_true_nodes_gpu(
+            em, S_steps_edvw_hypergraph, Vpool, node_map,
+            method=method, alpha=alpha, seed=task_seed,
+            K_candidates=K_candidates, normalize=normalize, agg=agg,
+            search=search, beam_width=beam_width, combo_sizes=combo_sizes,
+            N_top_mode=N_top_mode, candidate_pool=candidate_pool,
+            missing_true_set=missing_true, device=device,
+        )
+
+        # --- Row Construction ---
+        row = {
+            "edge": key,
+            "em_nodes": em,
+            "missing": list(sorted(missing_true, key=str)),
+            "preserved": list(sorted(preserved, key=str)),
+            "m_true": len(res_h["missing_true_set"]),
+
+            # Hyperwalk Results
+            "H_Ks": tuple(res_h["best"]["Ks"]),
+            "H_hits": int(res_h["best"]["hits"]),
+            "H_prec": float(res_h["best"]["precision"]),
+            "H_rec":  float(res_h["best"]["recall"]),
+            "H_f1":   float(res_h["best"]["f1"]),
+            "H_TOP_N": list(res_h["best"]["topN"]),
+            "H_corrects_nodes": list(sorted(res_h["best"]["corrects_nodes"], key=str)),
+            "H_N":    int(res_h["N_top"]),
+
+            # Clique Results
+            "C_Ks": tuple(res_c["best"]["Ks"]),
+            "C_hits": int(res_c["best"]["hits"]),
+            "C_prec": float(res_c["best"]["precision"]),
+            "C_rec":  float(res_c["best"]["recall"]),
+            "C_f1":   float(res_c["best"]["f1"]),
+            "C_TOP_N": list(res_c["best"]["topN"]),
+            "C_corrects_nodes": list(sorted(res_c["best"]["corrects_nodes"], key=str)),
+            "C_N":    int(res_c["N_top"]),
+
+            # EDVW Hypergraph Results
+            "EDVW_H_Ks": tuple(res_edvw["best"]["Ks"]),
+            "EDVW_H_hits": int(res_edvw["best"]["hits"]),
+            "EDVW_H_prec": float(res_edvw["best"]["precision"]),
+            "EDVW_H_rec":  float(res_edvw["best"]["recall"]),
+            "EDVW_H_f1":   float(res_edvw["best"]["f1"]),
+            "EDVW_H_TOP_N": list(res_edvw["best"]["topN"]),
+            "EDVW_H_corrects_nodes": list(sorted(res_edvw["best"]["corrects_nodes"], key=str)),
+            "EDVW_H_N":    int(res_edvw["N_top"]),
+        }
+
+        per_edge.append(row)
+
+        if verbose_edges:
+            print(f"\nEdge {key} (|missing|={row['m_true']})")
+            print(f"  Hyperwalk  Ks={row['H_Ks']} | hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+            print(f"  Clique     Ks={row['C_Ks']} | hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
+            print(f"  EDVW-Hyper Ks={row['EDVW_H_Ks']} | hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
+
+    # ---------------- aggregate (macro/micro) ----------------
+    # Hyperwalk
+    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
+    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
+    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+    
+    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
+    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
+    H_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
+    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
+    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+
+    # Clique
+    C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
+    C_rec_macro  = _safe_mean([r["C_rec"]  for r in per_edge])
+    C_f1_macro   = _safe_mean([r["C_f1"]   for r in per_edge])
+
+    C_hits_sum = int(sum(r["C_hits"] for r in per_edge))
+    C_sel_sum  = int(sum(r["C_N"]    for r in per_edge))
+    C_true_sum = int(sum(r["m_true"] for r in per_edge))
+    C_prec_micro = C_hits_sum / C_sel_sum if C_sel_sum > 0 else 0.0
+    C_rec_micro  = C_hits_sum / C_true_sum if C_true_sum > 0 else 0.0
+    C_f1_micro   = _f1(C_prec_micro, C_rec_micro)
+
+    # EDVW Hypergraph
+    EDVW_prec_macro = _safe_mean([r["EDVW_H_prec"] for r in per_edge])
+    EDVW_rec_macro  = _safe_mean([r["EDVW_H_rec"]  for r in per_edge])
+    EDVW_f1_macro   = _safe_mean([r["EDVW_H_f1"]   for r in per_edge])
+
+    EDVW_hits_sum = int(sum(r["EDVW_H_hits"] for r in per_edge))
+    EDVW_sel_sum  = int(sum(r["EDVW_H_N"]    for r in per_edge))
+    EDVW_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    EDVW_prec_micro = EDVW_hits_sum / EDVW_sel_sum if EDVW_sel_sum > 0 else 0.0
+    EDVW_rec_micro  = EDVW_hits_sum / EDVW_true_sum if EDVW_true_sum > 0 else 0.0
+    EDVW_f1_micro   = _f1(EDVW_prec_micro, EDVW_rec_micro)
+
+    # ---------------- paired per-edge diffs (H − C) AND (EDVW − C) ----------------
+    # 1. Hyperwalk - Clique
+    D_hits_H = [r["H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_H = [r["H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_H  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_H   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # 2. EDVW - Clique
+    D_hits_E = [r["EDVW_H_hits"] - r["C_hits"] for r in per_edge]
+    D_prec_E = [r["EDVW_H_prec"] - r["C_prec"] for r in per_edge]
+    D_rec_E  = [r["EDVW_H_rec"]  - r["C_rec"]  for r in per_edge]
+    D_f1_E   = [r["EDVW_H_f1"]   - r["C_f1"]   for r in per_edge]
+
+    # ---- stats (optional) ----
+    size_results = {}
+    power_results = {}
+    
+    if do_stats:
+        # Standardize helper functions if not in global scope
+        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
+            if n == 0: return float("nan"), float("nan")
+            from math import sqrt
+            z = 1.959963984540054
+            p = k / n
+            denom = 1 + z*z/n
+            center = (p + z*z/(2*n)) / denom
+            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
+            return max(0.0, center - half), min(1.0, center + half)
+
+        def _contains(x: float, ci: Tuple[float,float]) -> bool:
+            return (ci[0] <= x) and (x <= ci[1])
+
+        def _signflip_draw(D, rng, n, shift=0.0):
+            D = np.asarray(D, float)
+            m = len(D)
+            idx = rng.integers(0, m, size=n)
+            return rng.choice([-1.0, 1.0], size=n) * D[idx] + shift
+
+        def _estimate_size_or_power(D, ci_func, *, B, alpha_nominal, seed_local, shift=0.0):
+            n = len(D)
+            if n == 0: return {"rate": float("nan"), "rate_CI_95": (float("nan"),float("nan"))}
+            rng = np.random.default_rng(seed_local)
+            rejections = 0
+            for _ in range(B):
+                x = _signflip_draw(D, rng, n, shift=shift)
+                lo, hi = ci_func(x, alpha_nominal)
+                if not _contains(0.0, (lo, hi)): rejections += 1
+            return {"rate": rejections / B, "rate_CI_95": _wilson_ci_for_rate(rejections, B)}
+
+        # Size check (using Hyperwalk-Clique diffs as proxy, or you could do both)
+        if size_check:
+            sc_seed = (seed + 1) if size_seed is None else size_seed
+            def _ci_wrapper(vals, a): return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
+            # Just checking H-C diffs for calibration
+            for name, D in (("hits", D_hits_H), ("f1", D_f1_H)):
+                size_results[f"H-C_{name}"] = _estimate_size_or_power(
+                    D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha, seed_local=sc_seed
+                )
+
+        # Bootstrap CIs for mean diffs
+        # Hyperwalk - Clique
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = _bootstrap_ci_mean(D_hits_H)
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = _bootstrap_ci_mean(D_f1_H)
+        
+        # EDVW - Clique
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = _bootstrap_ci_mean(D_hits_E)
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = _bootstrap_ci_mean(D_f1_E)
+
+    else:
+        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = (float("nan"), float("nan"))
+        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = (float("nan"), float("nan"))
+        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = (float("nan"), float("nan"))
+        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = (float("nan"), float("nan"))
+
+    # Histograms
+    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
+    E_combo_sizes = _combo_size_hist(per_edge, "EDVW_H_Ks")
+    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    C_K_hist = _k_usage_hist(per_edge, "C_Ks")
+    E_K_hist = _k_usage_hist(per_edge, "EDVW_H_Ks")
+
+    n_edges = len(per_edge)
+
+    if print_summary:
+        print("\n================ SUMMARY: Best K-combo (no leakage) ================")
+        print(f"Edges evaluated: {n_edges}")
+        
+        print("\n--- Hyperwalk ---")
+        print(f"Macro F1={H_f1_macro:.3f} | Micro F1={H_f1_micro:.3f}")
+        
+        print("\n--- EDVW Hypergraph ---")
+        print(f"Macro F1={EDVW_f1_macro:.3f} | Micro F1={EDVW_f1_micro:.3f}")
+
+        print("\n--- Clique ---")
+        print(f"Macro F1={C_f1_macro:.3f} | Micro F1={C_f1_micro:.3f}")
+
+        if do_stats:
+            print("\n--- Paired Differences (Mean per-edge) ---")
+            print(f"Hyperwalk - Clique: ΔF1={DH_f1_m:.3f} [{DH_f1_ci[0]:.3f}, {DH_f1_ci[1]:.3f}]")
+            print(f"EDVW - Clique:      ΔF1={DE_f1_m:.3f} [{DE_f1_ci[0]:.3f}, {DE_f1_ci[1]:.3f}]")
+
+    # Final Output Dict
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": n_edges,
+            "Hyperwalk": {
+                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
+                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro},
+                "winning_combo_sizes": H_combo_sizes,
+                "best_K_hist": H_K_hist,
+            },
+            "Clique": {
+                "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
+                "micro": {"precision": C_prec_micro, "recall": C_rec_micro, "f1": C_f1_micro},
+                "winning_combo_sizes": C_combo_sizes,
+                "best_K_hist": C_K_hist,
+            },
+            "EDVW_Hypergraph": {
+                "macro": {"precision": EDVW_prec_macro, "recall": EDVW_rec_macro, "f1": EDVW_f1_macro},
+                "micro": {"precision": EDVW_prec_micro, "recall": EDVW_rec_micro, "f1": EDVW_f1_micro},
+                "winning_combo_sizes": E_combo_sizes,
+                "best_K_hist": E_K_hist,
+            },
+            "Diffs_Hyperwalk_Clique": {
+                "mean_f1_diff": DH_f1_m,
+                "f1_ci": DH_f1_ci,
+            },
+            "Diffs_EDVW_Clique": {
+                "mean_f1_diff": DE_f1_m,
+                "f1_ci": DE_f1_ci,
+            }
+        },
+    }
+
+    if do_stats and size_results:
+        out["summary"]["size_check"] = size_results
+    # ---  ---
+    print_profile_stats()
+    return out
+def calc_entropy_safe(P):
+    """
+    Computes -sum(P * log2(P)) safely, treating 0 * log(0) = 0.
+    Matches numpy logic: np.where(P > 1e-30, P * log(P), 0.0)
+    """
+    # 1. Mask small values to 1.0 (so log2 becomes 0)
+    # We use 1.0 because log2(1.0) = 0.
+    # P is unchanged in the multiplication term, so 0 * 0 = 0.
+    P_safe = torch.where(P > 1e-30, P, torch.ones_like(P))
+    
+    # 2. Compute P * log2(P_safe)
+    # If P was small/zero: P * log2(1) -> 0 * 0 -> 0
+    # If P was valid: P * log2(P)
+    log_P = torch.log2(P_safe)
+    
+    # 3. Sum over last dim (features)
+    return -torch.sum(P * log_P, dim=-1)
+
+def best_K_combo_batched_gpu(
+    S_tensor_stack,      # (K, V, D) persistent stack
+    pres_idx_batch,      # (Batch, Max_P) padded indices
+    pres_lens_batch,     # (Batch, 1) actual lengths
+    missing_mask_batch,  # (Batch, V) boolean mask of targets
+    *,
+    K_candidates,
+    combo_sizes,
+    beam_width,
+    N_top_mode_list,     # List of N for each edge in batch
+    objective="hits",
+    normalize="rank",
+    agg="mean",
+    device=None,
+    # eps=None,          <-- REMOVED: Not used in exact math
+    log_t_batch=None     # Precomputed log2(t) for the batch
+):
+    """
+    Processes a BATCH of edges simultaneously with EXACT NumPy math replication.
+    """
+    K_max = S_tensor_stack.shape[0]
+    Batch_Size = pres_idx_batch.shape[0]
+    V = S_tensor_stack.shape[1]
+    
+    # Helper for exact entropy match
+    def calc_entropy_safe(P):
+        # Logic: If P <= 1e-30, treat as 0 contribution.
+        # Use P_safe=1.0 for log calculation so log(1)=0.
+        P_safe = torch.where(P > 1e-30, P, torch.ones_like(P))
+        return -torch.sum(P * torch.log2(P_safe), dim=-1)
+
+    batch_scores_K = [] 
+
+    # t is required for the division, recover from log_t
+    t_batch = torch.exp2(log_t_batch) # (Batch,)
+
+    # --- 1. Vectorized GJS for the Batch ---
+    for k_idx in [k-1 for k in K_candidates]:
+        S_k = S_tensor_stack[k_idx] # (V, D)
+        
+        # --- A. Prepare Preserved Distributions ---
+        valid_mask = (pres_idx_batch != -1).unsqueeze(-1) # (Batch, Max_P, 1)
+        safe_idx = pres_idx_batch.clone()
+        safe_idx[safe_idx == -1] = 0
+        
+        # (Batch, Max_P, D)
+        p_dists = S_k[safe_idx] * valid_mask 
+        
+        # Sum of preserved: (Batch, D)
+        sum_p = p_dists.sum(dim=1) 
+        
+        # --- B. Calculate Mean Distribution (M) ---
+        # M = (sum_P + S_c) / t
+        # (Batch, 1, D) + (1, V, D) -> (Batch, V, D)
+        # Division by (Batch, 1, 1)
+        numerator = sum_p.unsqueeze(1) + S_k.unsqueeze(0)
+        mean_dist = numerator / t_batch.view(-1, 1, 1)
+
+        # --- C. Calculate Entropies ---
+        
+        # 1. Entropy of Mixture: H(M)
+        # Returns (Batch, V)
+        H_M = calc_entropy_safe(mean_dist)
+        
+        # 2. Entropy of Preserved: sum(H(P))
+        # H(p_dists) -> (Batch, Max_P). Sum over Max_P -> (Batch,)
+        H_P_rows = calc_entropy_safe(p_dists)
+        sum_H_P = H_P_rows.sum(dim=1)
+        
+        # 3. Entropy of Candidate: H(S_k)
+        # Returns (V,)
+        H_C = calc_entropy_safe(S_k)
+        
+        # --- D. Final GJS Calculation ---
+        # GJS = H(M) - (sum_H_P + H_C) / t
+        # Broadcast: (Batch, 1) + (1, V) -> (Batch, V) divided by (Batch, 1)
+        weighted_H_P = (sum_H_P.unsqueeze(1) + H_C.unsqueeze(0)) / t_batch.view(-1, 1)
+        
+        gjs = H_M - weighted_H_P
+        
+        # Clamp negative noise (like numpy max(0.0, JS))
+        gjs = torch.clamp(gjs, min=0.0)
+        
+        # Score = 1 - GJS / log2(t)
+        score = 1.0 - (gjs / log_t_batch.view(-1, 1))
+        
+        # --- E. Normalization ---
+        if normalize == "rank":
+            # argsort twice gives ranks (0 to V-1)
+            # Higher score = Lower rank index (0 is best)
+            ranks = torch.argsort(torch.argsort(score, dim=1, descending=True), dim=1)
+            # Normalize: 1.0 is best, 0.0 is worst
+            score = 1.0 - (ranks.float() / max(1, V - 1))
+        elif normalize == "minmax":
+            mins = score.min(dim=1, keepdim=True).values
+            maxs = score.max(dim=1, keepdim=True).values
+            rng = maxs - mins
+            # Avoid division by zero if rng is 0
+            rng[rng == 0] = 1.0 
+            score = (score - mins) / rng
+            
+        batch_scores_K.append(score)
+
+    # Stack results: (Batch, Num_K, V)
+    scores_tensor = torch.stack(batch_scores_K, dim=1)
+    
+    # ... [Rest of Beam Search logic remains the same] ...
+    # (Just paste the rest of your original function here)
+    
+    # --- 2. Vectorized Beam Search (Batch Mode) ---
+    results = []
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    beams = [ [()] for _ in range(Batch_Size) ]
+    best_entries = [ {"score": -1.0} for _ in range(Batch_Size) ]
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+    
+    for size in actual_sizes:
+        eval_requests = []
+        for b_i in range(Batch_Size):
+            seen = set()
+            for base in beams[b_i]:
+                for k in K_candidates:
+                    if k not in base:
+                        c = tuple(sorted(base + (k,)))
+                        if c not in seen:
+                            eval_requests.append((b_i, c))
+                            seen.add(c)
+        
+        if not eval_requests: break
+        
+        req_b_indices = [r[0] for r in eval_requests]
+        req_k_indices = [[k_map[k] for k in r[1]] for r in eval_requests]
+        
+        idx_b = torch.tensor(req_b_indices, device=device)
+        idx_k = torch.tensor(req_k_indices, device=device) 
+        
+        idx_b_expanded = idx_b.unsqueeze(1).expand(-1, idx_k.shape[1])
+        flat_indices = idx_b_expanded * len(K_candidates) + idx_k
+        flat_scores = scores_tensor.view(-1, V)
+        selected_scores = flat_scores[flat_indices]
+        
+        if agg == "mean": v_agg = selected_scores.mean(dim=1)
+        elif agg == "max": v_agg = selected_scores.max(dim=1).values
+        else: v_agg = selected_scores.median(dim=1).values
+            
+        max_N = max(N_top_mode_list)
+        _, top_cols = torch.topk(v_agg, k=max_N, dim=1) 
+        
+        req_masks = missing_mask_batch[idx_b] 
+        hits_binary = torch.gather(req_masks, 1, top_cols)
+        
+        req_Ns = torch.tensor([N_top_mode_list[i] for i in req_b_indices], device=device).unsqueeze(1)
+        col_indices = torch.arange(max_N, device=device).unsqueeze(0)
+        valid_cols = col_indices < req_Ns
+        
+        final_hits = (hits_binary * valid_cols).sum(dim=1) 
+        
+        hits_cpu = final_hits.cpu().numpy()
+        
+        grouped_results = {i: [] for i in range(Batch_Size)}
+        for i, (b_idx, combo) in enumerate(eval_requests):
+            h = int(hits_cpu[i])
+            N_true = N_top_mode_list[b_idx]
+            prec = h / N_true if N_true > 0 else 0
+            rec = h / N_true if N_true > 0 else 0
+            f1 = (2*prec*rec/(prec+rec)) if (prec+rec) > 0 else 0
+            score = h if objective == "hits" else f1
+            
+            entry = {"Ks": combo, "hits": h, "f1": f1, "p": prec, "r": rec, "score": score}
+            grouped_results[b_idx].append(entry)
+            
+            if score > best_entries[b_idx]["score"]:
+                best_entries[b_idx] = entry
+        
+        for b_i in range(Batch_Size):
+            grouped_results[b_i].sort(key=lambda x: -x["score"])
+            beams[b_i] = [x["Ks"] for x in grouped_results[b_i][:beam_width]]
+
+    return best_entries
 
 def summarize_best_K_combo_over_edges_old(
     Em_list: Iterable[Iterable[Any]],
@@ -27121,25 +28935,167 @@ def bootstrap_ci_over_edges(summary, metric="micro_f1", B=1000, seed=123):
     return float(np.mean(vals)), float(lo), float(hi)
 
 
-
 def _sample_preserved_sets_uniform(em_sorted, n_pres, max_samples, seed):
     """
-    Uniform reservoir sample of size <= max_samples over all C(m, n_pres)
-    preserved-subsets, without materializing them.
+    Efficiently samples 'max_samples' random subsets without iterating combinations.
     """
-    rng = random.Random(seed)
-    reservoir = []
-    t = 0
-    for combu in combinations(em_sorted, n_pres):   # lex stream, but we sample uniformly
-        t += 1
-        if len(reservoir) < max_samples:
-            reservoir.append(combu)
-        else:
-            j = rng.randrange(t)   # j in [0, t-1]
-            if j < max_samples:
-                reservoir[j] = combu
-    return reservoir
+    rng = np.random.default_rng(seed)
+    em_array = np.array(em_sorted) # Faster indexing
+    m = len(em_array)
+    
+    samples = set()
+    attempts = 0
+    max_attempts = max_samples * 5 # Safety break
+    
+    while len(samples) < max_samples and attempts < max_attempts:
+        # 1. Pick indices directly (No iteration!)
+        indices = rng.choice(m, size=n_pres, replace=False)
+        
+        # 2. Sort to make the tuple canonical
+        subset = tuple(sorted(em_array[indices]))
+        
+        if subset not in samples:
+            samples.add(subset)
+        
+        attempts += 1
+            
+    return list(samples)
 
+def select_balanced_tasks_by_jaccard(
+    Em_list,
+    node_map,
+    W,
+    MAX_COMBOS_PER_EM,
+    MAX_EMs,
+    jaccard_range,
+    n_bins,
+    alpha,
+    seed,
+):
+    """
+    Generates prediction tasks (Edge + Split) and selects a subset that 
+    uniformly covers the target Jaccard range using the specific 
+    sampling pipeline for large edges.
+    """
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+    
+    # 1. Pre-compute Boolean Adjacency
+    W_bool = (W > 0)
+    
+    # 2. Setup Bins
+    j_min, j_max = jaccard_range
+    bins = np.linspace(j_min, j_max, n_bins + 1)
+    binned_tasks = defaultdict(list)
+    
+    print(f"Scanning edges to find balanced tasks (Target: {MAX_EMs}, Range: {jaccard_range})...")
+
+    # 3. Iterate through edges to generate candidate tasks
+    for em in tqdm(Em_list, desc="Binning Tasks"):
+        
+        # --- A. YOUR PIPELINE LOGIC ---
+        # Ensure canonical sorting for consistent hashing
+        em_sorted = tuple(sorted(em, key=str))
+        m = len(em_sorted)
+        
+        if m < 2: continue # Cannot split singletons
+        
+        # Calculate split size
+        n_pres = max(1, min(int(alpha * m), m - 1))
+        total_c = comb(m, n_pres)
+
+        # Decide between Exhaustive or Uniform Sampling
+        if (MAX_COMBOS_PER_EM is None) or (total_c <= MAX_COMBOS_PER_EM):
+            preserved_iter = list(combinations(em_sorted, n_pres))
+        else:
+            # Deterministic Seeding Logic
+            em_str = str(em_sorted).encode('utf-8')
+            stable_hash = zlib.adler32(em_str)
+            # Mix with global seed
+            deterministic_seed = (stable_hash ^ (seed * 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
+            
+            # Use your internal sampling function
+            preserved_iter = _sample_preserved_sets_uniform(
+                em_sorted, n_pres, MAX_COMBOS_PER_EM, seed=deterministic_seed
+            )
+
+        # --- B. PROCESS EACH GENERATED SPLIT ---
+        for preserved_tuple in preserved_iter:
+            preserved = set(preserved_tuple)
+            missing_true = set(em_sorted) - preserved
+            missing_tuple = tuple(sorted(list(missing_true), key=str))
+
+            # --- C. CALCULATE JACCARD ---
+            # Map nodes to matrix indices safely
+            try:
+                p_ids = [node_map[n] for n in preserved_tuple if n in node_map]
+                m_ids = [node_map[n] for n in missing_tuple if n in node_map]
+            except KeyError:
+                continue 
+            
+            if not p_ids or not m_ids: continue
+
+            # Vectorized Jaccard Calculation
+            # Compare every missing node (m) against every preserved node (p)
+            rows_m = W_bool[m_ids] # Shape (len_m, N)
+            rows_p = W_bool[p_ids] # Shape (len_p, N)
+            
+            j_sum = 0.0
+            count = 0
+            
+            # Nested loop is generally efficient for small edge sizes
+            for r_m in rows_m:
+                for r_p in rows_p:
+                    inter = np.sum(r_m & r_p)
+                    union = np.sum(r_m | r_p)
+                    if union > 0:
+                        j_sum += (inter / union)
+                    count += 1
+            
+            mean_jaccard = j_sum / count if count > 0 else 0.0
+
+            # --- D. BINNING ---
+            if j_min <= mean_jaccard <= j_max:
+                # Find bin index (0 to n_bins-1)
+                bin_idx = np.digitize(mean_jaccard, bins) - 1
+                bin_idx = max(0, min(bin_idx, n_bins - 1))
+                
+                # Store valid task
+                task_obj = {
+                    'em': em_sorted,
+                    'preserved': preserved_tuple,
+                    'missing': missing_tuple,
+                    'jaccard': mean_jaccard
+                }
+                binned_tasks[bin_idx].append(task_obj)
+
+    # 4. Uniform Sampling
+    final_tasks = []
+    target_per_bin = MAX_EMs // n_bins
+    
+    print("\nBalanced Task Selection:")
+    for i in range(n_bins):
+        tasks = binned_tasks[i]
+        n_avail = len(tasks)
+        
+        if n_avail == 0:
+            print(f"  Bin {i} [{bins[i]:.2f}-{bins[i+1]:.2f}]: Empty")
+            continue
+
+        # If we have enough, take target. If not, take all.
+        n_take = min(n_avail, target_per_bin)
+        
+        range_lbl = f"[{bins[i]:.2f}-{bins[i+1]:.2f}]"
+        print(f"  Bin {i} {range_lbl}: Found {n_avail} -> Taking {n_take}")
+        
+        selected = random.sample(tasks, n_take)
+        final_tasks.extend(selected)
+
+    random.shuffle(final_tasks)
+    print(f"Total Tasks Selected: {len(final_tasks)}")
+    
+    return final_tasks
 
 
 from collections import Counter
@@ -29289,72 +31245,122 @@ def best_K_combo_for_true_nodes_dummy(
         "missing_true_set": set(missing_true_set),
         "log": [] if return_log else None,
     }
-def analyze_structural_distributions(W, Em_list, alpha, node_map, MAX_COMBOS_PER_EM, trial, split_idx):
-    """
-    Calculates structural metrics and returns a CSV-ready DataFrame.
-    """
-    W_bool = (W > 0)
-    N = W.shape[0]
-    all_degrees = np.asarray(W.sum(axis=1)).ravel()
-    
-    # Global Density (Global average degree divided by total nodes)
-    density = np.mean(all_degrees) / N
 
-    def resolve_ids(n_list):
-        # Handles potential string/int key mismatches in node_map
+
+def analyze_structural_distributions(Heo, W, Em_list, alpha, node_map, MAX_COMBOS_PER_EM, trial, split_idx):
+    """
+    Calculates structural metrics for each edge split and merges global graph stats (density).
+    Returns a DataFrame ready for CSV saving.
+    """
+    import numpy as np
+    import pandas as pd
+    import xgi
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from tqdm import tqdm
+
+    # --- 1. PRE-CALCULATE GLOBAL STATS (Density) ONCE ---
+    # We calculate these metrics on the OBSERVABLE graph (Heo)
+    # and attach them to every single prediction row.
+    global_stats = {}
+    
+    # Check max order in Heo to define range (avoid crashing if empty)
+    try:
+        max_order_in_graph = max((len(e) for e in Heo.edges.members()), default=2)
+    except:
+        max_order_in_graph = 2
+    
+    print(f"Computing densities for orders 2 to {max_order_in_graph}...")
+    
+    for order in np.arange(1, max_order_in_graph + 1):
+        try:
+            # xgi.density computes the fraction of existing edges vs possible edges of size 'order'
+            d = xgi.density(H=Heo, order=order)
+            global_stats[f"density_order_{order}"] = d
+        except Exception as e:
+            # Handle cases where combinatorics might fail or order doesn't exist
+            # print(f"Warning: Could not compute density for order {order}: {e}")
+            global_stats[f"density_order_{order}"] = np.nan
+
+
+    Heo_degree = np.array(list(Heo.degree().values()))
+    W_bool = W > 0
+    # DENSITY <k>/N
+    global_stats['avg_degree'] = np.mean(Heo_degree)
+    global_stats['density_overall'] = global_stats['avg_degree'] / Heo.num_nodes if Heo.num_nodes > 0 else np.nan
+    # Helper to resolve node IDs safely
+    def resolve_ids(n_list, mapping):
         ids = []
         for n in n_list:
-            tid = node_map.get(n)
-            if tid is None: tid = node_map.get(str(n))
-            if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
-            if tid is not None: ids.append(tid)
+            tid = mapping.get(n)
+            if tid is None: tid = mapping.get(str(n))
+            if tid is None: tid = mapping.get(int(n)) if str(n).isdigit() else None
+            
+            if tid is not None: 
+                ids.append(tid)
         return ids
 
     stats = []
     
-    # Using your split generator
+    # Get the generator for splits (assuming this function is in scope)
     pair_gen = get_em_splits_generator(Em_list, alpha, MAX_COMBOS_PER_EM)
     
-    for preserved, missing in tqdm(pair_gen, desc="Analyzing structural metrics"):
-        p_ids = resolve_ids(preserved)
-        m_ids = resolve_ids(missing)
-        if not p_ids or not m_ids:
-            print("Warning: Could not resolve node IDs for preserved or missing sets; skipping pair.") 
+    # --- 3. MAIN LOOP ---
+    for preserved, missing in tqdm(pair_gen, desc=f"Analyzing metrics (T{trial}, S{split_idx})"):
+        p_ids = resolve_ids(preserved, node_map)
+        m_ids = resolve_ids(missing, node_map)
+        
+        # Skip invalid pairs where nodes couldn't be mapped
+        if not p_ids or not m_ids: 
             continue
 
-        # 1. Jaccard Index
+        # A. Jaccard Index (Structural Overlap)
         j_scores = []
         for m in m_ids:
             for p in p_ids:
-                inter = np.count_nonzero(W_bool[m] & W_bool[p])
-                union = np.count_nonzero(W_bool[m] | W_bool[p])
-                j_scores.append(inter/union if union > 0 else 0)
+                if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                    inter = np.count_nonzero(W_bool[m] & W_bool[p])
+                    union = np.count_nonzero(W_bool[m] | W_bool[p])
+                    j_scores.append(inter/union if union > 0 else 0)
         
-        # 2. Degree Metrics
-        m_deg = np.mean(all_degrees[m_ids])
-        p_deg = np.mean(all_degrees[p_ids])
-        deg_ratio = m_deg / p_deg if p_deg > 0 else 0
 
-        stats.append({
+        # --- 4. CREATE ROW AND MERGE GLOBAL STATS ---
+        row_dict = {
+            'trial': trial,
+            'split_idx': split_idx,
+            'Number_Nodes': len(node_map),
             'jaccard_mean': np.mean(j_scores) if j_scores else 0,
-            'degree_ratio': deg_ratio,
-            'target_degree': m_deg,
-            'context_degree': p_deg,
-            'global_density': density  # Added for CSV persistence
-        })
+            'edge_size_preserved': len(preserved),
+            'edge_size_missing': len(missing)
+        }
+        
+        # !!! CRITICAL FIX !!!
+        # Inject the global density values into THIS specific row
+        row_dict.update(global_stats)
+        
+        stats.append(row_dict)
 
     df = pd.DataFrame(stats)
-    print(f"Computed structural metrics for {len(df)} (preserved, missing) pairs.")
-    # --- Plotting ---
+    print(f"Computed metrics for {len(df)} pairs.")
+
+    # --- 5. OPTIONAL PLOTTING (Sanity Check) ---
     if not df.empty:
-        fig, ax = plt.subplots(1, 2, figsize=(12, 4))
-        sns.histplot(df['jaccard_mean'], kde=True, ax=ax[0], color='blue')
-        ax[0].set_title(f"Jaccard Index (Density: {density:.4f} for trial {trial}, split {split_idx})")
-        
-        sns.histplot(df['degree_ratio'], kde=True, ax=ax[1], color='green')
-        ax[1].set_title(f"Degree Ratio (Target/Context) for trial {trial}, split {split_idx})")
-        plt.tight_layout()
-        plt.show()
+        try:
+            fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+            sns.histplot(df['jaccard_mean'], kde=True, ax=ax[0], color='blue')
+            ax[0].set_title(f"Jaccard Dist (T{trial}/S{split_idx})")
+            ax[0].set_xlabel("Mean Jaccard Index")
+            
+            # Use log scale for degree ratio if it spans orders of magnitude
+            sns.histplot(df['degree_ratio'], kde=True, ax=ax[1], color='green')
+            ax[1].set_title(f"Degree Ratio (Target/Context)")
+            ax[1].set_xlabel("Ratio")
+            
+            plt.tight_layout()
+            plt.show() 
+            plt.close()
+        except Exception as e:
+            print(f"Plotting skipped: {e}")
 
     return df
 
@@ -29391,3 +31397,63 @@ def get_em_splits_generator(Em_list, alpha, MAX_COMBOS_PER_EM=None, seed=42):
         
 
 
+
+
+
+def diagnose_score_matrix(S_steps, name="Matrix"):
+    """
+    Analyzes Score Matrices for float32 compatibility issues.
+    Checks for underflow, zero-variance, and normalization.
+    """
+    print(f"\n--- DIAGNOSTIC: {name} ---")
+    
+    # Check just the first step (usually K=1) and the last step (deep walk)
+    indices_to_check = [0, len(S_steps)-1] if len(S_steps) > 1 else [0]
+    
+    for k in indices_to_check:
+        S = S_steps[k]
+        print(f"\n[Step K={k+1}] Shape: {S.shape} | Dtype: {S.dtype}")
+        
+        # 1. Basic Stats
+        min_val = np.min(S)
+        max_val = np.max(S)
+        mean_val = np.mean(S)
+        print(f"  Range: [{min_val:.3e}, {max_val:.3e}] | Mean: {mean_val:.3e}")
+        
+        # 2. Check for NaNs / Infs
+        n_nans = np.isnan(S).sum()
+        if n_nans > 0:
+            print(f"  [CRITICAL] Found {n_nans} NaNs!")
+
+        # 3. Float32 Precision Danger Zone
+        # float32 has roughly 7 decimal digits of precision. 
+        # Values < 1e-7 are effectively indistinguishable from 0 or noise when summed with larger numbers.
+        danger_threshold = 1e-7
+        underflow_candidates = (S > 0) & (S < danger_threshold)
+        pct_danger = (np.sum(underflow_candidates) / S.size) * 100
+        
+        print(f"  Values in 'float32 danger zone' (0 < x < 1e-7): {pct_danger:.2f}%")
+        
+        if pct_danger > 50:
+            print("  [WARNING] >50% of your matrix values are too small for float32.")
+            print("  Hyperwalk is likely relying on tiny probability differences that are being wiped out.")
+
+        # 4. Row Normalization Check (Are these probabilities?)
+        row_sums = np.sum(S, axis=1)
+        # Check how far from 1.0 they are
+        deviations = np.abs(row_sums - 1.0)
+        max_dev = np.max(deviations)
+        print(f"  Max row sum deviation from 1.0: {max_dev:.2e}")
+        
+        # 5. Entropy / Information Content
+        # If a row is uniform (all values same), it provides NO ranking info.
+        # If a row is a delta (one 1.0, rest 0), it provides perfect but sparse info.
+        # We calculate variance of rows to see if they are "flat".
+        row_vars = np.var(S, axis=1)
+        mean_var = np.mean(row_vars)
+        zero_var_rows = np.sum(row_vars < 1e-9)
+        print(f"  Mean Row Variance: {mean_var:.2e}")
+        if zero_var_rows > 0:
+            print(f"  [WARNING] {zero_var_rows} rows have zero variance (completely flat).")
+
+    print("-" * 30)

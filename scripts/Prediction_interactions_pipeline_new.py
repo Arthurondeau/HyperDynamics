@@ -95,6 +95,7 @@ from src.utils.utils import (
     grid_search_K_ranges_for_sources,
     plot_topN_scored_perK_panels,
     summarize_best_K_combo_over_edges,
+    summarize_best_K_combo_over_edges_batch,
     unsupervised_select_Ks_and_consensus_topN,
     print_model_summary,
     bootstrap_ci_over_edges,
@@ -606,8 +607,8 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
                 "This is not allowed."
             )
         ## Check that non edge is empty
-        if any(len(e) == 0 for e in all_edges):
-            raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+        if any(len(e) == 0 or len(e) == 1 for e in all_edges):
+            raise ValueError("Eo_raw contains empty or singleton hyperedges. This is not allowed.")
         
         
         ### Build the edge map and node map #### 
@@ -702,8 +703,10 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
         Vpool_full = list(node_map.keys())
 
         ### SUPERVISED GRID SEARCH FOR BEST K COMBO FOR EACH EDGE ###
-        summary = summarize_best_K_combo_over_edges(
+
+        summary = summarize_best_K_combo_over_edges_batch(
             Em_list=Em,
+            W=W,
             Vpool=Vpool_full,
             node_map=node_map,
             S_steps_hyperwalk=S_steps_hyperwalk,
@@ -722,16 +725,12 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             candidate_pool=None,
             verbose_edges=False,
             MAX_COMBOS_PER_EM=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_COMBOS_PER_EM'],
-            MAX_NUMBER_EDGES_TO_GUESS=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_NUMBER_EDGES_TO_GUESS'],
-            include_greedy_baseline = cfg['experiments'][experiment_type]['params']['greedy_baseline']['include_greedy_baseline'],
-            K_greedy_hyperwalk = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_hyperwalk'],
-            K_greedy_clique = cfg['experiments'][experiment_type]['params']['greedy_baseline']['K_greedy_clique'],
-            greedy_passes = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_passes'],
-            greedy_pivot = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_pivot'],
-            greedy_early_stop = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_early_stop'],
-            greedy_patience = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_patience'],
-            greedy_dedupe_by = cfg['experiments'][experiment_type]['params']['greedy_baseline']['greedy_dedupe_by'],
+            MAX_NUMBER_EDGES_TO_GUESS=cfg['experiments'][experiment_type]['params']['MAX_NUMBER_EDGES_TO_GUESS'],
+            BATCH_SIZE=cfg['experiments'][experiment_type]['params']['BATCH_SIZE'],
+            jaccard_range=[cfg['experiments'][experiment_type]['params']['jaccard_range'][0],cfg['experiments'][experiment_type]['params']['jaccard_range'][1]],
+            jaccard_bins=cfg['experiments'][experiment_type]['params']['jaccard_bins']
         )
+
 
         # --- SAVE RESULT FOR THIS SPLIT ---
         # Filename now includes split index to differentiate them
@@ -745,7 +744,199 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
         
         results_list.append(summary)
 
+
     return results_list
+
+
+
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+def process_single_split_worker(args):
+    from pathlib import Path
+    """Worker function for one split."""
+    split_idx, split, trial, edge_role_mapping, cfg, size_range, K = args
+    Eo, Em = split
+
+    experiment_type = cfg['experiments']['experiment_type']
+    scoring_methods = cfg.experiments[experiment_type]['score_methods']
+    similarity_method = cfg['experiments'][experiment_type]['similarity_method']
+    dataset_name = cfg['networks']['dataset_name']
+
+
+
+    ##### Sanity checks ##### 
+    Heo = xgi.Hypergraph()
+    Heo.add_edges_from(Eo)
+
+    ## Check connectivity of Eo
+    components = list(xgi.connected_components(Heo))
+    if len(components) > 1:
+        raise ValueError(
+            f"Hypergraph Eo is not connected. Number of components: {len(components)}"
+        )
+    ## Check connectivity of nodes in Em
+    Hem = xgi.Hypergraph()
+    Hem.add_edges_from(Em)
+    components_Em = list(xgi.connected_components(Hem))
+    print(f"Number of components in Hem: {len(components_Em)}")
+
+    ## Check for duplicate edges in Eo
+    all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+    duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+    if duplicates:
+        raise ValueError(
+            f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
+            "This is not allowed."
+        )
+    ## Check that non edge is empty
+    if any(len(e) == 0 for e in all_edges):
+        raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+    
+    
+    ### Build the edge map and node map #### 
+    Eo = canonicalize_edge_list(Eo)    
+    edge_map, node_map = build_maps(Eo)
+    Em = canonicalize_edge_list(Em)
+
+    
+    # Filter Em by size range
+    Em = [e for e in Em if size_range[0] <= len(e) <= size_range[1]]
+
+    print(f"Filtered Em: {len(Em)} edges within size range {size_range}")
+    
+    if not Em:
+        print(f"Warning: No edges in Em for Split {split_idx} match size range. Skipping.")
+        return None
+
+    print('Generating Random Walk Matrices R and W')
+    ### HYPERWALK ###
+    V = len(node_map)
+    
+    # Note: Recalculating R, W on the fly for the clique projection if needed
+    _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
+
+    ##
+    if 'watts_strogatz' in dataset_name or 'synthetic' in dataset_name:
+        print('Saving generated R and W matrices for WS or BA datasets')
+        dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        RW_save_path = dir_RW + 'trial_00' + str(trial)
+        Path(RW_save_path).mkdir(parents=True, exist_ok=True)
+        np.save(RW_save_path +  '/split_' + str(split_idx) + 'R.npy', R)
+        np.save(RW_save_path + '/split_' + str(split_idx) + 'W.npy', W)
+        np.save(RW_save_path + '/split_' + str(split_idx) + 'node_map.npy', node_map)
+        np.save(RW_save_path + '/split_' + str(split_idx) + 'edge_map.npy', edge_map)
+    else:
+        # --- LOADING PREVIOUS R, W (FIXED PATH as requested) ---
+        dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
+        R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
+        W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
+        
+        print(f"Loading stored matrices from: {dir_RW + 'trial_00' + str(trial)}")
+        R1 = np.load(R1_path)
+        W1 = np.load(W1_path)
+
+        from pathlib import Path
+        dir_RW_path = Path(dir_RW + 'trial_00' + str(trial))
+        node_map_saved = np.load(dir_RW_path/'node_map.npy', allow_pickle=True).item()
+        edge_map_saved = np.load(dir_RW_path/'edge_map.npy', allow_pickle=True).item()
+
+        if node_map_saved != node_map:
+            print("Warning: Generated node_map differs from saved node_map (could be a permutation or different split).")
+        print('Matrices R and W generated/loaded successfully.')
+
+    if cfg.experiments[experiment_type]['loading_NMC_RW']:
+        print('Loading Non-Markovian transition matrix for Hyperwalk')    
+        # Load P_steps_hyper (Fixed path)
+        P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+    else: 
+        print('Generating Non-Markovian transition matrix for Hyperwalk')
+        P, _, _, _, _, _, _ = single_trial_check(Eo_raw=Eo, edge_role_mapping=edge_role_mapping,cfg=cfg)
+        P_steps_hyper = P
+
+    print('Computing EDVW transition matrices')
+    ### EDVW HYPERGRAPH ### 
+    P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
+    P_EDVW_Hyper = sp.csr_matrix(P_EDVW_Hyper)
+
+    print('Computing EDVW CLIQUE transition matrices')
+    ### EDVW CLIQUE GRAPH ###
+    P_EDVW_clique = compute_clique_P(R,W)
+    P_EDVW_clique = sp.csr_matrix(P_EDVW_clique)
+
+    ############# SCORE MATRICES #############
+    if cfg['experiments'][experiment_type]['similarity_type'] == 'similarity':
+        ### SCORES OF HYPERWALK & CLIQUE ###   
+        S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method,K_range=K)
+        S_steps_EDVW_clique, _ = steps_score_walk_matrix(P_EDVW_clique, K=K, method=similarity_method)
+        S_steps_EDVW_hypergraph, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
+    
+    if cfg['experiments'][experiment_type]['similarity_type'] == 'propflow':
+        S_steps_EDVW_clique, _ = steps_score_propflow_weighted(P_EDVW_clique, K)
+        S_steps_hyperwalk = score_steps_matrixes_NMC_RW_propflow(S_steps= P_steps_hyper, method="cumsum",K_range=K)
+        # Assuming EDVW Hypergraph follows similar logic or reuses previous
+        S_steps_EDVW_hypergraph, _ = steps_score_propflow_weighted(P_EDVW_Hyper, K) # Added for completeness if needed
+    
+    ### LIKEHOOD GUESSING ###
+    deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
+
+    degree_threshold = np.percentile(deg_v, 95)
+    print(f"Degree threshold for top 5% hubs: {degree_threshold}")
+    
+    Vpool_full = list(node_map.keys())
+
+    ### SUPERVISED GRID SEARCH FOR BEST K COMBO FOR EACH EDGE ###
+    summary = summarize_best_K_combo_over_edges(
+        Em_list=Em,
+        Vpool=Vpool_full,
+        node_map=node_map,
+        S_steps_hyperwalk=S_steps_hyperwalk,
+        S_steps_clique=S_steps_EDVW_clique,
+        S_steps_edvw_hypergraph=S_steps_EDVW_hypergraph,
+        method="js_generalized",
+        alpha = cfg['experiments'][experiment_type]['params']['alpha'], 
+        seed=cfg['experiments'][experiment_type]['params']['Combo_K_search']['seed'],
+        K_candidates=range(cfg['experiments'][experiment_type]['params']['Combo_K_search']['K_candidates'][0],cfg['experiments'][experiment_type]['params']['Combo_K_search']['K_candidates'][1]),
+        normalize=cfg['experiments'][experiment_type]['params']['Combo_K_search']['normalize'],
+        agg=cfg['experiments'][experiment_type]['params']['Combo_K_search']['agg'],
+        search=cfg['experiments'][experiment_type]['params']['Combo_K_search']['search'],
+        combo_sizes=cfg['experiments'][experiment_type]['params']['Combo_K_search']['combo_sizes'],
+        beam_width=cfg['experiments'][experiment_type]['params']['Combo_K_search']['beam_width'],
+        N_top_mode=cfg['experiments'][experiment_type]['params']['Combo_K_search']['N_top_mode'],
+        candidate_pool=None,
+        verbose_edges=False,
+        MAX_COMBOS_PER_EM=cfg['experiments'][experiment_type]['params']['Combo_K_search']['MAX_COMBOS_PER_EM'],
+        MAX_NUMBER_EDGES_TO_GUESS=cfg['experiments'][experiment_type]['params']['MAX_NUMBER_EDGES_TO_GUESS'],
+        W=W,
+        jaccard_range=cfg['experiments'][experiment_type]['params']['jaccard_range'],
+    )
+    # Save locally within the process
+    filename = f"summary_run_{trial}_split_{split_idx}_{size_range[0]}_{size_range[1]}.json"
+    save_path = f".../{dataset_name}/{filename}"
+    save_summary_as_json(summary, save_path)
+    
+    return summary
+
+def main_parallel_execution(split_list, edge_role_mapping, cfg, K, size_range, trial):
+    
+    # Since your matrices are ~5GB, and M3 Max is a unified memory beast:
+    # 4 workers = 20GB of tensors. 6 workers = 30GB. 
+    # Pick 4 to stay safe and leave room for the OS and overhead.
+    num_workers = 8
+
+    worker_args = [
+        (idx, split, trial, edge_role_mapping, cfg, size_range, K) 
+        for idx, split in enumerate(split_list)
+    ]
+
+    print(f"Starting M3 Max Parallel Engine: {num_workers} workers.")
+    
+    
+    # 'spawn' is required for clean MPS device initialization in sub-processes
+    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        results = list(executor.map(process_single_split_worker, worker_args))
+    
+    return results
 
 def single_trial_pred(split, edge_role_mapping, cfg, K, size_range, trial):
 
@@ -8875,7 +9066,7 @@ def run_hyperedge_prediction(
         with ProcessPoolExecutor() as executor:
             futures = [
                 executor.submit(
-                    single_trial_pred_splits, split,
+                    single_trial_pred_splits, split, # IF parallelel execution                     main_parallel_execution, split,
                     edge_role_mapping, cfg, K,
                     size_range,           
                     trial=trial           

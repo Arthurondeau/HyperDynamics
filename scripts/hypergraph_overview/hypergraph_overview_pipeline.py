@@ -101,9 +101,10 @@ def single_trial_overview_splits(split_list, edge_role_mapping, cfg, trial):
 
         print("Computing  Hypergraph Features")
 
-
-        ## Compute hypergraph features
-        results_analysis = analyze_structural_distributions(W=W, Em_list=Em, alpha=cfg['experiments'][experiment_type]['params']['alpha'], 
+        Heo = xgi.Hypergraph()
+        Heo.add_edges_from(Eo)
+        
+        results_analysis = analyze_structural_distributions(Heo=Heo, W=W, Em_list=Em, alpha=cfg['experiments'][experiment_type]['params']['alpha'], 
                                             node_map=node_map,
                                              MAX_COMBOS_PER_EM=cfg['experiments'][experiment_type]['params']['MAX_COMBOS_PER_EM'],trial=trial,split_idx=split_idx)
 

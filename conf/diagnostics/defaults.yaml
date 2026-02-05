@@ -1,7 +1,7 @@
-diagnostics_type: TASK_2
+diagnostics_type: Phase_diagram
 TASK_2:
   datasets: # Names of datasets to run diagnostics on
-    - synthetic_random_hypergraph_probability_config5
+    - synthetic_heterogeneous_watts_strogatz_overlap_hypergraph_config2
     #- synthetic_random_hypergraph_config4
     #- US_Cables_Clean_City
     #- senate-bills
@@ -10,3 +10,48 @@ TASK_2:
   size_bins: [[3, 10], [10, 20], [20, 31]]
   input_dir: ${hydra:runtime.cwd}/datasets/ # Input directory for the generated hypergraph
   output_dir: ${hydra:runtime.cwd}/experiments/diagnostics/ # Output directory for the diagnostics results
+
+
+Phase_diagram:
+  datasets: # Names of datasets to run diagnostics on
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config34 # Trained with K=100 and combo size 20 
+    - synthetic_heterogeneous_watts_strogatz_overlap_hypergraph_config1
+    #- synthetic_heterogeneous_watts_strogatz_overlap_hypergraph_config2
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config33 # Lratio 8.66 ! 125 NODES
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config32
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config31
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config30
+    #- synthetic_heterogeneous_watts_strogatz_hypergraph_config29 # 250 NODES (TO TEST SCALE FREE WITH CONFIG 17)
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config28
+    #- synthetic_heterogeneous_watts_strogatz_hypergraph_config27
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config26
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config25
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config24
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config22
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config21
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config20
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config19
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config18
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config17
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config16
+
+
+  save_dir: ${hydra:runtime.cwd}/experiments/diagnostics/phase_diagram/heterogeneous_watts_strogatz # Output directory for the phase diagram results
+
+
+size_influence:
+  base_root: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics
+  datasets: # Names of datasets to run diagnostics on
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config29
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config17
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config35
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config36
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config37
+    #- US_Cables_Clean_City
+    #- senate-bills
+    #- email-eu
+  non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/ #Path of the NMC RW to load (need to insert the dataset name)
+  size_bins: [[3, 10], [10, 20], [20, 31]]
+  input_dir: ${hydra:runtime.cwd}/datasets/ # Input directory for the generated hypergraph
+  output_dir: ${hydra:runtime.cwd}/experiments/diagnostics/ # Output directory for the diagnostics results
+

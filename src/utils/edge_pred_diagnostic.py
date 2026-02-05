@@ -8,7 +8,7 @@ from pathlib import Path
 import matplotlib.patches as patches
 from itertools import permutations
 from scipy.stats import linregress, skew, kurtosis
-
+import scipy.stats as stats
 def edge_participation_diversity_diagnostic(
     res,
     Eo,
@@ -6799,9 +6799,9 @@ def analyze_single_vs_multi_k_impact(summary_folder: str, cfg: dict, dataset_nam
                             break
                     if not target_bin: continue
 
-                    ks = edge['H_Ks']
+                    ks = edge['C_Ks']
                     strategy = "Single-K" if len(ks) == 1 else "Multi-K"
-                    f1 = edge.get('H_f1', 0.0)
+                    f1 = edge.get('C_f1', 0.0)
                     
                     # 2. Hub Density of Targets
                     targets = []
@@ -7689,6 +7689,119 @@ def investigate_overlap_and_degree(summary_folder: str, cfg: dict):
 
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+def calculate_model_gap_with_ci(summary_folder: str):
+    """
+    Calculates the F1 scores for Clique and Hyperwalk across trials,
+    computes 95% Confidence Intervals, and returns the performance gap (H - C).
+    
+    Returns:
+        dict: {
+            'Clique_Mean': float, 'Clique_CI': float,
+            'Hyperwalk_Mean': float, 'Hyperwalk_CI': float,
+            'Gap_Mean': float, 'Gap_CI': float,
+            'Winner': str
+        }
+    """
+    
+    # 1. FILE DISCOVERY
+    # Find all summary files
+    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d+)")
+    
+    # Dictionary to hold all raw scores per trial
+    # trial_scores[trial_id] = {'C': [0.8, 0.9...], 'H': [0.85, 0.88...]}
+    trial_scores = defaultdict(lambda: {'C': [], 'H': []})
+
+    print(f"Aggregating scores from {len(files)} files...")
+
+    # 2. DATA AGGREGATION
+    for fname in tqdm(files, desc="Processing Files"):
+        match = name_pattern.search(fname)
+        if not match: continue
+        trial_idx = int(match.group(1))
+        
+        try:
+            with open(os.path.join(summary_folder, fname), 'r') as f:
+                data = json.load(f)
+        except: continue
+
+        if 'per_edge' not in data: continue
+
+        for edge in data['per_edge']:
+            # Extract F1 scores safely
+            c_f1 = float(edge.get('C_f1', np.nan))
+            h_f1 = float(edge.get('H_f1', np.nan))
+            
+            if not np.isnan(c_f1): trial_scores[trial_idx]['C'].append(c_f1)
+            if not np.isnan(h_f1): trial_scores[trial_idx]['H'].append(h_f1)
+
+    # 3. COMPUTE TRIAL-LEVEL MEANS
+    # We aggregate per trial first to avoid bias from trials with more/less edges
+    trial_means_c = []
+    trial_means_h = []
+    trial_gaps = []
+
+    sorted_trials = sorted(trial_scores.keys())
+    if not sorted_trials:
+        print("No valid data found.")
+        return None
+
+    for t in sorted_trials:
+        c_vals = trial_scores[t]['C']
+        h_vals = trial_scores[t]['H']
+        
+        if c_vals and h_vals:
+            # Macro-average F1 for this trial
+            mean_c = np.mean(c_vals)
+            mean_h = np.mean(h_vals)
+            
+            trial_means_c.append(mean_c)
+            trial_means_h.append(mean_h)
+            
+            # Calculate Gap for this specific trial
+            # Positive = Hyperwalk Wins, Negative = Clique Wins
+            trial_gaps.append(mean_h - mean_c)
+
+    # 4. STATISTICAL ANALYSIS (Mean & 95% CI)
+    def compute_stats(data):
+        n = len(data)
+        if n < 2: return np.mean(data), 0.0 # Cannot compute CI with 1 sample
+        
+        mean_val = np.mean(data)
+        sem = stats.sem(data) # Standard Error of Mean
+        
+        # Calculate 95% Confidence Interval using t-distribution
+        # (Suitable for N < 30, converges to Normal for large N)
+        ci = sem * stats.t.ppf((1 + 0.95) / 2., n-1)
+        
+        return mean_val, ci
+
+    c_mean, c_ci = compute_stats(trial_means_c)
+    h_mean, h_ci = compute_stats(trial_means_h)
+    gap_mean, gap_ci = compute_stats(trial_gaps)
+
+    # 5. REPORTING
+    print("\n" + "="*40)
+    print("      MODEL PERFORMANCE SUMMARY      ")
+    print("="*40)
+    print(f"Number of Trials (N): {len(trial_gaps)}")
+    print("-" * 40)
+    print(f"Clique F1:    {c_mean:.4f} ± {c_ci:.4f}")
+    print(f"Hyperwalk F1: {h_mean:.4f} ± {h_ci:.4f}")
+    print("-" * 40)
+    
+    winner = "Hyperwalk" if gap_mean > 0 else "Clique"
+    print(f"GAP (Hyperwalk - Clique): {gap_mean:.4f} ± {gap_ci:.4f}")
+    print(f"VERDICT: {winner} wins by {abs(gap_mean*100):.2f}% points")
+    print("="*40 + "\n")
+
+    return {
+        'Clique_Mean': c_mean, 'Clique_CI': c_ci,
+        'Hyperwalk_Mean': h_mean, 'Hyperwalk_CI': h_ci,
+        'Gap_Mean': gap_mean, 'Gap_CI': gap_ci,
+        'Winner': winner
+    }
 
 def analyze_crossover_points(summary_folder: str, save_path: str = None, dataset_name: str = None, base_path: str = None):
     """
@@ -9845,6 +9958,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
+
 def analyze_synthetic_structural_evolution_per_split(dataset_name, results_folder_path, graph_data_folder, output_path=None):
     """
     Generates a SEPARATE plot for each split to visualize the evolution of the 
@@ -10014,7 +10128,7 @@ def analyze_synthetic_structural_evolution_per_split(dataset_name, results_folde
         plt.grid(True, linestyle=':', alpha=0.4)
         plt.legend()
         plt.ylim(-5, 105)
-        plt.xlim(0, 1.0) 
+        plt.xlim(0, max(plot_x) + 0.05) 
         
         if output_path:
             out_file = os.path.join(output_path, f"Phase_Dots_Trial{fold}_Split{split_idx}.png")
@@ -10144,8 +10258,652 @@ def plot_jaccard_distribution_evolution(dataset_name, graph_data_folder, output_
     plt.show()
 
 
+def analyze_crossover_points_per_fold_split(summary_folder, dataset_name, base_path, save_path_root=None):
+    """
+    Analyzes model crossover points with a granular look at individual folds per split.
+    Returns the topology cache and saves per-fold win-rate data.
+    """
+    full_graph_data_folder = os.path.join(base_path, dataset_name)
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_to_files = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            split_idx = int(match.group(2))
+            split_to_files[split_idx].append(f)
 
-def analyze_crossover_points_per_split(summary_folder, dataset_name, base_path, save_path_root=None):
+    if not split_to_files:
+        print("Error: No split-specific result files found.")
+        return {}
+
+    topology_cache = {}
+    sorted_splits = sorted(split_to_files.keys())
+    
+    for split_idx in sorted_splits:
+        print(f"\n{'#'*40}\n ANALYZING SPLIT: {split_idx} \n{'#'*40}")
+        data_points = []
+        trial_files = split_to_files[split_idx]
+
+        for file_path in tqdm(trial_files, desc=f"Extracting Folds for Split {split_idx}"):
+            match = filename_regex.search(os.path.basename(file_path))
+            print('match',match)
+            fold = int(match.group(1)) 
+            
+            try:
+                with open(file_path, 'r') as f:
+                    res_json = json.load(f)
+            except: continue
+            if 'per_edge' not in res_json: continue
+
+            # --- Topology Logic ---
+            cache_key = (fold, split_idx)
+            if cache_key not in topology_cache:
+                # Support multiple naming conventions
+                possible_paths = [
+                    os.path.join(full_graph_data_folder, f"trial_{fold:03d}", f"split_{split_idx:03d}W.npy"),
+                    os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}W.npy"),
+                    os.path.join(full_graph_data_folder, f"trial_{fold}", f"split_{split_idx}W.npy")
+                ]
+                w_path = next((p for p in possible_paths if os.path.exists(p)), None)
+                
+                if w_path:
+                    try:
+                        W = np.load(w_path)
+                        W_bool = (W > 0)
+                        all_degrees = np.asarray(W.sum(axis=1), dtype=float).ravel()
+                        map_path = w_path.replace("W.npy", "node_map.npy")
+                        node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                        topology_cache[cache_key] = (W_bool, node_map, all_degrees)
+                    except: topology_cache[cache_key] = None
+                else: topology_cache[cache_key] = None
+
+            topo = topology_cache[cache_key]
+            if topo is None: continue
+            W_bool, node_map, _ = topo
+
+            # --- Process Edges ---
+            for edge in res_json['per_edge']:
+                h_f1, c_f1 = float(edge.get('H_f1', 0)), float(edge.get('C_f1', 0))
+                if c_f1 > h_f1: winner = 'Clique'
+                elif h_f1 > c_f1: winner = 'Hyperwalk'
+                else: continue 
+
+                def resolve(nodes):
+                    return [node_map.get(n) or node_map.get(str(n)) or (node_map.get(int(n)) if str(n).isdigit() else None) for n in nodes]
+                
+                m_ids = [i for i in resolve(edge.get('missing', [])) if i is not None]
+                p_ids = [i for i in resolve(edge.get('preserved', [])) if i is not None]
+                
+                if not m_ids or not p_ids: continue
+
+                # Efficient Jaccard Calculation
+                j_scores = []
+                for m in m_ids:
+                    for p in p_ids:
+                        if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                            intersection = np.sum(W_bool[m] & W_bool[p])
+                            union = np.sum(W_bool[m] | W_bool[p])
+                            j_scores.append(intersection / union if union > 0 else 0)
+                
+                if j_scores:
+                    data_points.append({'trial_id': fold, 'winner': winner, 'jaccard_mean': np.mean(j_scores)})
+
+        if not data_points: continue
+        df_split = pd.DataFrame(data_points)
+
+        # =========================================================
+        # PER-FOLD AND AGGREGATED ANALYSIS
+        # =========================================================
+        if save_path_root:
+            os.makedirs(save_path_root, exist_ok=True)
+            bins = np.linspace(0.0, 1.0, num=30) 
+            labels = (bins[:-1] + bins[1:]) / 2
+            df_split['bin'] = pd.cut(df_split['jaccard_mean'], bins=bins, labels=labels, include_lowest=True)
+
+            # 1. Compute Win Rates PER TRIAL
+            trial_stats = df_split.groupby(['trial_id', 'bin'], observed=False)['winner'].value_counts(normalize=True).unstack(fill_value=0)
+            if 'Hyperwalk' not in trial_stats.columns: trial_stats['Hyperwalk'] = 0.0
+            if 'Clique' not in trial_stats.columns: trial_stats['Clique'] = 0.0
+            trial_stats = trial_stats.reset_index()
+
+            # 2. Aggregated Stats
+            final_stats = trial_stats.groupby('bin', observed=False).agg({'Hyperwalk': ['mean', 'std'], 'Clique': ['mean', 'std']})
+            
+            # 3. Enhanced Plotting
+            plt.figure(figsize=(12, 7))
+            x_vals = labels.astype(float)
+
+            # Plot individual fold lines (faint)
+            for tid in trial_stats['trial_id'].unique():
+                fold_data = trial_stats[trial_stats['trial_id'] == tid]
+                plt.plot(fold_data['bin'], fold_data['Hyperwalk'] * 100, color='blue', alpha=1, lw=1)
+                plt.plot(fold_data['bin'], fold_data['Clique'] * 100, color='red', alpha=1, lw=1)
+                plt.title(f"Win Rate Curves per Fold {tid}: Split {split_idx} (Dataset: {dataset_name})", fontsize=14)
+                plt.savefig(os.path.join(save_path_root, f"win_rate_analysis_fold_{tid}_split_{split_idx}.png"), dpi=300, bbox_inches='tight')
+                plt.close()            # Plot Mean + Std Shading
+            plt.plot(x_vals, final_stats['Hyperwalk']['mean'] * 100, label='Hyperwalk (Mean)', color='blue', lw=2.5, marker='o', markersize=4)
+            plt.fill_between(x_vals, (final_stats['Hyperwalk']['mean'] - final_stats['Hyperwalk']['std']) * 100, 
+                             (final_stats['Hyperwalk']['mean'] + final_stats['Hyperwalk']['std']) * 100, color='blue', alpha=0.2)
+
+            plt.plot(x_vals, final_stats['Clique']['mean'] * 100, label='Clique (Mean)', color='red', lw=2.5, marker='s', markersize=4)
+            plt.fill_between(x_vals, (final_stats['Clique']['mean'] - final_stats['Clique']['std']) * 100, 
+                             (final_stats['Clique']['mean'] + final_stats['Clique']['std']) * 100, color='red', alpha=0.2)
+
+            plt.axhline(50, color='black', linestyle='--', alpha=0.5) # Crossover baseline
+            plt.title(f"Win Rate Curve: Split {split_idx} (Per-Fold Analysis)\nDataset: {dataset_name}", fontsize=14)
+            plt.xlabel("Jaccard Index (Neighborhood Overlap)", fontsize=12)
+            plt.ylabel("Win Rate (%)", fontsize=12)
+            plt.legend(loc='upper right')
+            plt.grid(True, alpha=0.2)
+            
+            # 
+
+            # Save Outputs
+            plt.savefig(os.path.join(save_path_root, f"win_rate_analysis_fold_split_{split_idx}.png"), dpi=300, bbox_inches='tight')
+            plt.close()
+            
+            # Save the Fold-Level Raw Data
+            trial_stats.to_csv(os.path.join(save_path_root, f"raw_fold_stats_split_{split_idx}.csv"), index=False)
+
+    print(f"\n[Success] Analysis complete for all splits in {dataset_name}.")
+    return topology_cache
+
+
+def plot_performance_comparison_across_splits(summary_folder, save_path=None, dataset_name="Dataset"):
+    """
+    Plots F1 Score across splits and saves mean gap scores to a CSV.
+    """
+    # 1. ORGANIZE FILES
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    if not files:
+        print("Error: No summary JSON files found.")
+        return
+
+    records = []
+
+    # 2. COLLECT DATA
+    for file_path in tqdm(files, desc="Processing Files"):
+        match = filename_regex.search(os.path.basename(file_path))
+        if not match: continue
+        
+        trial_id, split_id = int(match.group(1)), int(match.group(2))
+        
+        try:
+            with open(file_path, 'r') as f:
+                data = json.load(f)
+        except: continue
+
+        if 'per_edge' not in data: continue
+        
+        c_scores, h_scores, e_scores = [], [], []
+        for edge in data['per_edge']:
+            if len(edge['em_nodes']) > 2:
+                c_scores.append(float(edge.get('C_f1', np.nan)))
+                h_scores.append(float(edge.get('H_f1', np.nan)))
+                e_scores.append(float(edge.get('EDVW_H_f1', np.nan)))
+
+        if c_scores:
+            records.append({'split': split_id, 'trial': trial_id, 'Model': 'Clique', 'Score': np.nanmean(c_scores)})
+        if h_scores:
+            records.append({'split': split_id, 'trial': trial_id, 'Model': 'Hyperwalk', 'Score': np.nanmean(h_scores)})
+        if e_scores and not np.all(np.isnan(e_scores)):
+            records.append({'split': split_id, 'trial': trial_id, 'Model': 'EDVW', 'Score': np.nanmean(e_scores)})
+
+    if not records:
+        return
+
+    df = pd.DataFrame(records)
+
+    # 3. AGGREGATE STATS (Dynamic CI for n=2)
+    def get_ci95(group):
+        n = len(group)
+        if n < 2: return 0.0
+        return stats.sem(group) * stats.t.ppf(0.975, n - 1)
+
+    grouped = df.groupby(['split', 'Model'])['Score'].agg(['mean', 'sem']).reset_index()
+    grouped['ci95'] = df.groupby(['split', 'Model'])['Score'].transform(get_ci95)
+
+    # 4. GAP ANALYSIS & CSV EXPORT PREP
+    df_pivot = df.pivot_table(index=['split', 'trial'], columns='Model', values='Score').reset_index()
+    pairs = [('Hyperwalk', 'Clique'), ('Hyperwalk', 'EDVW'), ('Clique', 'EDVW')]
+    
+    gap_records = [] # List to hold data for CSV
+
+    print(f"\n{'='*20} CROSSOVER / GAP ANALYSIS {'='*20}")
+    for m1, m2 in pairs:
+        if m1 not in df_pivot.columns or m2 not in df_pivot.columns: continue
+            
+        col_name = f"Gap_{m1}_{m2}"
+        df_pivot[col_name] = df_pivot[m1] - df_pivot[m2]
+        
+        # Calculate mean gap and CI per split
+        split_gaps = df_pivot.groupby('split')[col_name].agg(['mean', 'sem']).reset_index()
+        
+        for _, row in split_gaps.iterrows():
+            gap_records.append({
+                'split': row['split'],
+                'comparison': f"{m1}_vs_{m2}",
+                'mean_gap': row['mean']
+            })
+
+        # Crossover logic for console output
+        best_split = split_gaps['mean'].abs().idxmin()
+        print(f"Comparison: {m1} - {m2} | Smallest Gap at Split {best_split}: {split_gaps.loc[best_split, 'mean']:.5f}")
+
+    # --- NEW FEATURE: SAVE CSV ---
+    if gap_records and save_path:
+        gap_df = pd.DataFrame(gap_records)
+        # Reshape so it's Split | Gap_H_C | Gap_H_E | Gap_C_E
+        gap_csv_df = gap_df.pivot(index='split', columns='comparison', values='mean_gap').reset_index()
+        
+        if not os.path.exists(save_path): os.makedirs(save_path)
+        csv_filename = os.path.join(save_path, f"{dataset_name}_mean_gaps.csv")
+        gap_csv_df.to_csv(csv_filename, index=False)
+        print(f"Gap scores saved to: {csv_filename}")
+
+# 5. PLOTTING PERFORMANCE CURVES
+    plt.figure(figsize=(12, 7))
+    
+    styles = {
+        'Clique': {'color': '#d62728', 'marker': 's', 'label': 'Clique'},
+        'Hyperwalk': {'color': '#1f77b4', 'marker': 'o', 'label': 'Hyperwalk'},
+        'EDVW': {'color': '#2ca02c', 'marker': '^', 'label': 'EDVW Hyperwalk'}
+    }
+
+    unique_splits = sorted(grouped['split'].unique())
+
+    for model_name, st in styles.items():
+        # Get aggregated stats for the line
+        subset = grouped[grouped['Model'] == model_name].sort_values('split')
+        if subset.empty: continue
+        
+        # Get raw trial data for the scatter points
+        raw_data = df[df['Model'] == model_name]
+        
+        # A. Plot individual trials (small transparent dots)
+        plt.scatter(raw_data['split'], raw_data['Score'], 
+                    color=st['color'], alpha=0.3, s=20, label=None, zorder=2)
+        
+        # B. Plot the Mean Line
+        plt.plot(subset['split'], subset['mean'], 
+                 label=st['label'], color=st['color'], marker=st['marker'], 
+                 linewidth=2, markersize=8, zorder=3)
+        
+        # C. Shaded 95% CI (using the t-distribution logic from Step 3)
+        plt.fill_between(subset['split'], 
+                         (subset['mean'] - subset['ci95']).clip(0, 1), 
+                         (subset['mean'] + subset['ci95']).clip(0, 1), 
+                         color=st['color'], alpha=0.15, zorder=1)
+
+    # Formatting
+    plt.title(f"Performance Comparison: {dataset_name}\n(Mean F1 ± 95% CI & Individual Trials)", fontsize=14, fontweight='bold')
+    plt.xlabel("Split Index (e.g., Edge Cardinality or Density)", fontsize=12)
+    plt.ylabel("F1 Score", fontsize=12)
+    
+    plt.xticks(unique_splits)
+    plt.ylim(0, 1.05)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    
+    # Custom Legend: handle the case where some models might be missing
+    plt.legend(loc='lower right', frameon=True, shadow=True)
+
+    # Save logic
+    if save_path:
+        # Ensure directory exists is handled in the previous section
+        plt.savefig(os.path.join(save_path, f"{dataset_name}_performance_comparison.png"), 
+                    dpi=300, bbox_inches='tight')
+    plt.show()
+    return grouped
+
+def analyze_win_rates_by_jaccard(summary_folder, base_path, dataset_name, save_path=None):
+    """
+    Aggregates edge predictions across ALL splits and trials to determine 
+    how model performance (Win Rate) correlates with Jaccard Similarity.
+    
+    Generates a plot: "Win Rate vs Jaccard Index" with 95% CI across trials.
+    """
+    
+    # --- 1. SETUP & FILE DISCOVERY ---
+    full_matrix_path = os.path.join(base_path, dataset_name)
+    if not os.path.exists(full_matrix_path):
+        print(f"CRITICAL: Matrix path missing: {full_matrix_path}")
+        return
+
+    # Find all summary files
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    # Group files by TRIAL ID to optimize W loading
+    files_by_trial = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            files_by_trial[int(match.group(1))].append(f)
+            
+    sorted_trials = sorted(files_by_trial.keys())
+    data_points = []
+    
+    print(f"Analyzing Jaccard-based Win Rates for {dataset_name}...")
+
+    # --- 2. MAIN LOOP: PROCESS TRIALS ---
+    # We process by trial so we only load W once per fold
+    for trial_idx in tqdm(sorted_trials, desc="Processing Trials"):
+        
+        # A. Load Topology (W matrix) for this Trial
+        possible_names = [f"trial_{trial_idx:03d}", f"trial_00{trial_idx}", f"trial_{trial_idx}"]
+        trial_dir = next((os.path.join(full_matrix_path, n) for n in possible_names if os.path.exists(os.path.join(full_matrix_path, n))), None)
+        
+        if not trial_dir: continue
+
+        try:
+            W = np.load(os.path.join(trial_dir, "W.npy"))
+            W_bool = (W > 0)
+            
+            # Load Node Map
+            map_path = os.path.join(trial_dir, "node_map.npy")
+            if os.path.exists(map_path):
+                node_map = np.load(map_path, allow_pickle=True).item()
+            else:
+                node_map = {i: i for i in range(W.shape[0])}
+                
+        except Exception as e:
+            print(f"Error loading topology for Trial {trial_idx}: {e}")
+            continue
+
+        # Helper to resolve IDs
+        def resolve_ids(n_list):
+            ids = []
+            for n in n_list:
+                tid = node_map.get(n) or node_map.get(str(n))
+                if tid is None and str(n).isdigit(): tid = node_map.get(int(n))
+                if tid is not None: ids.append(tid)
+            return ids
+
+        # B. Process all splits for this trial
+        trial_files = files_by_trial[trial_idx]
+        
+        for file_path in trial_files:
+            try:
+                with open(file_path, 'r') as f:
+                    data = json.load(f)
+            except: continue
+
+            if 'per_edge' not in data: continue
+
+            for edge in data['per_edge']:
+                # 1. Determine Winner
+                c_f1 = float(edge.get('C_f1', 0.0))
+                h_f1 = float(edge.get('H_f1', 0.0))
+                
+                winner = None
+                if c_f1 > h_f1: winner = 'Clique'
+                elif h_f1 > c_f1: winner = 'Hyperwalk'
+                
+                # Skip ties or edges with no clear winner
+                if not winner: continue 
+                
+                # 2. Compute Jaccard Mean for this specific edge
+                m_ids = resolve_ids(edge.get('missing', []))
+                p_ids = resolve_ids(edge.get('preserved', []))
+                
+                if not m_ids or not p_ids: continue
+                
+                jaccard_scores = []
+                for m_idx in m_ids:
+                    for p_idx in p_ids:
+                        if m_idx < W_bool.shape[0] and p_idx < W_bool.shape[0]:
+                            inter = np.sum(W_bool[m_idx] & W_bool[p_idx])
+                            union = np.sum(W_bool[m_idx] | W_bool[p_idx])
+                            val = inter / union if union > 0 else 0.0
+                            jaccard_scores.append(val)
+                
+                if not jaccard_scores: continue
+                
+                avg_jaccard = np.mean(jaccard_scores)
+                
+                # Store
+                data_points.append({
+                    'trial_idx': trial_idx, # Crucial for CI calculation
+                    'winner': winner,
+                    'jaccard_mean': avg_jaccard
+                })
+
+    df = pd.DataFrame(data_points)
+    if df.empty:
+        print("No valid data points found.")
+        return None
+
+    # --- 3. BINNING & AGGREGATION ---
+    
+    # Create Binary Columns
+    df['is_clique'] = (df['winner'] == 'Clique').astype(float)
+    df['is_hyper']  = (df['winner'] == 'Hyperwalk').astype(float)
+
+    # Binning (Log-friendly linear bins, plotted on log scale)
+    # We create bins from 0 to max_observed_jaccard
+    max_j = df['jaccard_mean'].max()
+    if max_j == 0: max_j = 1.0
+    
+    n_bins = 40
+    bins = np.linspace(0, max_j, n_bins + 1)
+    bin_centers = (bins[:-1] + bins[1:]) / 2
+    
+    df['jaccard_bin'] = pd.cut(df['jaccard_mean'], bins=bins, labels=bin_centers, include_lowest=True)
+
+    # A. Calculate Mean Win Rate PER TRIAL first (to handle fold variance)
+    # This averages across all splits within a single trial
+    trial_stats = df.groupby(['jaccard_bin', 'trial_idx'], observed=False)[['is_clique', 'is_hyper']].mean()
+    
+    # B. Calculate Mean and SEM across trials
+    final_stats = trial_stats.groupby('jaccard_bin', observed=False).agg(['mean', 'sem'])
+    
+    # C. Calculate 95% CI
+    final_stats[('is_clique', 'ci95')] = 1.96 * final_stats[('is_clique', 'sem')].fillna(0)
+    final_stats[('is_hyper', 'ci95')]  = 1.96 * final_stats[('is_hyper', 'sem')].fillna(0)
+
+    # --- 4. PLOTTING ---
+    plt.figure(figsize=(10, 6))
+    
+    x = np.array([float(v) for v in final_stats.index.values])
+    
+    # Clique Plot
+    y_c = final_stats[('is_clique', 'mean')]
+    ci_c = final_stats[('is_clique', 'ci95')]
+    plt.plot(x, y_c, 's-', color='#d62728', label='Clique Win Rate', linewidth=2, markersize=5)
+    plt.fill_between(x, (y_c - ci_c).clip(0, 1), (y_c + ci_c).clip(0, 1), color='#d62728', alpha=0.2)
+    
+    # Hyperwalk Plot
+    y_h = final_stats[('is_hyper', 'mean')]
+    ci_h = final_stats[('is_hyper', 'ci95')]
+    plt.plot(x, y_h, 'o-', color='#1f77b4', label='Hyperwalk Win Rate', linewidth=2, markersize=5)
+    plt.fill_between(x, (y_h - ci_h).clip(0, 1), (y_h + ci_h).clip(0, 1), color='#1f77b4', alpha=0.2)
+
+    # Aesthetics
+    plt.axhline(y=0.5, color='black', linestyle='--', alpha=0.5, linewidth=1)
+    plt.xscale('symlog', linthresh=1e-3) # Log scale that handles 0
+    
+    plt.title(f"Model Win Rate vs Jaccard Overlap ({dataset_name})\n(Aggregated across {len(sorted_trials)} trials & all splits)", fontsize=14)
+    plt.xlabel("Mean Jaccard Index (log scale)", fontsize=12)
+    plt.ylabel("Win Probability", fontsize=12)
+    plt.ylim(-0.05, 1.05)
+    plt.legend()
+    plt.grid(True, which="both", ls="-", alpha=0.2)
+
+    # --- 5. SAVING ---
+    if save_path:
+        if not os.path.exists(save_path): os.makedirs(save_path)
+        
+        img_path = os.path.join(save_path, f"{dataset_name}_win_rate_vs_jaccard.png")
+        plt.savefig(img_path, dpi=300, bbox_inches='tight')
+        print(f"Win Rate plot saved to: {img_path}")
+        
+        csv_path = os.path.join(save_path, dataset_name, "_win_rate_stats.csv")
+        final_stats.to_csv(csv_path)
+
+    plt.show()
+    return final_stats
+
+def analyze_crossover_points_per_split_old(summary_folder, dataset_name, base_path, save_path_root=None):
+    """
+    1. Filters edges where Clique outperforms Hyperwalk (C_f1 > H_f1).
+    2. Computes the Jaccard similarity for these specific edges.
+    3. Plots a Histogram of Jaccard indices for Clique wins (Per Split & Global).
+    """
+    
+    full_graph_data_folder = os.path.join(base_path, dataset_name)
+    
+    # 1. ORGANIZE FILES BY SPLIT
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_to_files = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            split_idx = int(match.group(2))
+            split_to_files[split_idx].append(f)
+
+    if not split_to_files:
+        print("Error: No split-specific result files found.")
+        return
+
+    topology_cache = {}
+    
+    # --- ACCUMULATOR FOR GLOBAL PLOT ---
+    global_clique_jaccards = []
+
+    # 2. PROCESS EACH SPLIT
+    sorted_splits = sorted(split_to_files.keys())
+    
+    for split_idx in sorted_splits:
+        print(f"\n\n{'#'*30}\n ANALYZING SPLIT: {split_idx} \n{'#'*30}")
+        split_clique_jaccards = []
+        trial_files = split_to_files[split_idx]
+
+        for file_path in tqdm(trial_files, desc=f"Split {split_idx} Trials"):
+            match = filename_regex.search(os.path.basename(file_path))
+            fold = int(match.group(1)) # Capture Trial ID
+            
+            try:
+                with open(file_path, 'r') as f:
+                    res_json = json.load(f)
+            except: continue
+            if 'per_edge' not in res_json: continue
+
+            # --- Topology Caching ---
+            cache_key = (fold, split_idx)
+            if cache_key not in topology_cache:
+                w_path = os.path.join(full_graph_data_folder, f"trial_00{fold:03d}", f"split_{split_idx:03d}W.npy")
+                if not os.path.exists(w_path):
+                    w_path = os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}W.npy")
+                
+                if os.path.exists(w_path):
+                    try:
+                        W = np.load(w_path)
+                        W_bool = (W > 0)
+                        # Fallback for node_map
+                        map_path = w_path.replace("W.npy", "node_map.npy")
+                        node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                        topology_cache[cache_key] = (W_bool, node_map)
+                    except:
+                        topology_cache[cache_key] = None
+                else:
+                    topology_cache[cache_key] = None
+
+            topo = topology_cache[cache_key]
+            if topo is None: continue
+            W_bool, node_map = topo
+
+            # --- Process Edges ---
+            for edge in res_json['per_edge']:
+                h_f1 = float(edge.get('H_hits', 0)) # Assuming H_hits/C_hits or H_f1/C_f1 keys
+                c_f1 = float(edge.get('C_hits', 0))
+                
+                # --- FILTER: ONLY KEEP EDGES WHERE CLIQUE WINS ---
+                if c_f1 <= h_f1: 
+                    continue 
+
+                # Resolve Nodes
+                def resolve(n_list):
+                    ids = []
+                    for n in n_list:
+                        tid = node_map.get(n)
+                        if tid is None: tid = node_map.get(str(n))
+                        if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                        if tid is not None: ids.append(tid)
+                    return ids
+
+                m_ids = resolve(edge.get('missing', []))
+                p_ids = resolve(edge.get('preserved', []))
+                if not m_ids or not p_ids: continue
+
+                # Metrics
+                j_scores = []
+                for m in m_ids:
+                    for p in p_ids:
+                        if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                            inter = np.sum(W_bool[m] & W_bool[p])
+                            union = np.sum(W_bool[m] | W_bool[p])
+                            j_scores.append(inter/union if union > 0 else 0)
+                
+                if j_scores:
+                    avg_jaccard = np.mean(j_scores)
+                    split_clique_jaccards.append(avg_jaccard)
+                    global_clique_jaccards.append(avg_jaccard)
+
+        # =========================================================
+        # PLOT HISTOGRAM FOR THIS SPLIT
+        # =========================================================
+        if split_clique_jaccards and save_path_root:
+            if not os.path.exists(save_path_root): os.makedirs(save_path_root)
+            
+            plt.figure(figsize=(10, 6))
+            sns.histplot(split_clique_jaccards, kde=True, color='#d62728', bins=30, stat="density")
+            
+            plt.title(f"Jaccard Distribution of Clique Wins (Split {split_idx})\n(Total Wins: {len(split_clique_jaccards)})")
+            plt.xlabel("Jaccard Index")
+            plt.ylabel("Density")
+            plt.xlim(0, 1.0) # Jaccard is always [0, 1]
+            plt.grid(True, alpha=0.3)
+            
+            # Save
+            plot_filename = os.path.join(save_path_root, f"clique_wins_jaccard_hist_split_{split_idx}.png")
+            plt.savefig(plot_filename, dpi=300)
+            plt.close()
+            print(f"Saved split histogram to: {plot_filename}")
+
+    # =========================================================
+    # NEW SECTION: GLOBAL OVERHAUL HISTOGRAM (ALL SPLITS COMBINED)
+    # =========================================================
+    if global_clique_jaccards and save_path_root:
+        print(f"\n{'#'*30}\n GENERATING GLOBAL CLIQUE WIN HISTOGRAM \n{'#'*30}")
+        
+        plt.figure(figsize=(10, 6))
+        
+        # Plot Histogram with KDE
+        # We use 'stat="density"' to normalize the area to 1, making it comparable across datasets
+        sns.histplot(global_clique_jaccards, kde=True, color='#800000', bins=50, stat="density", line_kws={'linewidth': 2})
+        
+        plt.title(f"Global Jaccard Distribution where Clique Wins ({dataset_name})\n(Aggregated across ALL Splits & Folds - N={len(global_clique_jaccards)})")
+        plt.xlabel("Mean Jaccard Index (Structural Overlap)", fontsize=12)
+        plt.ylabel("Density of Wins", fontsize=12)
+        plt.xlim(0, 1.0)
+        plt.grid(True, linestyle='--', alpha=0.5)
+        
+        # Save Global
+        global_plot_path = os.path.join(save_path_root, "overhaul_clique_wins_jaccard_hist.png")
+        plt.savefig(global_plot_path, dpi=300)
+        plt.close()
+        
+        print(f"Saved global overhaul histogram to: {global_plot_path}")
+
+    return topology_cache
+
+def analyze_crossover_points_per_split_old(summary_folder, dataset_name, base_path, save_path_root=None):
     """
     Aggregates edge data across trials for EACH split and prints crossover tables.
     Bins by Jaccard Mean and Degree Ratio to identify structural transition points.
@@ -10307,6 +11065,230 @@ def analyze_crossover_points_per_split(summary_folder, dataset_name, base_path, 
             df_split.to_csv(os.path.join(save_path_root, f"crossover_data_split_{split_idx}.csv"), index=False)
 
     return topology_cache # Optional return to reuse cache
+
+def analyze_crossover_points_per_split(summary_folder, dataset_name, base_path, save_path_root=None):
+    """
+    1. Filters decisive edges (skipping ties).
+    2. Computes Jaccard similarity.
+    3. Plots:
+       a) Histogram of Jaccard indices where Clique Wins.
+       b) Win Rate Curve (Clique vs Hyperwalk) across Jaccard range (Mean +/- Std across folds).
+    """
+    
+    full_graph_data_folder = os.path.join(base_path, dataset_name)
+    
+    # 1. ORGANIZE FILES BY SPLIT
+    files = glob.glob(os.path.join(summary_folder, "summary_run_*_split_*.json"))
+    filename_regex = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_to_files = defaultdict(list)
+    for f in files:
+        match = filename_regex.search(os.path.basename(f))
+        if match:
+            split_idx = int(match.group(2))
+            split_to_files[split_idx].append(f)
+
+    if not split_to_files:
+        print("Error: No split-specific result files found.")
+        return
+
+    topology_cache = {}
+    
+    # --- ACCUMULATOR FOR GLOBAL PLOT (Clique Wins Only) ---
+    global_clique_jaccards = []
+
+    # 2. PROCESS EACH SPLIT
+    sorted_splits = sorted(split_to_files.keys())
+    
+    for split_idx in sorted_splits:
+        print(f"\n\n{'#'*30}\n ANALYZING SPLIT: {split_idx} \n{'#'*30}")
+        
+        # We now store full records to calculate rates later
+        split_records = [] 
+        
+        trial_files = split_to_files[split_idx]
+
+        for file_path in tqdm(trial_files, desc=f"Split {split_idx} Trials"):
+            match = filename_regex.search(os.path.basename(file_path))
+            fold = int(match.group(1)) # Capture Trial ID
+            
+            try:
+                with open(file_path, 'r') as f:
+                    res_json = json.load(f)
+            except: continue
+            if 'per_edge' not in res_json: continue
+
+            # --- Topology Caching ---
+            cache_key = (fold, split_idx)
+            if cache_key not in topology_cache:
+                w_path = os.path.join(full_graph_data_folder, f"trial_00{fold:03d}", f"split_{split_idx:03d}W.npy")
+                if not os.path.exists(w_path):
+                    w_path = os.path.join(full_graph_data_folder, f"trial_00{fold}", f"split_{split_idx}W.npy")
+                
+                if os.path.exists(w_path):
+                    try:
+                        W = np.load(w_path)
+                        W_bool = (W > 0)
+                        map_path = w_path.replace("W.npy", "node_map.npy")
+                        node_map = np.load(map_path, allow_pickle=True).item() if os.path.exists(map_path) else {str(i): i for i in range(W.shape[0])}
+                        topology_cache[cache_key] = (W_bool, node_map)
+                    except:
+                        topology_cache[cache_key] = None
+                else:
+                    topology_cache[cache_key] = None
+
+            topo = topology_cache[cache_key]
+            if topo is None: continue
+            W_bool, node_map = topo
+
+            # --- Process Edges ---
+            for edge in res_json['per_edge']:
+                h_f1 = float(edge.get('H_hits', 0)) 
+                c_f1 = float(edge.get('C_hits', 0))
+                
+                # --- FILTER: SKIP TIES ---
+                if c_f1 == h_f1: 
+                    continue 
+
+                winner = 'Clique' if c_f1 > h_f1 else 'Hyperwalk'
+
+                # Resolve Nodes
+                def resolve(n_list):
+                    ids = []
+                    for n in n_list:
+                        tid = node_map.get(n)
+                        if tid is None: tid = node_map.get(str(n))
+                        if tid is None: tid = node_map.get(int(n)) if str(n).isdigit() else None
+                        if tid is not None: ids.append(tid)
+                    return ids
+
+                m_ids = resolve(edge.get('missing', []))
+                p_ids = resolve(edge.get('preserved', []))
+                if not m_ids or not p_ids: continue
+
+                # Metrics
+                j_scores = []
+                for m in m_ids:
+                    for p in p_ids:
+                        if m < W_bool.shape[0] and p < W_bool.shape[0]:
+                            inter = np.sum(W_bool[m] & W_bool[p])
+                            union = np.sum(W_bool[m] | W_bool[p])
+                            j_scores.append(inter/union if union > 0 else 0)
+                
+                if j_scores:
+                    avg_jaccard = np.mean(j_scores)
+                    
+                    # Store for Split Analysis
+                    split_records.append({
+                        'trial_id': fold,
+                        'winner': winner,
+                        'jaccard': avg_jaccard
+                    })
+                    
+                    # Accumulate for Global Histogram (Clique only)
+                    if winner == 'Clique':
+                        global_clique_jaccards.append(avg_jaccard)
+
+        # =========================================================
+        # ANALYZE SPLIT DATA
+        # =========================================================
+        if not split_records:
+            print(f"No valid decisive edges found for Split {split_idx}")
+            continue
+
+        df_split = pd.DataFrame(split_records)
+        
+        if save_path_root:
+            if not os.path.exists(save_path_root): os.makedirs(save_path_root)
+
+            # --- PLOT 1: HISTOGRAM OF CLIQUE WINS (Legacy Feature) ---
+            clique_wins = df_split[df_split['winner'] == 'Clique']['jaccard']
+            if not clique_wins.empty:
+                plt.figure(figsize=(10, 6))
+                sns.histplot(clique_wins, kde=True, color='#d62728', bins=30, stat="density")
+                plt.title(f"Jaccard Distribution of Clique Wins (Split {split_idx})\n(Total Wins: {len(clique_wins)})")
+                plt.xlabel("Jaccard Index")
+                plt.ylabel("Density")
+                plt.xlim(0, 1.0)
+                plt.grid(True, alpha=0.3)
+                plt.savefig(os.path.join(save_path_root, f"clique_wins_jaccard_hist_split_{split_idx}.png"), dpi=300)
+                plt.close()
+
+            # --- PLOT 2: WIN RATE CURVE (New Feature) ---
+            # 1. Bin the Jaccard Data
+            # We use fixed bins 0.0 to 1.0 to ensure consistency
+            bins = np.linspace(0, 0.3, 30) # 20 bins (0.05 width)
+            bin_centers = (bins[:-1] + bins[1:]) / 2
+            df_split['bin'] = pd.cut(df_split['jaccard'], bins=bins, labels=bin_centers, include_lowest=True)
+
+            # 2. Calculate Win Rates PER TRIAL first (to get error bars)
+            # Group by [Trial, Bin] -> Calculate % Clique vs % Hyperwalk
+            # unstack(fill_value=0) ensures we have 0s where a model never won
+            trial_win_rates = (
+                df_split.groupby(['trial_id', 'bin'])['winner']
+                .value_counts(normalize=True)
+                .unstack(fill_value=0)
+            )
+            
+            # Ensure both columns exist (if one model never won in the whole split)
+            if 'Clique' not in trial_win_rates.columns: trial_win_rates['Clique'] = 0.0
+            if 'Hyperwalk' not in trial_win_rates.columns: trial_win_rates['Hyperwalk'] = 0.0
+            
+            # 3. Aggregate across Trials (Mean & Std)
+            stats = trial_win_rates.groupby('bin').agg(['mean', 'std'])
+            
+            # 4. Plot
+            plt.figure(figsize=(10, 6))
+            x_vals = [float(x) for x in stats.index] # Bin centers
+
+            # Clique Curve
+            y_c = stats['Clique']['mean']
+            err_c = stats['Clique']['std']
+            plt.plot(x_vals, y_c, label='Clique Win Rate', color='#d62728', marker='s')
+            plt.fill_between(x_vals, (y_c - err_c).clip(0,1), (y_c + err_c).clip(0,1), color='#d62728', alpha=0.2)
+
+            # Hyperwalk Curve
+            y_h = stats['Hyperwalk']['mean']
+            err_h = stats['Hyperwalk']['std']
+            plt.plot(x_vals, y_h, label='Hyperwalk Win Rate', color='#1f77b4', marker='o')
+            plt.fill_between(x_vals, (y_h - err_h).clip(0,1), (y_h + err_h).clip(0,1), color='#1f77b4', alpha=0.2)
+
+            plt.axhline(0.5, color='gray', linestyle='--', alpha=0.5)
+            plt.title(f"Model Win Rate vs Jaccard Index (Split {split_idx})\n(Averaged across {len(trial_files)} folds)")
+            plt.xlabel("Jaccard Similarity")
+            plt.ylabel("Win Probability")
+            plt.ylim(0, 1.0)
+            plt.xlim(0, 1.0)
+            plt.legend()
+            plt.grid(True, linestyle=':', alpha=0.6)
+            
+            # Save
+            plot_file = os.path.join(save_path_root, f"win_rate_curve_split_{split_idx}.png")
+            plt.savefig(plot_file, dpi=300)
+            plt.close()
+            print(f"Saved win rate curve to: {plot_file}")
+
+    # =========================================================
+    # GLOBAL OVERHAUL HISTOGRAM (ALL SPLITS COMBINED)
+    # =========================================================
+    if global_clique_jaccards and save_path_root:
+        print(f"\n{'#'*30}\n GENERATING GLOBAL CLIQUE WIN HISTOGRAM \n{'#'*30}")
+        
+        plt.figure(figsize=(10, 6))
+        sns.histplot(global_clique_jaccards, kde=True, color='#800000', bins=50, stat="density", line_kws={'linewidth': 2})
+        
+        plt.title(f"Global Jaccard Distribution where Clique Wins ({dataset_name})\n(Aggregated across ALL Splits & Folds - N={len(global_clique_jaccards)})")
+        plt.xlabel("Mean Jaccard Index (Structural Overlap)", fontsize=12)
+        plt.ylabel("Density of Wins", fontsize=12)
+        plt.xlim(0, 1.0)
+        plt.grid(True, linestyle='--', alpha=0.5)
+        
+        global_plot_path = os.path.join(save_path_root, "overhaul_clique_wins_jaccard_hist.png")
+        plt.savefig(global_plot_path, dpi=300)
+        plt.close()
+        print(f"Saved global overhaul histogram to: {global_plot_path}")
+
+    return topology_cache
 
 import os
 import glob
@@ -10627,3 +11609,226 @@ def summarize_hypergraph_splits(hypergraphs: list, dataset_name: str, output_fol
     
     print(f"\n[Success] Detailed summary for {dataset_name} saved to: {output_filename}")
     return df
+
+
+
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import os
+import numpy as np
+
+def plot_phase_diagram(dataset_names, save_path=None):
+    """
+    Generates a Continuous Phase Diagram using Contour interpolation.
+    Scales colors from Data-Min (Blue) to Data-Max (Red) for maximum contrast.
+    """
+    
+    base_root = "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics"
+    all_records = []
+
+    print(f"Aggregating Phase Diagram data for {len(dataset_names)} datasets...")
+
+    # --- 1. DATA COLLECTION ---
+    for dataset_name in tqdm(dataset_names, desc="Processing Datasets"):
+        path_mt = os.path.join(base_root, f"experiments/MC_convergence/{dataset_name}/trial_000/tmix_scaling_trial_0.csv")
+        path_gaps = os.path.join(base_root, f"results/TASK_2_Diagnostic/{dataset_name}/no_hubs_removed/deterministic_beaming/{dataset_name}_mean_gaps.csv")
+        path_density_template = os.path.join(base_root, f"experiments/hypergraph_overview/{dataset_name}/trial_000/split_{{}}/structural_evolution_metrics.csv")
+
+        if not os.path.exists(path_gaps):
+            print(f"Skipping {dataset_name}: Gaps file not found.")
+            continue # Added continue to prevent error
+        
+        try:
+            # 1. Load Gaps
+            df = pd.read_csv(path_gaps)
+            initial_count = len(df)
+            
+            if 'Hyperwalk_vs_Clique' not in df.columns: 
+                print(f"Skipping {dataset_name}: 'Hyperwalk_vs_Clique' column missing.")
+                continue
+                
+            df['split_idx'] = df['split'].astype(int)
+
+            # 2. Load Mixing Times
+            if os.path.exists(path_mt):
+                mt_data = pd.read_csv(path_mt)
+
+                # Check Format
+                if 'tmix_clique' in mt_data.columns and 'split_idx' in mt_data.columns:
+                    mt_data = mt_data[['split_idx', 'tmix_clique']]
+                    mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})
+                    # print(f"  Loaded New Format MT data for {dataset_name}")
+                else:
+                    mt_data = pd.read_csv(path_mt, header=None, names=['MixingTime'])
+                    mt_data['split_idx'] = mt_data.index
+                    # print(f"  Loaded Old Format MT data for {dataset_name}")
+
+                # MERGE DEBUGGING
+                df = pd.merge(df, mt_data, on='split_idx', how='inner')
+                
+                if len(df) < initial_count:
+                    print(f"  [Warning] {dataset_name}: Lost {initial_count - len(df)} rows during MixingTime Merge. (Indices mismatch?)")
+            else: 
+                print(f"Skipping {dataset_name}: Mixing Time file not found.")
+                continue
+
+            # 3. Load Densities
+            densities = []
+            missing_density_count = 0
+            
+            for split_id in df['split_idx']:
+                file_path = path_density_template.format(split_id)
+                val = np.nan
+                if os.path.exists(file_path):
+                    try:
+                        d_metrics = pd.read_csv(file_path)
+                        if 'density_overall' in d_metrics.columns:
+                            val = d_metrics['density_overall'].iloc[0]
+                    except:
+                        raise(f'no file found for the density {file_path}')
+                        pass
+                
+                if np.isnan(val):
+                    missing_density_count += 1
+                densities.append(val)
+            
+            df['Density'] = densities
+
+            if missing_density_count > 0:
+                print(f"  [Warning] {dataset_name}: {missing_density_count} splits missing Density files.")
+
+            # 4. Clean Data (The likely culprit)
+            len_before_clean = len(df)
+            df_clean = df.dropna(subset=['MixingTime', 'Density', 'Hyperwalk_vs_Clique'])
+            len_after_clean = len(df_clean)
+            
+            if len_after_clean < len_before_clean:
+                print(f"  [Data Loss] {dataset_name}: Dropped {len_before_clean - len_after_clean} rows due to NaNs.")
+                # Optional: specific check
+                if df['Density'].isna().sum() > 0: print(f"    - Missing Densities: {df['Density'].isna().sum()}")
+                if df['MixingTime'].isna().sum() > 0: print(f"    - Missing MixingTime: {df['MixingTime'].isna().sum()}")
+
+            all_records.extend(df_clean.to_dict('records'))
+
+        except Exception as e:
+            print(f"Skipping {dataset_name}: Error -> {e}")
+
+    if not all_records:
+        print("Error: No valid data points found.")
+        return
+
+    master_df = pd.DataFrame(all_records)
+    print('-' * 30)
+    print(f"Total points in final Phase Diagram: {len(master_df)}")
+    print('-' * 30)
+    # --- 2. SETUP DATA-DRIVEN COLOR SCALE ---
+    # We ignore 0.0 as the center. We stretch the map from Min to Max.
+    data_min = master_df['Hyperwalk_vs_Clique'].min()
+    data_max = master_df['Hyperwalk_vs_Clique'].max()
+    
+    print(f"Color Scale Range: {data_min:.4f} (Blue) to {data_max:.4f} (Red)")
+    
+    # Create levels from exactly min to max
+    levels = np.linspace(data_min, data_max, 200)
+
+    # --- 3. PLOTTING ---
+    plt.figure(figsize=(12, 8))
+    
+    # A. Tricontourf
+    cntr = plt.tricontourf(
+        master_df['MixingTime'],
+        master_df['Density'],
+        master_df['Hyperwalk_vs_Clique'],
+        levels=levels,
+        cmap='coolwarm',
+        extend='both'
+    )
+    
+    # B. Colorbar
+    cbar = plt.colorbar(cntr)
+    cbar.set_label('Gap: Hyperwalk - Clique (F1 Score)', fontsize=12)
+    # Set tick labels to show the min, mid, and max
+    cbar.set_ticks(np.linspace(data_min, data_max, 10))
+
+    # C. Overlay Data Points
+    plt.scatter(
+        master_df['MixingTime'], 
+        master_df['Density'], 
+        c='black', 
+        s=15, 
+        alpha=0.3, 
+        linewidth=0
+    )
+
+    plt.title(f"Continuous Phase Diagram\n(Scaled from Min {data_min:.3f} to Max {data_max:.3f})", fontsize=15)
+    plt.xlabel("Mixing Time (MC Convergence)", fontsize=12)
+    plt.ylabel("Overall Density", fontsize=12)
+    plt.grid(True, linestyle=':', alpha=0.3, color='black')
+
+    if save_path:
+        if not os.path.exists(save_path): os.makedirs(save_path)
+        filename = os.path.join(save_path, "smooth_phase_diagram_rescaled.png")
+        plt.savefig(filename, dpi=300, bbox_inches='tight')
+        print(f"Plot saved to {filename}")
+
+    plt.show()
+
+
+
+def plot_gap_analysis(dataset_names, base_root):
+    plt.figure(figsize=(10, 7))
+    
+    for dataset in tqdm(dataset_names, desc="Processing"):
+        try:
+            # --- Paths ---
+            path_gaps = os.path.join(base_root, f"results/TASK_2_Diagnostic/{dataset}/no_hubs_removed/deterministic_beaming/{dataset}_mean_gaps.csv")
+            path_mt = os.path.join(base_root, f"experiments/MC_convergence/{dataset}/trial_000/tmix_scaling_trial_0.csv")
+            path_metrics_template = os.path.join(base_root, f"experiments/hypergraph_overview/{dataset}/trial_000/split_{{}}/structural_evolution_metrics.csv")
+
+            # --- 1. Load Gap Data ---
+            if not os.path.exists(path_gaps): continue
+            df = pd.read_csv(path_gaps)
+            df['split_idx'] = df['split'].astype(int)
+
+            # --- 2. Load Mixing Time ---
+            if not os.path.exists(path_mt): continue
+            mt_data = pd.read_csv(path_mt)
+            # Handle format variations
+            if 'tmix_clique' in mt_data.columns:
+                mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})[['split_idx', 'MixingTime']]
+            else:
+                mt_data = pd.read_csv(path_mt, header=None, names=['MixingTime'])
+                mt_data['split_idx'] = mt_data.index
+            
+            # Merge
+            df = pd.merge(df, mt_data, on='split_idx')
+
+            # --- 3. Get Node Count (from split 0) ---
+            # Assuming node count is constant across splits for a dataset
+            path_metrics_0 = path_metrics_template.format(0)
+            node_count = "Unknown"
+            if os.path.exists(path_metrics_0):
+                d_metrics = pd.read_csv(path_metrics_0)
+                if 'Number_Nodes' in d_metrics.columns:
+                    node_count = d_metrics['Number_Nodes'].iloc[0]
+
+            # --- 4. Plot Curve ---
+            # Sort by mixing time for a clean line plot
+            df_sorted = df.sort_values(by='MixingTime')
+            
+            # Calculate mean if multiple splits have same mixing time (smoothing)
+            df_mean = df_sorted.groupby('MixingTime')['Hyperwalk_vs_Clique'].mean().reset_index()
+            
+            plt.plot(df_mean['MixingTime'], df_mean['Hyperwalk_vs_Clique'], 
+                     marker='o', markersize=4, label=f"N={node_count} ({dataset})")
+
+        except Exception as e:
+            print(f"Error processing {dataset}: {e}")
+
+    plt.xlabel("Mixing Time (MC Steps)", fontsize=12)
+    plt.ylabel("Gap (Hyperwalk - Clique)", fontsize=12)
+    plt.title("Performance Gap vs. Structural Mixing Time", fontsize=14)
+    plt.legend(title="Dataset Size")
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.show()
