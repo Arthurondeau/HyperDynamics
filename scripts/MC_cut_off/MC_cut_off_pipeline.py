@@ -5,7 +5,7 @@ from src.utils.utils import (
     compute_EDVW_Hyper_P,
     compute_clique_P,
     )
-from src.utils.MC_utils import compute_stationary_distribution
+from src.utils.MC_utils import compute_stationary_distribution, min_steps_to_convergence
 import xgi 
 from typing import List, Optional
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
@@ -43,13 +43,17 @@ def inspect_cut_off(H,
     min_steps_list = []
     size_range = None
 
+    experiment_type = cfg['experiments']['experiment_type']
+    output_dir = cfg['experiments'][experiment_type]['output_dir'] #access it before sending to workers to avoid interpolation config problems
+
     with ProcessPoolExecutor() as executor:
         futures = [
             executor.submit(
                 single_trial_cut_off_splits, split,
                 edge_role_mapping, cfg,
                 size_range,           
-                trial=trial           
+                trial=trial,
+                output_dir=output_dir,           
             )
             for trial, split in enumerate(splits)
         ]
@@ -66,16 +70,20 @@ def inspect_cut_off(H,
 
 
 
-def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, trial):
+def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, trial, output_dir):
     dataset_name = cfg['networks']['dataset_name']
     experiment_type = cfg.experiments.experiment_type
-    save_dir = os.path.join(cfg['experiments'][experiment_type]['output_dir'], f'trial_00{trial}')
+    save_dir = os.path.join(output_dir, f'trial_00{trial}')
     os.makedirs(save_dir, exist_ok=True)
 
-    # Dictionaries to store d(t) arrays for plotting
+    # Dictionaries to store d(t) per split 
     dt_history_hyper = {}
     dt_history_clique = {}
     
+    # Dictionaries to store absolute convergence time per split 
+    ct_history_hyper = {}
+    ct_history_clique = { }
+
     max_t = cfg['experiments'][experiment_type]['params'].get('max_mixing_steps', 50)
     tol = cfg['experiments'][experiment_type]['params'].get('tol', 1e-9)
 
@@ -163,6 +171,18 @@ def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, 
         dt_history_hyper[split_idx] = dt_values_hyper
         dt_history_clique[split_idx] = dt_values_clique
 
+        ## Add absolute convergence time 
+        
+        # Check Convergence of the Markov Chain
+        print('Checking convergence for EDVW Clique MC')
+        MC_Clique_min_step = min_steps_to_convergence(P_hyper, pi_hyper, tolerance=cfg['experiments'][experiment_type]['params']['tol'])
+        print('Checking convergence for EDVW Hypergraph MC')
+        MC_Hyper_min_step = min_steps_to_convergence(P_clique, pi_clique, tolerance=cfg['experiments'][experiment_type]['params']['tol'])
+
+
+        ct_history_hyper[split_idx] = MC_Hyper_min_step
+        ct_history_clique[split_idx] = MC_Clique_min_step
+
     # Plot the full history curves (Hyper=Solid, Clique=Dashed)
     plt.figure(figsize=(12, 7))
     colors = cm.viridis(np.linspace(0, 1, len(dt_history_hyper)))
@@ -189,18 +209,20 @@ def single_trial_cut_off_splits(split_list, edge_role_mapping, cfg, size_range, 
     plt.show()
 
     # Call the updated summary plotter
-    plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, threshold=0.25)
+    plot_tmix_over_splits(dt_history_hyper, dt_history_clique, ct_history_hyper, ct_history_clique, trial, save_dir, threshold=0.25)
     
     return dt_history_hyper, dt_history_clique
 
 
-def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, threshold=0.25):
+def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, ct_history_hyper, ct_history_clique, trial, save_dir, threshold=0.25):
     """
     Plots t_mix (time to reach threshold) for each split, comparing Hyper vs Clique.
     """
     splits = []
     tmix_hyper_vals = []
     tmix_clique_vals = []
+    time_cv_hyper_vals = []
+    time_cv_clique_vals = []
 
     # Assuming keys are the same for both
     for split_idx in dt_history_hyper.keys():
@@ -208,6 +230,9 @@ def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, 
         vals_hyper = dt_history_hyper[split_idx]
         vals_clique = dt_history_clique[split_idx]
         
+        cv_vals_hyper = ct_history_hyper[split_idx]
+        cv_vals_clique = ct_history_clique[split_idx]
+
         # Find first t where d(t) < threshold
         tmix_h = next((t for t, val in enumerate(vals_hyper) if val < threshold), len(vals_hyper))
         tmix_c = next((t for t, val in enumerate(vals_clique) if val < threshold), len(vals_clique))
@@ -215,6 +240,8 @@ def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, 
         splits.append(split_idx)
         tmix_hyper_vals.append(tmix_h)
         tmix_clique_vals.append(tmix_c)
+        time_cv_hyper_vals.append(cv_vals_hyper)
+        time_cv_clique_vals.append(cv_vals_clique)
 
     plt.figure(figsize=(10, 6))
     
@@ -250,7 +277,9 @@ def plot_tmix_over_splits(dt_history_hyper, dt_history_clique, trial, save_dir, 
     df_tmix = pd.DataFrame({
         'split_idx': splits,
         'tmix_hyper': tmix_hyper_vals,
-        'tmix_clique': tmix_clique_vals
+        'tmix_clique': tmix_clique_vals,
+        'time_cv_hyper': time_cv_hyper_vals,
+        'time_cv_clique': time_cv_clique_vals,
     })
     df_tmix.to_csv(os.path.join(save_dir, f'tmix_scaling_trial_{trial}.csv'), index=False)
     print(f"Saved t_mix comparison data to {save_dir}")

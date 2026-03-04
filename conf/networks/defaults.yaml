@@ -1,8 +1,8 @@
-network_name:  synthetic_heterogeneous_watts_strogatz_hypergraph_config41 #Type of hypergraph to instantiate
-dataset_name:  synthetic_heterogeneous_watts_strogatz_hypergraph_config41 #Name of the dataset to be used. Choose among the list:
+network_name: email-eu #Type of hypergraph to instantiate
+dataset_name: email-eu #Name of the dataset to be used. Choose among the list:
 # [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
 # US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
-# co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph]
+# co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph, contact-high-school]
 
 input_dir: ${hydra:runtime.cwd}/datasets/${networks.dataset_name} # Input directory for the generated hypergraph
 output_dir: ${hydra:runtime.cwd}/networks/${networks.dataset_name} # Output directory for the generated hypergraph
@@ -13,7 +13,7 @@ EDVW_params:
   R_type: normal # Type of EDVW weight of the vertex-weight matrix R
   W_type: size_ratio # {uniform, random_uniform, size_ratio} Type of EDVW weight of the hyperedge weight matrix W
   Synth_Generator_seed: 22
-  R_synth_type: bimodal # {normal, uniform, bimodal}
+  R_synth_type: normal # {normal, uniform, bimodal}
   R_synth_seed: 50
 
 US_Cables:
@@ -460,7 +460,116 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config24: # Modified from conf
   max_order: 5
   order_step: 1
   k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
-  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l) [1,1,2,2]
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_full: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l) [1,1,2,2]
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_lratio_0.6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 0.667 # Ratio to determine the l overlap int (l_ratio = d / l) [2,4,5,7]
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_lratio_2.5: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 2.5 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_lratio_3.6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 3.667 # Ratio to determine the l overlap int (l_ratio = d / l) [0,0,1,1]
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_lratio_5.6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 5.667 # Ratio to determine the l overlap int (l_ratio = d / l) [0,0,0,0]
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_l1: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [1,1,1,1] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_l2: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [1,2,3,4] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_l3: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [0,1,2,3] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config24_l4: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [2,3,4,5] # Ratio to determine the l overlap int (l_ratio = d / l)
   p_min: 0.001
   p_max: 1
   nb_p_values: 30 # Number of splits shown in your Figure_1.png
@@ -491,7 +600,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config26: # Modified from conf
   seed: 42
 
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config27: # Modified from config4 to have denser graphs
+synthetic_heterogeneous_watts_strogatz_hypergraph_config27_kmax50: # Modified from config4 to have denser graphs
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -503,7 +612,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config27: # Modified from conf
   nb_p_values: 10 # Number of splits shown in your Figure_1.png
   seed: 42
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config28: # Modified from config4 to have denser graphs
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_old: # Modified from config4 to have denser graphs
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -513,6 +622,105 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config28: # Modified from conf
   p_min: 0.001
   p_max: 0.1
   nb_p_values: 15 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_l1: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [1,1,1,1] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_l2: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [1,2,3,4] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_l3: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [0,1,2,3] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_l4: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: [2,3,4,5] # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_lratio_3.6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 3.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_lratio_5.6: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 5.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config28_lratio_5.6_bis: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 5.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.01
+  p_max: 1
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
   seed: 42
 
 synthetic_heterogeneous_watts_strogatz_hypergraph_config29: # Modified TO TEST SCALE FREE PROPERTY
@@ -575,7 +783,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config33: # Modified from conf
   nb_p_values: 1 # Number of splits shown in your Figure_1.png
   seed: 42
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config34: # Modified from config27 to be trained with Kmax 100 and combo size 20 ! 
+synthetic_heterogeneous_watts_strogatz_hypergraph_config34_Kmax100: # Modified from config27 to be trained with Kmax 100 and combo size 20 ! 
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -585,6 +793,30 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config34: # Modified from conf
   p_min: 0.001
   p_max: 1
   nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config34_Kmax100_full: # Modified from config27 to be trained with Kmax 100 and combo size 20 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config34_Kmax100_full_test: # Modified from config27 to be trained with Kmax 100 and combo size 20 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
   seed: 42
 
 
@@ -624,7 +856,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config37: # Modified TO TEST S
   nb_p_values: 30 # Number of splits shown in your Figure_1.png
   seed: 42
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config38: # Modified from config27 to be trained with Kmax 80 and combo size 10 ! 
+synthetic_heterogeneous_watts_strogatz_hypergraph_config38_Kmax80: # Modified from config27 to be trained with Kmax 80 and combo size 10 ! 
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -636,7 +868,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config38: # Modified from conf
   nb_p_values: 50 # Number of splits shown in your Figure_1.png
   seed: 42
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config39: # Modified from config27 to be trained with Kmax 30 and combo size 10 ! 
+synthetic_heterogeneous_watts_strogatz_hypergraph_config39_Kmax30: # Modified from config27 to be trained with Kmax 30 and combo size 10 ! 
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -660,7 +892,7 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config40: # Modified from conf
   nb_p_values: 50 # Number of splits shown in your Figure_1.png
   seed: 42
 
-synthetic_heterogeneous_watts_strogatz_hypergraph_config41: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+synthetic_heterogeneous_watts_strogatz_hypergraph_config41_Kmax60: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
   n: 125 # Number of nodes
   min_order: 2
   max_order: 5
@@ -670,6 +902,409 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config41: # Modified from conf
   p_min: 0.001
   p_max: 1
   nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config42: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 30 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.01
+  p_max: 1
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config43: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 35 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.01
+  p_max: 1
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config44: # Modified TO TEST SCALE FREE PROPERTY
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 60 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.1
+  p_max: 1
+  nb_p_values: 5 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config45: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 35 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.01
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config48: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.03
+  p_max: 0.1
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config49: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 10 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.05
+  p_max: 0.1
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config50: # Modified from config48 to have higher MT
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.03
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config51: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 10 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.05
+  nb_p_values: 10 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config52: # Modified from config25 to have higher MT
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config53: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 32 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config54_Kmax150_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config55_Kmax150_combo20: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config59_Kmax120_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config60: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 55 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config60_new: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 55 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 20 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config56: # Modified from config4 to have denser graphs TO DO 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 25 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config57: # Modified from config4 to have denser graphs TO DO 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 40 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config58: # Modified from config4 to have denser graphs TO DO 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 45 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config61: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 65 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config62_Kmax130_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config63_Kmax140_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config64_Kmax110_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config65_Kmax90_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config66_Kmax70_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config67_Kmax50_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config68_Kmax40_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config69_Kmax10_combo10: # Modified from config27 to be trained with Kmax 60 and combo size 10 ! 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 15 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 50 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config70_maching_linear_PA_config2: # Modified to match density of linear PA config 2
+  n: 150 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 2 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config71: 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 42 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config72: 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 35 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config73: 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 28 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 1
+  nb_p_values: 40 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+
+
+synthetic_heterogeneous_watts_strogatz_degree_hypergraph_config1: # Vary the degree (density)
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  kmin: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  kmax: 200
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p: 1
+  nb_k_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_degree_hypergraph_config2: # Vary the degree (density) TO DO 
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  kmin: 4 # Number of edges of which a node is a part. Should be a multiple of 2.
+  kmax: 200
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p: 0.5
+  nb_k_values: 30 # Number of splits shown in your Figure_1.png
   seed: 42
 
 synthetic_heterogeneous_watts_strogatz_overlap_hypergraph_config1:
@@ -695,6 +1330,20 @@ synthetic_heterogeneous_watts_strogatz_overlap_hypergraph_config2: # Modified TO
   p: 0.001
   nb_l_values: 10 # Number of splits shown in your Figure_1.png
   seed: 42
+
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_config_email_eu: # Modified from config4 to have denser graphs
+  n: 400 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  k: 6 # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 8.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.01
+  p_max: 1
+  nb_p_values: 30 # Number of splits shown in your Figure_1.png
+  seed: 42
+
 
 
 synthetic_watts_strogatz_hypergraph_fixed_density_config1: # Modified from config4 to have denser graphs
@@ -727,8 +1376,50 @@ synthetic_watts_strogatz_hypergraph_fixed_N_config1: # Modified from config4 to 
   nb_p_values: 100 # Number of splits shown in your Figure_1.png
   seed: 42
 
+### SYNTHETIC PREFERENTIAL ATTACHMENT 
 
+synthetic_random_hypergraph_linear_PA_config1:
+  n: 125
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  max_comb: 20000
+  seed: 50
 
+synthetic_random_hypergraph_linear_PA_config2:
+  n: 300
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  max_comb: 2000
+  seed: 50
+
+synthetic_random_hypergraph_linear_PA_config3:
+  n: 300
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  max_comb: 23733
+  seed: 50
+
+synthetic_random_hypergraph_linear_PA_config4:
+  n: 300
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  max_comb: 35432
+  seed: 50
+
+synthetic_heterogeneous_watts_strogatz_density_hypergraph_config1: # Modified from config4 to have denser graphs
+  n: 125 # Number of nodes
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  klist: [4,50] # Number of edges of which a node is a part. Should be a multiple of 2.
+  lratio: 1.667 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p: 1
+  nb_k_values: 20 # Number of splits shown in your Figure_1.png
+  seed: 42
 
 
 synthetic_watts_strogatz_hypergraph_degree_config1: # Modified from config4 to have denser graphs
@@ -786,25 +1477,42 @@ synthetic_watts_strogatz_hypergraph_probability_dense:
   seed: 42
 
 
-synthetic_random_hypergraph_probability_config1:
-  n: 100
-  min_order: 3
+synthetic_random_hypergraph_probability_config1: ## ERDOS RENYI HYPERGRAPH CONFIG 1 
+  n: 125
+  min_order: 2
   max_order: 5
-  order_step: 2
-  pmin: 0.1
-  pmax: 1
-  nb_p_values: 10
+  order_step: 1
+  pmin: 0.007
+  pmax: 0.007
+  nb_p_values: 1
+  max_comb: 17116
   seed: 50
 
-synthetic_random_hypergraph_probability_config2:
-  n: 100
-  min_order: 3
-  max_order: 10
-  order_step: 2
-  pmin: 0.0001
-  pmax: 0.1
-  nb_p_values: 100
+
+synthetic_random_hypergraph_probability_config2: ## ERDOS RENYI HYPERGRAPH CONFIG 2 
+  n: 125
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  pmin: 0.007
+  pmax: 0.007
+  nb_p_values: 1
+  max_comb: 209054
   seed: 50
+
+synthetic_random_hypergraph_probability_config3: ## ERDOS RENYI HYPERGRAPH CONFIG 3 
+  n: 125
+  min_order: 2
+  max_order: 5
+  order_step: 1
+  pmin: 0.007
+  pmax: 0.007
+  nb_p_values: 1
+  max_comb: 313472
+  seed: 50
+
+
+
 
 synthetic_random_hypergraph_probability_config3bis:
   n: 500
@@ -862,16 +1570,7 @@ synthetic_random_hypergraph_preferential_probability_config7:
   max_comb: 100000
   seed: 50
 
-synthetic_random_hypergraph_probability_config3:
-  n: 500
-  min_order: 2
-  max_order: 30
-  order_step: 3
-  pmin: 0.001
-  pmax: 0.001
-  nb_p_values: 1
-  max_comb: 100000
-  seed: 50
+
 
 synthetic_random_hypergraph_probability_config3bisbis:
   n: 500

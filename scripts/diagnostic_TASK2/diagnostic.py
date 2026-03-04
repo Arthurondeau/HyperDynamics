@@ -2,7 +2,7 @@ import hydra
 from omegaconf import DictConfig
 from src.hypergraph_generation import generate_hypergraph
 import xgi
-from diagnostic_TASK2_pipeline import run_diagnostic_TASK_2, run_diagnostic_phase_diagram, run_size_influence
+from diagnostic_TASK2_pipeline import run_diagnostic_TASK_2, run_diagnostic_phase_diagram, run_size_influence, run_coherence_length, run_compare_datasets
 
 
 @hydra.main(config_path="../../conf", config_name="defaults", version_base="1.1")
@@ -29,6 +29,13 @@ def main(cfg: DictConfig):
 
     elif diagnostics_type == 'size_influence':
         run_size_influence(cfg)
+    
+    elif diagnostics_type == 'coherence_length':
+        run_coherence_length(cfg)
+
+    elif diagnostics_type == 'compare_datasets':
+        run_compare_datasets(cfg)
+
     else:
         raise ValueError(f"Diagnostics type '{diagnostics_type}' is not recognized or not implemented.")
         

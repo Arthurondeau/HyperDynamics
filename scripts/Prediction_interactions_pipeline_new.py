@@ -106,9 +106,9 @@ from src.utils.utils import (
     _split_key,
 )
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
-from generate_transition_matrix_pipeline import single_trial_check
+from generate_transition_matrix_pipeline import single_trial_check, generate_P_steps
 
-from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
+from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow, simulate_nonlinear_simultaneous_broadcast, convert_to_clique_expansion_matrices, fast_clique_expansion_sparse, simulate_nonlinear_simultaneous_broadcast_gpu, simulate_nonlinear_simultaneous_broadcast_extreme)
 from src.utils.MC_utils import (
     compute_stationary_distribution,
     is_row_stochastic,
@@ -556,7 +556,7 @@ def generate_degree_negative_samples_k_replace(Em, Vpool, E, degrees, k_nodes=1,
     return Ef
 
 
-def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, trial):
+def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, trial, dir_RW):
     """
     Runs prediction for a LIST of splits.
     Each split is a tuple (Eo, Em).
@@ -634,9 +634,10 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
         _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
 
         ##
+
+        """
         if 'watts_strogatz' in dataset_name or 'synthetic' in dataset_name:
             print('Saving generated R and W matrices for WS or BA datasets')
-            dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
             RW_save_path = dir_RW + 'trial_00' + str(trial)
             Path(RW_save_path).mkdir(parents=True, exist_ok=True)
             np.save(RW_save_path +  '/split_' + str(split_idx) + 'R.npy', R)
@@ -645,7 +646,6 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             np.save(RW_save_path + '/split_' + str(split_idx) + 'edge_map.npy', edge_map)
         else:
             # --- LOADING PREVIOUS R, W (FIXED PATH as requested) ---
-            dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
             R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
             W1_path = dir_RW + 'trial_00' + str(trial) + '/W.npy'
             
@@ -661,44 +661,57 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             if node_map_saved != node_map:
                 print("Warning: Generated node_map differs from saved node_map (could be a permutation or different split).")
             print('Matrices R and W generated/loaded successfully.')
+        """
 
         if cfg.experiments[experiment_type]['loading_NMC_RW']:
             print('Loading Non-Markovian transition matrix for Hyperwalk')    
             # Load P_steps_hyper (Fixed path)
-            P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
+            P_steps_hyper_NL = np.load(dir_RW + 'trial_00' + str(trial) + '/' + 'matrix_non_markov_NL.npy')
+            P_steps_hyper_L = np.load(dir_RW + 'trial_00' + str(trial) + '/' + 'matrix_non_markov_L.npy')
         else: 
             print('Generating Non-Markovian transition matrix for Hyperwalk')
-            P, _, _, _, _, _, _ = single_trial_check(Eo_raw=Eo, edge_role_mapping=edge_role_mapping,cfg=cfg)
-            P_steps_hyper = P
+            P_NL = generate_P_steps(W,R,node_map,cfg,walk_type='NL')
+            P_L = generate_P_steps(W,R,node_map,cfg,walk_type='L')
+            P_steps_hyper_NL = P_NL
+            P_steps_hyper_L = P_L
 
+            
         print('Computing EDVW transition matrices')
         ### EDVW HYPERGRAPH ### 
         P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
         P_EDVW_Hyper = sp.csr_matrix(P_EDVW_Hyper)
-
+        #P_EDVW_Hyper = compute_analytical_original_rules(R, W, K)
         print('Computing EDVW CLIQUE transition matrices')
         ### EDVW CLIQUE GRAPH ###
         P_EDVW_clique = compute_clique_P(R,W)
         P_EDVW_clique = sp.csr_matrix(P_EDVW_clique)
 
+
+        ### Non Linear Markovian EDVW Hypergraph ###
+        ### PAIRWISE ### 
+        Wclique, Rclique  = fast_clique_expansion_sparse(W, R)
+        P_NL_alpha2_pairwise = simulate_nonlinear_simultaneous_broadcast_extreme(Wclique,Rclique,K,alpha=2)
+        P_NL_alpha0_5_pairwise = simulate_nonlinear_simultaneous_broadcast_extreme(Wclique,Rclique,K,alpha=0.5)
+        ### HYPERGRAPH ###
+        P_NL_alpha2_hypergraph = simulate_nonlinear_simultaneous_broadcast_extreme(W,R,K,alpha=2)
+        P_NL_alpha0_5_hypergraph = simulate_nonlinear_simultaneous_broadcast_extreme(W,R,K,alpha=0.5)
+
         ############# SCORE MATRICES #############
         if cfg['experiments'][experiment_type]['similarity_type'] == 'similarity':
             ### SCORES OF HYPERWALK & CLIQUE ###   
-            S_steps_hyperwalk = score_steps_matrixes_NMC_RW(P_steps_hyper, method=similarity_method,K_range=K)
+            S_steps_hyperwalk_NL = score_steps_matrixes_NMC_RW(P_steps_hyper_NL, method=similarity_method,K_range=K)
+            S_steps_hyperwalk_L = score_steps_matrixes_NMC_RW(P_steps_hyper_L, method=similarity_method,K_range=K)
+            S_steps_NL_alpha2_pairwise = score_steps_matrixes_NMC_RW(P_NL_alpha2_pairwise, method=similarity_method,K_range=K)
+            S_steps_NL_alpha0_5_pairwise = score_steps_matrixes_NMC_RW(P_NL_alpha0_5_pairwise, method=similarity_method,K_range=K)
+            S_steps_NL_alpha2_hypergraph = score_steps_matrixes_NMC_RW(P_NL_alpha2_hypergraph, method=similarity_method,K_range=K)
+            S_steps_NL_alpha0_5_hypergraph = score_steps_matrixes_NMC_RW(P_NL_alpha0_5_hypergraph, method=similarity_method,K_range=K)
             S_steps_EDVW_clique, _ = steps_score_walk_matrix(P_EDVW_clique, K=K, method=similarity_method)
             S_steps_EDVW_hypergraph, _ = steps_score_walk_matrix(P_EDVW_Hyper, K=K, method=similarity_method)
-        
         if cfg['experiments'][experiment_type]['similarity_type'] == 'propflow':
             S_steps_EDVW_clique, _ = steps_score_propflow_weighted(P_EDVW_clique, K)
             S_steps_hyperwalk = score_steps_matrixes_NMC_RW_propflow(S_steps= P_steps_hyper, method="cumsum",K_range=K)
             # Assuming EDVW Hypergraph follows similar logic or reuses previous
             S_steps_EDVW_hypergraph, _ = steps_score_propflow_weighted(P_EDVW_Hyper, K) # Added for completeness if needed
-        
-        ### LIKEHOOD GUESSING ###
-        deg_v = np.asarray(W.sum(axis=1), dtype=float).ravel()
-
-        degree_threshold = np.percentile(deg_v, 95)
-        print(f"Degree threshold for top 5% hubs: {degree_threshold}")
         
         Vpool_full = list(node_map.keys())
 
@@ -709,9 +722,14 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             W=W,
             Vpool=Vpool_full,
             node_map=node_map,
-            S_steps_hyperwalk=S_steps_hyperwalk,
+            S_steps_hyperwalk_NL=S_steps_hyperwalk_NL,
+            S_steps_hyperwalk_L=S_steps_hyperwalk_L,
             S_steps_clique=S_steps_EDVW_clique,
             S_steps_edvw_hypergraph=S_steps_EDVW_hypergraph,
+            S_steps_NL_alpha2_pairwise = S_steps_NL_alpha2_pairwise,
+            S_steps_NL_alpha0_5_pairwise = S_steps_NL_alpha0_5_pairwise,
+            S_steps_NL_alpha2_hypergraph = S_steps_NL_alpha2_hypergraph,
+            S_steps_NL_alpha0_5_hypergraph = S_steps_NL_alpha0_5_hypergraph,
             method="js_generalized",
             alpha = cfg['experiments'][experiment_type]['params']['alpha'], 
             seed=cfg['experiments'][experiment_type]['params']['Combo_K_search']['seed'],
@@ -9047,6 +9065,8 @@ def run_hyperedge_prediction(
 
     results_by_bin = defaultdict(list)
     all_results = []
+    experiment_type = cfg['experiments']['experiment_type']
+    dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path'] #access it before sending to workers to avoid interpolation config problems
 
 
     if size_bins is None or len(size_bins) == 0:
@@ -9062,14 +9082,14 @@ def run_hyperedge_prediction(
         trial_supras = []
 
         bin_seed = seeds  # keep your seed if you prefer
-
         with ProcessPoolExecutor() as executor:
             futures = [
                 executor.submit(
                     single_trial_pred_splits, split, # IF parallelel execution                     main_parallel_execution, split,
                     edge_role_mapping, cfg, K,
                     size_range,           
-                    trial=trial           
+                    trial=trial,
+                    dir_RW = dir_RW,          
                 )
                 for trial, split in enumerate(splits)
             ]

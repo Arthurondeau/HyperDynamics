@@ -14,19 +14,21 @@ def main(cfg: DictConfig):
     print("=" * 60)
 
     # 1. Load or generate hypergraph from dataset
-    H, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
-    print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
-    # Print number of components of the hypergraph
-    components = list(xgi.connected_components(H))
-    print(f"Number of components in the hypergraph: {len(components)}")
-    
+    Hlist, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
+    if len(Hlist)==1:
+        H = Hlist[0]
+        print(f"Loaded hypergraph with {len(H.nodes)} nodes and {len(H.edges)} hyperedges.")
+        # Print number of components of the hypergraph
+        components = list(xgi.connected_components(H))
+        print(f"Number of components in the hypergraph: {len(components)}")
+
     # 2. Run Chsoueck of MC hypergraph reversibility
     
     experiment_type = cfg.experiments.experiment_type
 
     
     compute_transition_matrix(
-    H, edge_role_mapping, cfg, num_folds=cfg['experiments'][experiment_type]['params']['num_folds'],seeds = cfg['experiments'][experiment_type]['params']['folds_seeds'],
+    Hlist[0], edge_role_mapping, cfg, num_folds=cfg['experiments'][experiment_type]['params']['num_folds'],seeds = cfg['experiments'][experiment_type]['params']['folds_seeds'],
     )
     
 if __name__ == "__main__":

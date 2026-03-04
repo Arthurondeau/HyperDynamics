@@ -28,7 +28,7 @@ def compute_stationary_distribution(
     P,
     *,
     method: str = "power",        # "power" (default) or "eig"
-    tol: float = 1e-10,
+    tol: float = 1e-8,
     max_iter: int = 10000,
     return_limit_matrix: bool = False,
     assume_ergodic: bool = True, # set True only if you know irreducible & aperiodic

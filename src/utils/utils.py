@@ -8,11 +8,13 @@ import numpy as np
 import scipy.optimize
 import scipy.stats
 from sqlalchemy import create_engine, inspect
+from scipy.sparse.linalg import eigs
 import pandas as pd
 import os 
 from datasets import load_dataset
 from scipy.stats import mannwhitneyu
 import scipy.sparse as sp
+from scipy.sparse import issparse
 from typing import Iterable, Sequence, Mapping, Any, Tuple, Optional, Dict, List, Union
 from tqdm import tqdm
 from src.utils.MC_utils import is_row_stochastic
@@ -25,7 +27,7 @@ import torch
 import time
 import os
 import functools
-
+import gc
 # --- MANUAL PROFILING TOOLS START ---
 _PROFILE_STATS = {}
 
@@ -1875,6 +1877,83 @@ def best_K_combo_for_true_nodes_gpu(
 def compute_batch_scores_gpu(
     batch_preserved_indices: list[list[int]], 
     batch_candidate_indices: list[list[int]], 
+    S_tensor_stack: torch.Tensor, 
+    device: torch.device
+):
+    batch_size = len(batch_preserved_indices)
+    output_list = []
+
+    # EXACTLY the same math with the 1.18e-38 lower bound as requested.
+    def entropy_fn(x):
+        mask_val = x > 1.18e-38
+        x_safe = torch.where(mask_val, x, torch.tensor(1.0, device=device))
+        return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+    # Process sequentially to avoid 4D memory blowups and wasted FLOPs on padding
+    for i in range(batch_size):
+        p_idx = batch_preserved_indices[i]
+        c_idx = batch_candidate_indices[i]
+        
+        lp = len(p_idx)
+        lc = len(c_idx)
+        
+        # Edge case safety
+        if lc == 0:
+            output_list.append(torch.empty((S_tensor_stack.shape[0], 0), device=device))
+            continue
+
+        t_val = lp + 1.0
+        log_t = torch.log2(torch.tensor(t_val, device=device))
+
+        # --- 1. Gather Candidate Distributions ---
+        # Direct indexing replaces the massive permuted 4D tensor
+        c_tensor_idx = torch.tensor(c_idx, dtype=torch.long, device=device)
+        dist_c = S_tensor_stack[:, c_tensor_idx, :] # Shape: [K, lc, N]
+        h_c = entropy_fn(dist_c)                    # Shape: [K, lc]
+
+        # --- 2. Gather Preserved Distributions & Compute Sums ---
+        if lp > 0:
+            p_tensor_idx = torch.tensor(p_idx, dtype=torch.long, device=device)
+            dist_p = S_tensor_stack[:, p_tensor_idx, :] # Shape: [K, lp, N]
+            
+            # Sum of H(P) directly on valid nodes (no masks needed)
+            sum_h_p = entropy_fn(dist_p).sum(dim=1, keepdim=True) # [K, 1]
+            
+            # Sum of P distributions
+            sum_dist_p = dist_p.sum(dim=1, keepdim=True)          # [K, 1, N]
+            
+            del dist_p # Free VRAM immediately
+        else:
+            # If no preserved nodes, sums are mathematically zero
+            num_ks, _, n_nodes = S_tensor_stack.shape
+            sum_h_p = torch.zeros((num_ks, 1), device=device)
+            sum_dist_p = torch.zeros((num_ks, 1, n_nodes), device=device)
+
+        # --- 3. Compute Terms ---
+        
+        # Term 2: (Sum H(P) + H(C)) / t
+        term2 = (sum_h_p + h_c) / t_val
+
+        # Term 1: H( (Sum(P) + C) / t )
+        M = (sum_dist_p + dist_c) / t_val
+        term1 = entropy_fn(M) # [K, lc]
+
+        # --- 4. Final Score ---
+        gjs = term1 - term2
+        raw_scores = 1.0 - (gjs / log_t) # [K, lc]
+
+        output_list.append(raw_scores)
+        
+        # Aggressive memory cleanup for this iteration
+        del c_tensor_idx, dist_c, h_c, sum_h_p, sum_dist_p, M, term1, term2, gjs
+        if lp > 0:
+            del p_tensor_idx
+
+    return output_list
+
+def compute_batch_scores_gpu_old(
+    batch_preserved_indices: list[list[int]], 
+    batch_candidate_indices: list[list[int]], 
     S_tensor_stack: torch.Tensor,             # Shape [Num_Ks, Num_Graph_Nodes, Num_Graph_Nodes]
     device: torch.device
 ):
@@ -2071,9 +2150,238 @@ def summarize_best_K_combo_over_edges_batch(
     Vpool: Sequence[Any],
     node_map: Mapping[Any, int],
     *,
-    S_steps_hyperwalk: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
     S_steps_clique: Sequence[Any],
     S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    # --- Helpers ---
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    # --- Pre-processing ---
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    
+    def to_tensor_stack(s_steps):
+        return torch.stack([torch.from_numpy(s).float().to(device) for s in s_steps])
+
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed
+    )
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+    reverse_node_map = {idx: node for node, idx in node_map.items()}
+
+    # --- Pre-batching for Speed ---
+    all_batches = []
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            cand_ints = list(valid_cand_ints - set(pres_ints))
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints)
+            b_cand_strs.append([reverse_node_map[idx] for idx in cand_ints])
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+    # --- Sequential Model Processing ---
+    model_tasks = [
+        ("H_NL", S_steps_hyperwalk_NL),
+        ("H_L",  S_steps_hyperwalk_L),
+        ("C",    S_steps_clique),
+        ("E",    S_steps_edvw_hypergraph),
+        ("A05_P", S_steps_NL_alpha0_5_pairwise),
+        ("A2_P",  S_steps_NL_alpha2_pairwise),
+        ("A05_H", S_steps_NL_alpha0_5_hypergraph),
+        ("A2_H",  S_steps_NL_alpha2_hypergraph),
+    ]
+
+    model_results = {label: [] for label, _ in model_tasks}
+
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        for batch in tqdm(all_batches, desc=f"Computing {label}", leave=False):
+            scores_list = compute_batch_scores_gpu(batch['pres_ints'], batch['cand_ints'], current_stack, device)
+            for j in range(len(batch['keys'])):
+                res = run_fast_beam_search(scores_list[j], batch['missing'][j], batch['cand_strs'][j], K_candidates, combo_sizes, beam_width, "hits")
+                model_results[label].append(res)
+        del current_stack
+        if torch.backends.mps.is_available(): torch.mps.empty_cache()
+        gc.collect()
+
+    # --- Assembly: Exact Row Structure ---
+    per_edge = []
+    global_task_idx = 0
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            m_true_set = batch['missing'][j]
+            
+            # Fetch pre-computed results
+            r_h_nl = model_results["H_NL"][global_task_idx]
+            r_h_l  = model_results["H_L"][global_task_idx]
+            r_c    = model_results["C"][global_task_idx]
+            r_e    = model_results["E"][global_task_idx]
+            r_a05p = model_results["A05_P"][global_task_idx]
+            r_a2p  = model_results["A2_P"][global_task_idx]
+            r_a05h = model_results["A05_H"][global_task_idx]
+            r_a2h  = model_results["A2_H"][global_task_idx]
+
+            row = {
+                "edge": batch['keys'][j],
+                "em_nodes": batch['em'][j],
+                "missing": list(sorted(m_true_set, key=str)),
+                "preserved": batch['preserved_orig'][j],
+                "m_true": len(m_true_set),
+
+                "H_NL_Ks": tuple(r_h_nl["Ks"]), "H_NL_hits": int(r_h_nl["hits"]), "H_NL_prec": float(r_h_nl["precision"]), "H_NL_rec": float(r_h_nl["recall"]), "H_NL_f1": float(r_h_nl["f1"]), "H_NL_TOP_N": list(r_h_nl["topN"]), "H_NL_corrects_nodes": list(sorted(set(r_h_nl["topN"]) & m_true_set, key=str)), "H_NL_N": int(r_h_nl["N_top"]),
+                "H_L_Ks": tuple(r_h_l["Ks"]), "H_L_hits": int(r_h_l["hits"]), "H_L_prec": float(r_h_l["precision"]), "H_L_rec": float(r_h_l["recall"]), "H_L_f1": float(r_h_l["f1"]), "H_L_TOP_N": list(r_h_l["topN"]), "H_L_corrects_nodes": list(sorted(set(r_h_l["topN"]) & m_true_set, key=str)), "H_L_N": int(r_h_l["N_top"]),
+                "C_Ks": tuple(r_c["Ks"]), "C_hits": int(r_c["hits"]), "C_prec": float(r_c["precision"]), "C_rec": float(r_c["recall"]), "C_f1": float(r_c["f1"]), "C_TOP_N": list(r_c["topN"]), "C_corrects_nodes": list(sorted(set(r_c["topN"]) & m_true_set, key=str)), "C_N": int(r_c["N_top"]),
+                "EDVW_H_Ks": tuple(r_e["Ks"]), "EDVW_H_hits": int(r_e["hits"]), "EDVW_H_prec": float(r_e["precision"]), "EDVW_H_rec": float(r_e["recall"]), "EDVW_H_f1": float(r_e["f1"]), "EDVW_H_TOP_N": list(r_e["topN"]), "EDVW_H_corrects_nodes": list(sorted(set(r_e["topN"]) & m_true_set, key=str)), "EDVW_H_N": int(r_e["N_top"]),
+                "NL_alpha_0_5_pairwise_Ks": tuple(r_a05p["Ks"]), "NL_alpha_0_5_pairwise_hits": int(r_a05p["hits"]), "NL_alpha_0_5_pairwise_prec": float(r_a05p["precision"]), "NL_alpha_0_5_pairwise_rec": float(r_a05p["recall"]), "NL_alpha_0_5_pairwise_f1": float(r_a05p["f1"]), "NL_alpha_0_5_pairwise_TOP_N": list(r_a05p["topN"]), "NL_alpha_0_5_pairwise_corrects_nodes": list(sorted(set(r_a05p["topN"]) & m_true_set, key=str)), "NL_alpha_0_5_pairwise_N": int(r_a05p["N_top"]),
+                "NL_alpha_2_pairwise_Ks": tuple(r_a2p["Ks"]), "NL_alpha_2_pairwise_hits": int(r_a2p["hits"]), "NL_alpha_2_pairwise_prec": float(r_a2p["precision"]), "NL_alpha_2_pairwise_rec": float(r_a2p["recall"]), "NL_alpha_2_pairwise_f1": float(r_a2p["f1"]), "NL_alpha_2_pairwise_TOP_N": list(r_a2p["topN"]), "NL_alpha_2_pairwise_corrects_nodes": list(sorted(set(r_a2p["topN"]) & m_true_set, key=str)), "NL_alpha_2_pairwise_N": int(r_a2p["N_top"]),
+                "NL_alpha_0_5_hypergraph_Ks": tuple(r_a05h["Ks"]), "NL_alpha_0_5_hypergraph_hits": int(r_a05h["hits"]), "NL_alpha_0_5_hypergraph_prec": float(r_a05h["precision"]), "NL_alpha_0_5_hypergraph_rec": float(r_a05h["recall"]), "NL_alpha_0_5_hypergraph_f1": float(r_a05h["f1"]), "NL_alpha_0_5_hypergraph_TOP_N": list(r_a05h["topN"]), "NL_alpha_0_5_hypergraph_corrects_nodes": list(sorted(set(r_a05h["topN"]) & m_true_set, key=str)), "NL_alpha_0_5_hypergraph_N": int(r_a05h["N_top"]),
+                "NL_alpha_2_hypergraph_Ks": tuple(r_a2h["Ks"]), "NL_alpha_2_hypergraph_hits": int(r_a2h["hits"]), "NL_alpha_2_hypergraph_prec": float(r_a2h["precision"]), "NL_alpha_2_hypergraph_rec": float(r_a2h["recall"]), "NL_alpha_2_hypergraph_f1": float(r_a2h["f1"]), "NL_alpha_2_hypergraph_TOP_N": list(r_a2h["topN"]), "NL_alpha_2_hypergraph_corrects_nodes": list(sorted(set(r_a2h["topN"]) & m_true_set, key=str)), "NL_alpha_2_hypergraph_N": int(r_a2h["N_top"]),
+            }
+            per_edge.append(row)
+            global_task_idx += 1
+
+    # --- Aggregation Logic (Preserved Exact Logic) ---
+    def _get_micro(prefix):
+        h = sum(r[f"{prefix}_hits"] for r in per_edge)
+        s = sum(r[f"{prefix}_N"] for r in per_edge)
+        t = sum(r["m_true"] for r in per_edge)
+        p = h/s if s > 0 else 0.0
+        r = h/t if t > 0 else 0.0
+        return p, r, _f1(p, r)
+
+    # Metrics
+    m_h_nl = (_safe_mean([r["H_NL_prec"] for r in per_edge]), _safe_mean([r["H_NL_rec"] for r in per_edge]), _safe_mean([r["H_NL_f1"] for r in per_edge]), *_get_micro("H_NL"))
+    m_h_l  = (_safe_mean([r["H_L_prec"] for r in per_edge]), _safe_mean([r["H_L_rec"] for r in per_edge]), _safe_mean([r["H_L_f1"] for r in per_edge]), *_get_micro("H_L"))
+    m_c    = (_safe_mean([r["C_prec"] for r in per_edge]), _safe_mean([r["C_rec"] for r in per_edge]), _safe_mean([r["C_f1"] for r in per_edge]), *_get_micro("C"))
+    m_e    = (_safe_mean([r["EDVW_H_prec"] for r in per_edge]), _safe_mean([r["EDVW_H_rec"] for r in per_edge]), _safe_mean([r["EDVW_H_f1"] for r in per_edge]), *_get_micro("EDVW_H"))
+    m_05p  = (_safe_mean([r["NL_alpha_0_5_pairwise_prec"] for r in per_edge]), _safe_mean([r["NL_alpha_0_5_pairwise_rec"] for r in per_edge]), _safe_mean([r["NL_alpha_0_5_pairwise_f1"] for r in per_edge]), *_get_micro("NL_alpha_0_5_pairwise"))
+    m_2p   = (_safe_mean([r["NL_alpha_2_pairwise_prec"] for r in per_edge]), _safe_mean([r["NL_alpha_2_pairwise_rec"] for r in per_edge]), _safe_mean([r["NL_alpha_2_pairwise_f1"] for r in per_edge]), *_get_micro("NL_alpha_2_pairwise"))
+    m_05h  = (_safe_mean([r["NL_alpha_0_5_hypergraph_prec"] for r in per_edge]), _safe_mean([r["NL_alpha_0_5_hypergraph_rec"] for r in per_edge]), _safe_mean([r["NL_alpha_0_5_hypergraph_f1"] for r in per_edge]), *_get_micro("NL_alpha_0_5_hypergraph"))
+    m_2h   = (_safe_mean([r["NL_alpha_2_hypergraph_prec"] for r in per_edge]), _safe_mean([r["NL_alpha_2_hypergraph_rec"] for r in per_edge]), _safe_mean([r["NL_alpha_2_hypergraph_f1"] for r in per_edge]), *_get_micro("NL_alpha_2_hypergraph"))
+
+    if print_summary:
+        print(f"\n================ SUMMARY: Best K-combo (no leakage) ================\nEdges evaluated: {len(per_edge)}")
+        for label, m in [("Hyperwalk Non Lazy", m_h_nl), ("Hyperwalk Lazy", m_h_l), ("EDVW Hypergraph", m_e), ("Clique", m_c)]:
+            print(f"--- {label} ---\nMacro F1={m[2]:.3f} | Micro F1={m[5]:.3f}")
+
+    # --- Final Output Dict (Same as before) ---
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": len(per_edge),
+            "Hyperwalk_NL": {"macro": {"precision": m_h_nl[0], "recall": m_h_nl[1], "f1": m_h_nl[2]}, "micro": {"precision": m_h_nl[3], "recall": m_h_nl[4], "f1": m_h_nl[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "H_NL_Ks"), "best_K_hist": _k_usage_hist(per_edge, "H_NL_Ks")},
+            "Hyperwalk_L": {"macro": {"precision": m_h_l[0], "recall": m_h_l[1], "f1": m_h_l[2]}, "micro": {"precision": m_h_l[3], "recall": m_h_l[4], "f1": m_h_l[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "H_L_Ks"), "best_K_hist": _k_usage_hist(per_edge, "H_L_Ks")},
+            "Clique": {"macro": {"precision": m_c[0], "recall": m_c[1], "f1": m_c[2]}, "micro": {"precision": m_c[3], "recall": m_c[4], "f1": m_c[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "C_Ks"), "best_K_hist": _k_usage_hist(per_edge, "C_Ks")},
+            "EDVW_Hypergraph": {"macro": {"precision": m_e[0], "recall": m_e[1], "f1": m_e[2]}, "micro": {"precision": m_e[3], "recall": m_e[4], "f1": m_e[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "EDVW_H_Ks"), "best_K_hist": _k_usage_hist(per_edge, "EDVW_H_Ks")},
+            "NL_0_5_Pairwise": {"macro": {"precision": m_05p[0], "recall": m_05p[1], "f1": m_05p[2]}, "micro": {"precision": m_05p[3], "recall": m_05p[4], "f1": m_05p[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "NL_alpha_0_5_pairwise_Ks"), "best_K_hist": _k_usage_hist(per_edge, "NL_alpha_0_5_pairwise_Ks")},
+            "NL_2_Hypergraph": {"macro": {"precision": m_2h[0], "recall": m_2h[1], "f1": m_2h[2]}, "micro": {"precision": m_2h[3], "recall": m_2h[4], "f1": m_2h[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "NL_alpha_2_hypergraph_Ks"), "best_K_hist": _k_usage_hist(per_edge, "NL_alpha_2_hypergraph_Ks")},
+            "NL_0_5_Hypergraph": {"macro": {"precision": m_05h[0], "recall": m_05h[1], "f1": m_05h[2]}, "micro": {"precision": m_05h[3], "recall": m_05h[4], "f1": m_05h[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "NL_alpha_0_5_hypergraph_Ks"), "best_K_hist": _k_usage_hist(per_edge, "NL_alpha_0_5_hypergraph_Ks")},
+            "NL_2_Pairwise": {"macro": {"precision": m_2p[0], "recall": m_2p[1], "f1": m_2p[2]}, "micro": {"precision": m_2p[3], "recall": m_2p[4], "f1": m_2p[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "NL_alpha_2_pairwise_Ks"), "best_K_hist": _k_usage_hist(per_edge, "NL_alpha_2_pairwise_Ks")},
+        }
+    }
+
+    # CRITICAL: Cleaning up the actual input arguments
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    gc.collect()
+    if torch.backends.mps.is_available(): torch.mps.empty_cache()
+    return out
+
+def summarize_best_K_combo_over_edges_batch_old(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
     method: str,
     alpha: float,
     seed: int,
@@ -2147,9 +2455,6 @@ def summarize_best_K_combo_over_edges_batch(
             torch.from_numpy(s).float().to(device) for s in s_steps
         ])
 
-    S_stack_h = to_tensor_stack(S_steps_hyperwalk)
-    S_stack_c = to_tensor_stack(S_steps_clique)
-    S_stack_e = to_tensor_stack(S_steps_edvw_hypergraph)
 
     # Select Balanced Tasks
     balanced_tasks = select_balanced_tasks_by_jaccard(
@@ -2199,26 +2504,53 @@ def summarize_best_K_combo_over_edges_batch(
 
         # --- Compute Scores (Batched) ---
         
-        # 1. Hyperwalk
-        scores_list_h = compute_batch_scores_gpu(
-            b_pres_indices, b_cand_indices, S_stack_h, device
-        )
-        
-        # 2. Clique
-        scores_list_c = compute_batch_scores_gpu(
-            b_pres_indices, b_cand_indices, S_stack_c, device
-        )
-        
-        # 3. EDVW
-        scores_list_e = compute_batch_scores_gpu(
-            b_pres_indices, b_cand_indices, S_stack_e, device
-        )
+        model_tasks = [
+            ("H_NL", S_steps_hyperwalk_NL),
+            ("H_L",  S_steps_hyperwalk_L),
+            ("C",    S_steps_clique),
+            ("E",    S_steps_edvw_hypergraph),
+            ("A05_P", S_steps_NL_alpha0_5_pairwise),
+            ("A2_P",  S_steps_NL_alpha2_pairwise),
+            ("A05_H", S_steps_NL_alpha0_5_hypergraph),
+            ("A2_H",  S_steps_NL_alpha2_hypergraph),
+        ]
+
+        # Dictionary to store results for the beam search phase
+        batch_scores = {}
+
+        for label, s_steps in model_tasks:
+            # 1. Move only THIS model's stack to GPU
+            current_stack = to_tensor_stack(s_steps)
+            
+            # 2. Compute scores
+            batch_scores[label] = compute_batch_scores_gpu(
+                b_pres_indices, b_cand_indices, current_stack, device
+            )
+            
+            # 3. CRITICAL: Wipe the GPU memory for this model before loading the next
+            del current_stack
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+
+        # Re-assigning to your existing variable names for backward compatibility
+        scores_list_h_NL = batch_scores["H_NL"]
+        scores_list_h_L  = batch_scores["H_L"]
+        scores_list_c    = batch_scores["C"]
+        scores_list_e    = batch_scores["E"]
+        scores_list_alpha_0_5_pairwise   = batch_scores["A05_P"]
+        scores_list_alpha_2_pairwise     = batch_scores["A2_P"]
+        scores_list_alpha_0_5_hypergraph = batch_scores["A05_H"]
+        scores_list_alpha_2_hypergraph   = batch_scores["A2_H"]
 
         # --- Run Beam Search (CPU/Fast Loop) ---
         for j in range(len(batch_tasks)):
             # Hyperwalk
-            res_h = run_fast_beam_search(
-                scores_list_h[j], b_missing_sets[j], b_cand_strs[j], 
+            res_h_NL = run_fast_beam_search(
+                scores_list_h_NL[j], b_missing_sets[j], b_cand_strs[j], 
+                K_candidates, combo_sizes, beam_width, "hits" # or objective
+            )
+            res_h_L = run_fast_beam_search(
+                scores_list_h_L[j], b_missing_sets[j], b_cand_strs[j], 
                 K_candidates, combo_sizes, beam_width, "hits" # or objective
             )
             # Clique
@@ -2229,6 +2561,23 @@ def summarize_best_K_combo_over_edges_batch(
             # EDVW
             res_e = run_fast_beam_search(
                 scores_list_e[j], b_missing_sets[j], b_cand_strs[j], 
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+            # Non Linear Markovian Walks
+            res_alpha_0_5_pairwise = run_fast_beam_search(
+                scores_list_alpha_0_5_pairwise[j], b_missing_sets[j], b_cand_strs[j],
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+            res_alpha_2_pairwise = run_fast_beam_search(
+                scores_list_alpha_2_pairwise[j], b_missing_sets[j], b_cand_strs[j],
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+            res_alpha_0_5_hypergraph = run_fast_beam_search(
+                scores_list_alpha_0_5_hypergraph[j], b_missing_sets[j], b_cand_strs[j],
+                K_candidates, combo_sizes, beam_width, "hits"
+            )
+            res_alpha_2_hypergraph = run_fast_beam_search(
+                scores_list_alpha_2_hypergraph[j], b_missing_sets[j], b_cand_strs[j],
                 K_candidates, combo_sizes, beam_width, "hits"
             )
 
@@ -2243,15 +2592,25 @@ def summarize_best_K_combo_over_edges_batch(
                 "preserved": preserved_strs,
                 "m_true": len(missing_strs),
 
-                # Hyperwalk Results
-                "H_Ks": tuple(res_h["Ks"]),
-                "H_hits": int(res_h["hits"]),
-                "H_prec": float(res_h["precision"]),
-                "H_rec":  float(res_h["recall"]),
-                "H_f1":   float(res_h["f1"]),
-                "H_TOP_N": list(res_h["topN"]),
-                "H_corrects_nodes": list(sorted(set(res_h["topN"]) & b_missing_sets[j], key=str)),
-                "H_N":    int(res_h["N_top"]),
+                # Hyperwalk Non Lazy Results
+                "H_NL_Ks": tuple(res_h_NL["Ks"]),
+                "H_NL_hits": int(res_h_NL["hits"]),
+                "H_NL_prec": float(res_h_NL["precision"]),
+                "H_NL_rec":  float(res_h_NL["recall"]),
+                "H_NL_f1":   float(res_h_NL["f1"]),
+                "H_NL_TOP_N": list(res_h_NL["topN"]),
+                "H_NL_corrects_nodes": list(sorted(set(res_h_NL["topN"]) & b_missing_sets[j], key=str)),
+                "H_NL_N":    int(res_h_NL["N_top"]),
+
+                # Hyperwalk Lazy Results
+                "H_L_Ks": tuple(res_h_L["Ks"]),
+                "H_L_hits": int(res_h_L["hits"]),
+                "H_L_prec": float(res_h_L["precision"]),
+                "H_L_rec":  float(res_h_L["recall"]),
+                "H_L_f1":   float(res_h_L["f1"]),
+                "H_L_TOP_N": list(res_h_L["topN"]),
+                "H_L_corrects_nodes": list(sorted(set(res_h_L["topN"]) & b_missing_sets[j], key=str)),
+                "H_L_N":    int(res_h_L["N_top"]),
 
                 # Clique Results
                 "C_Ks": tuple(res_c["Ks"]),
@@ -2272,27 +2631,86 @@ def summarize_best_K_combo_over_edges_batch(
                 "EDVW_H_TOP_N": list(res_e["topN"]),
                 "EDVW_H_corrects_nodes": list(sorted(set(res_e["topN"]) & b_missing_sets[j], key=str)),
                 "EDVW_H_N":    int(res_e["N_top"]),
+
+                # Non Linear Markovian Walks
+                "NL_alpha_0_5_pairwise_Ks": tuple(res_alpha_0_5_pairwise["Ks"]),
+                "NL_alpha_0_5_pairwise_hits": int(res_alpha_0_5_pairwise["hits"]),
+                "NL_alpha_0_5_pairwise_prec": float(res_alpha_0_5_pairwise["precision"]),
+                "NL_alpha_0_5_pairwise_rec":  float(res_alpha_0_5_pairwise["recall"]),
+                "NL_alpha_0_5_pairwise_f1":   float(res_alpha_0_5_pairwise["f1"]),
+                "NL_alpha_0_5_pairwise_TOP_N": list(res_alpha_0_5_pairwise["topN"]),
+                "NL_alpha_0_5_pairwise_corrects_nodes": list(sorted(set(res_alpha_0_5_pairwise["topN"]) & b_missing_sets[j], key=str)),
+                "NL_alpha_0_5_pairwise_N":    int(res_alpha_0_5_pairwise["N_top"]), 
+
+                "NL_alpha_2_pairwise_Ks": tuple(res_alpha_2_pairwise["Ks"]),
+                "NL_alpha_2_pairwise_hits": int(res_alpha_2_pairwise["hits"]),
+                "NL_alpha_2_pairwise_prec": float(res_alpha_2_pairwise["precision"]),
+                "NL_alpha_2_pairwise_rec":  float(res_alpha_2_pairwise["recall"]),
+                "NL_alpha_2_pairwise_f1":   float(res_alpha_2_pairwise["f1"]),
+                "NL_alpha_2_pairwise_TOP_N": list(res_alpha_2_pairwise["topN"]),
+                "NL_alpha_2_pairwise_corrects_nodes": list(sorted(set(res_alpha_2_pairwise["topN"]) & b_missing_sets[j], key=str)),
+                "NL_alpha_2_pairwise_N":    int(res_alpha_2_pairwise["N_top"]),
+
+                "NL_alpha_0_5_hypergraph_Ks": tuple(res_alpha_0_5_hypergraph["Ks"]),
+                "NL_alpha_0_5_hypergraph_hits": int(res_alpha_0_5_hypergraph["hits"]),
+                "NL_alpha_0_5_hypergraph_prec": float(res_alpha_0_5_hypergraph["precision"]),
+                "NL_alpha_0_5_hypergraph_rec":  float(res_alpha_0_5_hypergraph["recall"]),
+                "NL_alpha_0_5_hypergraph_f1":   float(res_alpha_0_5_hypergraph["f1"]),
+                "NL_alpha_0_5_hypergraph_TOP_N": list(res_alpha_0_5_hypergraph["topN"]),
+                "NL_alpha_0_5_hypergraph_corrects_nodes": list(sorted(set(res_alpha_0_5_hypergraph["topN"]) & b_missing_sets[j], key=str)),
+                "NL_alpha_0_5_hypergraph_N":    int(res_alpha_0_5_hypergraph["N_top"]),
+
+                "NL_alpha_2_hypergraph_Ks": tuple(res_alpha_2_hypergraph["Ks"]),
+                "NL_alpha_2_hypergraph_hits": int(res_alpha_2_hypergraph["hits"]),
+                "NL_alpha_2_hypergraph_prec": float(res_alpha_2_hypergraph["precision"]),
+                "NL_alpha_2_hypergraph_rec":  float(res_alpha_2_hypergraph["recall"]),
+                "NL_alpha_2_hypergraph_f1":   float(res_alpha_2_hypergraph["f1"]),
+                "NL_alpha_2_hypergraph_TOP_N": list(res_alpha_2_hypergraph["topN"]),
+                "NL_alpha_2_hypergraph_corrects_nodes": list(sorted(set(res_alpha_2_hypergraph["topN"]) & b_missing_sets[j], key=str)),
+                "NL_alpha_2_hypergraph_N":    int(res_alpha_2_hypergraph["N_top"]),
+
+
+
             }
             per_edge.append(row)
 
             if verbose_edges:
                 print(f"\nEdge {b_keys[j]} (|missing|={row['m_true']})")
-                print(f"  Hyperwalk  hits={row['H_hits']} | P={row['H_prec']:.3f} R={row['H_rec']:.3f} F1={row['H_f1']:.3f}")
+                print(f"  Hyperwalk Non Lazy  hits={row['H_NL_hits']} | P={row['H_NL_prec']:.3f} R={row['H_NL_rec']:.3f} F1={row['H_NL_f1']:.3f}")
+                print(f"  Hyperwalk Lazy  hits={row['H_L_hits']} | P={row['H_L_prec']:.3f} R={row['H_L_rec']:.3f} F1={row['H_L_f1']:.3f}")
                 print(f"  Clique     hits={row['C_hits']} | P={row['C_prec']:.3f} R={row['C_rec']:.3f} F1={row['C_f1']:.3f}")
                 print(f"  EDVW-Hyper hits={row['EDVW_H_hits']} | P={row['EDVW_H_prec']:.3f} R={row['EDVW_H_rec']:.3f} F1={row['EDVW_H_f1']:.3f}")
+                print(f"  NL α=0.5 P-W hits={row['NL_alpha_0_5_pairwise_hits']} | P={row['NL_alpha_0_5_pairwise_prec']:.3f} R={row['NL_alpha_0_5_pairwise_rec']:.3f} F1={row['NL_alpha_0_5_pairwise_f1']:.3f}")
+                print(f"  NL α=2.0 P-W hits={row['NL_alpha_2_pairwise_hits']} | P={row['NL_alpha_2_pairwise_prec']:.3f} R={row['NL_alpha_2_pairwise_rec']:.3f} F1={row['NL_alpha_2_pairwise_f1']:.3f}")
+                print(f"  NL α=0.5 H-W hits={row['NL_alpha_0_5_hypergraph_hits']} | P={row['NL_alpha_0_5_hypergraph_prec']:.3f} R={row['NL_alpha_0_5_hypergraph_rec']:.3f} F1={row['NL_alpha_0_5_hypergraph_f1']:.3f}")
+                print(f"  NL α=2.0 H-W hits={row['NL_alpha_2_hypergraph_hits']} | P={row['NL_alpha_2_hypergraph_prec']:.3f} R={row['NL_alpha_2_hypergraph_rec']:.3f} F1={row['NL_alpha_2_hypergraph_f1']:.3f}")
+
 
     # ---------------- aggregate (macro/micro) ----------------
-    # Hyperwalk
-    H_prec_macro = _safe_mean([r["H_prec"] for r in per_edge])
-    H_rec_macro  = _safe_mean([r["H_rec"]  for r in per_edge])
-    H_f1_macro   = _safe_mean([r["H_f1"]   for r in per_edge])
+    # Hyperwalk Non Lazy
+    H_NL_prec_macro = _safe_mean([r["H_NL_prec"] for r in per_edge])
+    H_NL_rec_macro  = _safe_mean([r["H_NL_rec"]  for r in per_edge])
+    H_NL_f1_macro   = _safe_mean([r["H_NL_f1"]   for r in per_edge])
     
-    H_hits_sum = int(sum(r["H_hits"] for r in per_edge))
-    H_sel_sum  = int(sum(r["H_N"]    for r in per_edge))
-    H_true_sum = int(sum(r["m_true"] for r in per_edge))
-    H_prec_micro = H_hits_sum / H_sel_sum if H_sel_sum > 0 else 0.0
-    H_rec_micro  = H_hits_sum / H_true_sum if H_true_sum > 0 else 0.0
-    H_f1_micro   = _f1(H_prec_micro, H_rec_micro)
+    H_NL_hits_sum = int(sum(r["H_NL_hits"] for r in per_edge))
+    H_NL_sel_sum  = int(sum(r["H_NL_N"]    for r in per_edge))
+    H_NL_true_sum = int(sum(r["m_true"] for r in per_edge))
+    H_NL_prec_micro = H_NL_hits_sum / H_NL_sel_sum if H_NL_sel_sum > 0 else 0.0
+    H_NL_rec_micro  = H_NL_hits_sum / H_NL_true_sum if H_NL_true_sum > 0 else 0.0
+    H_NL_f1_micro   = _f1(H_NL_prec_micro, H_NL_rec_micro)
+
+    # Hyperwalk Lazy
+    H_L_prec_macro = _safe_mean([r.get("H_L_prec", 0.0) for r in per_edge])
+    H_L_rec_macro  = _safe_mean([r.get("H_L_rec", 0.0)  for r in per_edge])
+    H_L_f1_macro   = _safe_mean([r.get("H_L_f1", 0.0)   for r in per_edge])
+
+    H_L_hits_sum = int(sum(r.get("H_L_hits", 0) for r in per_edge))
+    H_L_sel_sum  = int(sum(r.get("H_L_N", 0)    for r in per_edge))
+    H_L_true_sum = int(sum(r.get("m_true", 0)   for r in per_edge))
+
+    H_L_prec_micro = H_L_hits_sum / H_L_sel_sum if H_L_sel_sum > 0 else 0.0
+    H_L_rec_micro  = H_L_hits_sum / H_L_true_sum if H_L_true_sum > 0 else 0.0
+    H_L_f1_micro   = _f1(H_L_prec_micro, H_L_rec_micro)
 
     # Clique
     C_prec_macro = _safe_mean([r["C_prec"] for r in per_edge])
@@ -2318,87 +2736,71 @@ def summarize_best_K_combo_over_edges_batch(
     EDVW_rec_micro  = EDVW_hits_sum / EDVW_true_sum if EDVW_true_sum > 0 else 0.0
     EDVW_f1_micro   = _f1(EDVW_prec_micro, EDVW_rec_micro)
 
-    # ---------------- paired per-edge diffs (H − C) AND (EDVW − C) ----------------
-    # 1. Hyperwalk - Clique
-    D_hits_H = [r["H_hits"] - r["C_hits"] for r in per_edge]
-    D_prec_H = [r["H_prec"] - r["C_prec"] for r in per_edge]
-    D_rec_H  = [r["H_rec"]  - r["C_rec"]  for r in per_edge]
-    D_f1_H   = [r["H_f1"]   - r["C_f1"]   for r in per_edge]
 
-    # 2. EDVW - Clique
-    D_hits_E = [r["EDVW_H_hits"] - r["C_hits"] for r in per_edge]
-    D_prec_E = [r["EDVW_H_prec"] - r["C_prec"] for r in per_edge]
-    D_rec_E  = [r["EDVW_H_rec"]  - r["C_rec"]  for r in per_edge]
-    D_f1_E   = [r["EDVW_H_f1"]   - r["C_f1"]   for r in per_edge]
+    # Non Linear Markovian Walks (example for α=0.5 pairwise)
+    NL_0_5_PW_prec_macro = _safe_mean([r["NL_alpha_0_5_pairwise_prec"] for r in per_edge])
+    NL_0_5_PW_rec_macro  = _safe_mean([r["NL_alpha_0_5_pairwise_rec"]  for r in per_edge])
+    NL_0_5_PW_f1_macro   = _safe_mean([r["NL_alpha_0_5_pairwise_f1"]   for r in per_edge])
+    NL_0_5_PW_hits_sum = int(sum(r["NL_alpha_0_5_pairwise_hits"] for r in per_edge))
+    NL_0_5_PW_sel_sum  = int(sum(r["NL_alpha_0_5_pairwise_N"]    for r in per_edge))
+    NL_0_5_PW_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    NL_0_5_PW_prec_micro = NL_0_5_PW_hits_sum / NL_0_5_PW_sel_sum if NL_0_5_PW_sel_sum > 0 else 0.0
+    NL_0_5_PW_rec_micro  = NL_0_5_PW_hits_sum / NL_0_5_PW_true_sum if NL_0_5_PW_true_sum > 0 else 0.0   
+    NL_0_5_PW_f1_micro   = _f1(NL_0_5_PW_prec_micro, NL_0_5_PW_rec_micro)
 
-    # ---- stats (optional) ----
-    size_results = {}
-    power_results = {}
-    
-    if do_stats:
-        # Standardize helper functions if not in global scope
-        def _wilson_ci_for_rate(k: int, n: int) -> Tuple[float, float]:
-            if n == 0: return float("nan"), float("nan")
-            from math import sqrt
-            z = 1.959963984540054
-            p = k / n
-            denom = 1 + z*z/n
-            center = (p + z*z/(2*n)) / denom
-            half = (z/denom) * sqrt((p*(1-p)/n) + (z*z/(4*n*n)))
-            return max(0.0, center - half), min(1.0, center + half)
+    # Non Linear Markovian Walks (example for α=2.0 hypergraph)
+    NL_2_H_prec_macro = _safe_mean([r["NL_alpha_2_hypergraph_prec"] for r in per_edge])
+    NL_2_H_rec_macro  = _safe_mean([r["NL_alpha_2_hypergraph_rec"]  for r in per_edge])
+    NL_2_H_f1_macro   = _safe_mean([r["NL_alpha_2_hypergraph_f1"]   for r in per_edge])
+    NL_2_H_hits_sum = int(sum(r["NL_alpha_2_hypergraph_hits"] for r in per_edge))
+    NL_2_H_sel_sum  = int(sum(r["NL_alpha_2_hypergraph_N"]    for r in per_edge))
+    NL_2_H_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    NL_2_H_prec_micro = NL_2_H_hits_sum / NL_2_H_sel_sum if NL_2_H_sel_sum > 0 else 0.0
+    NL_2_H_rec_micro  = NL_2_H_hits_sum / NL_2_H_true_sum if NL_2_H_true_sum > 0 else 0.0
+    NL_2_H_f1_micro   = _f1(NL_2_H_prec_micro, NL_2_H_rec_micro)
 
-        def _contains(x: float, ci: Tuple[float,float]) -> bool:
-            return (ci[0] <= x) and (x <= ci[1])
+    # Non Linear Markovian Walks (example for α=0.5 hypergraph)
+    NL_0_5_H_prec_macro = _safe_mean([r["NL_alpha_0_5_hypergraph_prec"] for r in per_edge])
+    NL_0_5_H_rec_macro  = _safe_mean([r["NL_alpha_0_5_hypergraph_rec"]  for r in per_edge])
+    NL_0_5_H_f1_macro   = _safe_mean([r["NL_alpha_0_5_hypergraph_f1"]   for r in per_edge])
+    NL_0_5_H_hits_sum = int(sum(r["NL_alpha_0_5_hypergraph_hits"] for r in per_edge))
+    NL_0_5_H_sel_sum  = int(sum(r["NL_alpha_0_5_hypergraph_N"]    for r in per_edge))
+    NL_0_5_H_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    NL_0_5_H_prec_micro = NL_0_5_H_hits_sum / NL_0_5_H_sel_sum if NL_0_5_H_sel_sum > 0 else 0.0
+    NL_0_5_H_rec_micro  = NL_0_5_H_hits_sum / NL_0_5_H_true_sum if NL_0_5_H_true_sum > 0 else 0.0
+    NL_0_5_H_f1_micro   = _f1(NL_0_5_H_prec_micro, NL_0_5_H_rec_micro)
 
-        def _signflip_draw(D, rng, n, shift=0.0):
-            D = np.asarray(D, float)
-            m = len(D)
-            idx = rng.integers(0, m, size=n)
-            return rng.choice([-1.0, 1.0], size=n) * D[idx] + shift
+    # Non Linear Markovian Walks (example for α=2.0 pairwise)
+    NL_2_PW_prec_macro = _safe_mean([r["NL_alpha_2_pairwise_prec"] for r in per_edge])
+    NL_2_PW_rec_macro  = _safe_mean([r["NL_alpha_2_pairwise_rec"]  for r in per_edge])
+    NL_2_PW_f1_macro   = _safe_mean([r["NL_alpha_2_pairwise_f1"]   for r in per_edge])
+    NL_2_PW_hits_sum = int(sum(r["NL_alpha_2_pairwise_hits"] for r in per_edge))
+    NL_2_PW_sel_sum  = int(sum(r["NL_alpha_2_pairwise_N"]    for r in per_edge))
+    NL_2_PW_true_sum = int(sum(r["m_true"] for r in per_edge)) # Same ground truth
+    NL_2_PW_prec_micro = NL_2_PW_hits_sum / NL_2_PW_sel_sum if NL_2_PW_sel_sum > 0 else 0.0
+    NL_2_PW_rec_micro  = NL_2_PW_hits_sum / NL_2_PW_true_sum if NL_2_PW_true_sum > 0 else 0.0
+    NL_2_PW_f1_micro   = _f1(NL_2_PW_prec_micro, NL_2_PW_rec_micro)
 
-        def _estimate_size_or_power(D, ci_func, *, B, alpha_nominal, seed_local, shift=0.0):
-            n = len(D)
-            if n == 0: return {"rate": float("nan"), "rate_CI_95": (float("nan"),float("nan"))}
-            rng = np.random.default_rng(seed_local)
-            rejections = 0
-            for _ in range(B):
-                x = _signflip_draw(D, rng, n, shift=shift)
-                lo, hi = ci_func(x, alpha_nominal)
-                if not _contains(0.0, (lo, hi)): rejections += 1
-            return {"rate": rejections / B, "rate_CI_95": _wilson_ci_for_rate(rejections, B)}
 
-        # Size check (using Hyperwalk-Clique diffs as proxy, or you could do both)
-        if size_check:
-            sc_seed = (seed + 1) if size_seed is None else size_seed
-            def _ci_wrapper(vals, a): return _bootstrap_ci_mean(vals, alpha=a, n_boot=2000, seed=sc_seed)
-            # Just checking H-C diffs for calibration
-            for name, D in (("hits", D_hits_H), ("f1", D_f1_H)):
-                size_results[f"H-C_{name}"] = _estimate_size_or_power(
-                    D, _ci_wrapper, B=size_B, alpha_nominal=size_alpha, seed_local=sc_seed
-                )
-
-        # Bootstrap CIs for mean diffs
-        # Hyperwalk - Clique
-        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = _bootstrap_ci_mean(D_hits_H)
-        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = _bootstrap_ci_mean(D_f1_H)
-        
-        # EDVW - Clique
-        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = _bootstrap_ci_mean(D_hits_E)
-        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = _bootstrap_ci_mean(D_f1_E)
-
-    else:
-        DH_hits_m = _safe_mean(D_hits_H); DH_hits_ci = (float("nan"), float("nan"))
-        DH_f1_m   = _safe_mean(D_f1_H);   DH_f1_ci   = (float("nan"), float("nan"))
-        DE_hits_m = _safe_mean(D_hits_E); DE_hits_ci = (float("nan"), float("nan"))
-        DE_f1_m   = _safe_mean(D_f1_E);   DE_f1_ci   = (float("nan"), float("nan"))
 
     # Histograms
-    H_combo_sizes = _combo_size_hist(per_edge, "H_Ks")
+    H_NL_combo_sizes = _combo_size_hist(per_edge, "H_NL_Ks")
+    H_L_combo_sizes = _combo_size_hist(per_edge, "H_L_Ks")
     C_combo_sizes = _combo_size_hist(per_edge, "C_Ks")
     E_combo_sizes = _combo_size_hist(per_edge, "EDVW_H_Ks")
-    H_K_hist = _k_usage_hist(per_edge, "H_Ks")
+    NL_0_5_H = _combo_size_hist(per_edge, "NL_alpha_0_5_hypergraph_Ks")
+    NL_2_H = _combo_size_hist(per_edge, "NL_alpha_2_hypergraph_Ks")
+    NL_0_5_P = _combo_size_hist(per_edge, "NL_alpha_0_5_pairwise_Ks")
+    NL_2_P = _combo_size_hist(per_edge, "NL_alpha_2_pairwise_Ks")
+
+    H_NL_K_hist = _k_usage_hist(per_edge, "H_NL_Ks")
+    H_L_K_hist = _k_usage_hist(per_edge, "H_L_Ks")
     C_K_hist = _k_usage_hist(per_edge, "C_Ks")
     E_K_hist = _k_usage_hist(per_edge, "EDVW_H_Ks")
+    NL_0_5_H_K_hist = _k_usage_hist(per_edge, "NL_alpha_0_5_hypergraph_Ks")
+    NL_2_H_K_hist = _k_usage_hist(per_edge, "NL_alpha_2_hypergraph_Ks")
+    NL_0_5_P_K_hist = _k_usage_hist(per_edge, "NL_alpha_0_5_pairwise_Ks")
+    NL_2_P_K_hist = _k_usage_hist(per_edge, "NL_alpha_2_pairwise_Ks")
 
     n_edges = len(per_edge)
 
@@ -2406,30 +2808,41 @@ def summarize_best_K_combo_over_edges_batch(
         print("\n================ SUMMARY: Best K-combo (no leakage) ================")
         print(f"Edges evaluated: {n_edges}")
         
-        print("\n--- Hyperwalk ---")
-        print(f"Macro F1={H_f1_macro:.3f} | Micro F1={H_f1_micro:.3f}")
-        
+        print("\n--- Hyperwalk Non Lazy ---")
+        print(f"Macro F1={H_NL_f1_macro:.3f} | Micro F1={H_NL_f1_micro:.3f}")
+
+        print("\n--- Hyperwalk Lazy ---")
+        print(f"Macro F1={H_L_f1_macro:.3f} | Micro F1={H_L_f1_micro:.3f}")
+
         print("\n--- EDVW Hypergraph ---")
         print(f"Macro F1={EDVW_f1_macro:.3f} | Micro F1={EDVW_f1_micro:.3f}")
 
         print("\n--- Clique ---")
         print(f"Macro F1={C_f1_macro:.3f} | Micro F1={C_f1_micro:.3f}")
 
-        if do_stats:
-            print("\n--- Paired Differences (Mean per-edge) ---")
-            print(f"Hyperwalk - Clique: ΔF1={DH_f1_m:.3f} [{DH_f1_ci[0]:.3f}, {DH_f1_ci[1]:.3f}]")
-            print(f"EDVW - Clique:      ΔF1={DE_f1_m:.3f} [{DE_f1_ci[0]:.3f}, {DE_f1_ci[1]:.3f}]")
+        print("\n--- Non Linear Markovian Walks ---")
+        print(f"NL α=0.5 Pairwise: Macro F1={NL_0_5_PW_f1_macro:.3f} | Micro F1={NL_0_5_PW_f1_micro:.3f}")
+        print(f"NL α=2.0 Hypergraph: Macro F1={NL_2_H_f1_macro:.3f} | Micro F1={NL_2_H_f1_micro:.3f}")
+        print(f"NL α=0.5 Hypergraph: Macro F1={NL_0_5_H_f1_macro:.3f} | Micro F1={NL_0_5_H_f1_micro:.3f}")
+        print(f"NL α=2.0 Pairwise: Macro F1={NL_2_PW_f1_macro:.3f} | Micro F1={NL_2_PW_f1_micro:.3f}")
+
 
     # Final Output Dict
     out = {
         "per_edge": per_edge,
         "summary": {
             "n_edges": n_edges,
-            "Hyperwalk": {
-                "macro": {"precision": H_prec_macro, "recall": H_rec_macro, "f1": H_f1_macro},
-                "micro": {"precision": H_prec_micro, "recall": H_rec_micro, "f1": H_f1_micro},
-                "winning_combo_sizes": H_combo_sizes,
-                "best_K_hist": H_K_hist,
+            "Hyperwalk_NL": {
+                    "macro": {"precision": H_NL_prec_macro, "recall": H_NL_rec_macro, "f1": H_NL_f1_macro},
+                    "micro": {"precision": H_NL_prec_micro, "recall": H_NL_rec_micro, "f1": H_NL_f1_micro},
+                    "winning_combo_sizes": H_NL_combo_sizes,
+                    "best_K_hist": H_NL_K_hist,
+                },
+            "Hyperwalk_L": {
+                "macro": {"precision": H_L_prec_macro, "recall": H_L_rec_macro, "f1": H_L_f1_macro},
+                "micro": {"precision": H_L_prec_micro, "recall": H_L_rec_micro, "f1": H_L_f1_micro},
+                "winning_combo_sizes": H_L_combo_sizes,
+                "best_K_hist": H_L_K_hist,
             },
             "Clique": {
                 "macro": {"precision": C_prec_macro, "recall": C_rec_macro, "f1": C_f1_macro},
@@ -2443,21 +2856,41 @@ def summarize_best_K_combo_over_edges_batch(
                 "winning_combo_sizes": E_combo_sizes,
                 "best_K_hist": E_K_hist,
             },
-            "Diffs_Hyperwalk_Clique": {
-                "mean_f1_diff": DH_f1_m,
-                "f1_ci": DH_f1_ci,
+            "NL_0_5_Pairwise": {
+                "macro": {"precision": NL_0_5_PW_prec_macro, "recall": NL_0_5_PW_rec_macro, "f1": NL_0_5_PW_f1_macro},
+                "micro": {"precision": NL_0_5_PW_prec_micro, "recall": NL_0_5_PW_rec_micro, "f1": NL_0_5_PW_f1_micro},
+                "winning_combo_sizes": NL_0_5_P,
+                "best_K_hist": NL_0_5_P_K_hist,
             },
-            "Diffs_EDVW_Clique": {
-                "mean_f1_diff": DE_f1_m,
-                "f1_ci": DE_f1_ci,
-            }
+            "NL_2_Hypergraph": {
+                "macro": {"precision": NL_2_H_prec_macro, "recall": NL_2_H_rec_macro, "f1": NL_2_H_f1_macro},
+                "micro": {"precision": NL_2_H_prec_micro, "recall": NL_2_H_rec_micro, "f1": NL_2_H_f1_micro},
+                "winning_combo_sizes": NL_2_H,
+                "best_K_hist": NL_2_H_K_hist,
+            },
+            "NL_0_5_Hypergraph": {
+                "macro": {"precision": NL_0_5_H_prec_macro, "recall": NL_0_5_H_rec_macro, "f1": NL_0_5_H_f1_macro},
+                "micro": {"precision": NL_0_5_H_prec_micro, "recall": NL_0_5_H_rec_micro, "f1": NL_0_5_H_f1_micro},
+                "winning_combo_sizes": NL_0_5_H,
+                "best_K_hist": NL_0_5_H_K_hist,
+            },
+            "NL_2_Pairwise": {
+                "macro": {"precision": NL_2_PW_prec_macro, "recall": NL_2_PW_rec_macro, "f1": NL_2_PW_f1_macro},
+                "micro": {"precision": NL_2_PW_prec_micro, "recall": NL_2_PW_rec_micro, "f1": NL_2_PW_f1_micro},
+                "winning_combo_sizes": NL_2_P,
+                "best_K_hist": NL_2_P_K_hist,
+            },
         },
     }
-
-    if do_stats and size_results:
-        out["summary"]["size_check"] = size_results
-    # ---  ---
-    print_profile_stats()
+    del S_stack_h_NL, S_stack_h_L, S_stack_c, S_stack_e
+    del S_stack_NL_alpha2_pairwise, S_stack_NL_alpha0_5_pairwise
+    del S_stack_NL_alpha2_hypergraph, S_stack_NL_alpha0_5_hypergraph
+    
+    import gc
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+        
     return out
 
 def normalize_minmax_safe(x):
@@ -3777,7 +4210,6 @@ def generate_connected_Em_Eo_split_from_H_list(H_list: List[xgi.Hypergraph], num
 
         for i, H in enumerate(H_list):
             print(f"  Processing Graph {i} (Nodes: {len(H.nodes)}, Edges: {len(H.edges)})")
-            
             # Create a unique deterministic seed for this specific graph in this fold.
             # We mix the base_seed with the index 'i' to ensure we don't pick 
             # the exact same indices for every graph if they happen to have the same size.
@@ -4099,7 +4531,6 @@ def random_walk_P_from_hyperedges(
     ds = cfg.networks.dataset_name
     W_type = cfg.networks.EDVW_params.W_type
     R_synthetic_type = cfg.networks.EDVW_params.R_synth_type
-
     def _w_fill(idx_v, idx_e, size_ref):
         if W_type == 'random_uniform':
             W[idx_v, idx_e] = rng.uniform(0.0, 1.0)
@@ -4222,7 +4653,23 @@ def random_walk_P_from_hyperedges(
                 R[edge_idx, idx] = base
                 _w_fill(idx, edge_idx, size_ref=len(hyperedge))
     
-    elif 'synthetic' in ds:        
+
+    elif 'contact-high-school' in ds:        
+        for hyperedge in hyperedges:
+            fkey = frozenset(hyperedge)
+            edge_idx = edge_map.get(fkey)
+            if edge_idx is None:
+                raise KeyError("edge_map missing hyperedge key; maps are misaligned.")
+            roles = edge_role_mapping.get(fkey, {})
+            for entity in hyperedge:
+                idx = node_map.get(entity)
+                if idx is None:
+                    continue
+                node_role = roles.get(entity)
+                R[edge_idx, idx] = float(node_role[-1])
+                _w_fill(idx, edge_idx, size_ref=len(hyperedge))
+
+    elif 'synthetic' in ds: 
         # 0. Initialize a local deterministic RNG specific to this task
         # This isolates R generation from any other random state in the program.
         local_rng = np.random.default_rng(cfg.networks.EDVW_params.R_synth_seed)
@@ -4233,6 +4680,8 @@ def random_walk_P_from_hyperedges(
         sorted_edges = sorted(hyperedges, key=lambda e: tuple(sorted(e, key=str)))
 
         for hyperedge in sorted_edges:
+            if len(hyperedge) ==1:
+                raise ValueError("Singleton edge")
             # Get the edge index consistent with the map
             fkey = frozenset(hyperedge)
             edge_idx = edge_map.get(fkey)
@@ -4244,39 +4693,53 @@ def random_walk_P_from_hyperedges(
             for entity in sorted(hyperedge, key=str):
                 idx = node_map.get(entity)
                 if idx is None:
-                    continue
+                    raise ValueError("Mismatched node index")
                 
                 # 3. Determine 'base' using the deterministic local_rng
-                if R_synthetic_type == 'normal':
-                    # centered at 1.5 with enough spread to cover 1.0-2.0 range
-                    base = float(local_rng.normal(loc=1.5, scale=0.25))
+                while True:
+                    if R_synthetic_type == 'normal':
+                        # centered at 1.5 with enough spread to cover 1.0-2.0 range
+                        base = float(local_rng.normal(loc=1.0, scale=0.25))
+                        
+                    elif R_synthetic_type == 'uniform':
+                        # Randomly spread between 1.0 and 2.0
+                        base = float(local_rng.uniform(1.0, 2.0))
+                        
+                    elif R_synthetic_type == 'bimodal':
+                        # Randomly snap to either 1.0 or 2.0 with tiny jitter
+                        choice = float(local_rng.choice([1.0, 2.0])) 
+                        jitter = float(local_rng.uniform(-0.05, 0.05))
+                        base = choice + jitter
                     
-                elif R_synthetic_type == 'uniform':
-                    # Randomly spread between 1.0 and 2.0
-                    base = float(local_rng.uniform(1.0, 2.0))
+                    else:
+                        # Default fallback
+                        base = 1.0
                     
-                elif R_synthetic_type == 'bimodal':
-                    # Randomly snap to either 1.0 or 2.0 with tiny jitter
-                    choice = float(local_rng.choice([1.0, 2.0])) 
-                    jitter = float(local_rng.uniform(-0.05, 0.05))
-                    base = choice + jitter
-                
-                else:
-                    # Default fallback
-                    base = 1.0
+                    # EXIT CONDITION: Only break if base is non-negative
+                    # (I included > 0.0 to also prevent the 'Invalid weighting' 0.0 case)
+                    if base > 0.0:
+                        break
 
-                # 4. Assign to R matrix
                 R[edge_idx, idx] = base
                 
                 # 5. Sync W using the exact same indices
                 _w_fill(idx, edge_idx, size_ref=len(hyperedge))
+
+    
     else:
         raise ValueError(f"Unhandled dataset_name: {ds}")
 
+    ## Check is no singleton 
+    print('Checking with dummy test')
+    if np.any(np.sum(R>0, axis=1) == 1):
+        raise ValueError('Singleton edge detected in R matrix. Each edge must connect at least 2 nodes.')
+        
+    print(f"Constructed R and W matrices for dataset '{ds}' with shapes R:{R.shape}, W:{W.shape}")
+    print('Normalizing to get transition matrix P...')
     # ----------- Normalize & build P -----------
     Wnorm, wmask = _safe_row_normalize(W, axis=1)   # D_V^{-1} W
     Rnorm, rmask = _safe_row_normalize(R, axis=1)   # D_E^{-1} R
-
+    
     if not np.all(wmask):
         bad = np.where(~wmask)[0]
         print(f"[warn] {bad.size} vertex row(s) in W sum to 0; left as zeros.")
@@ -26463,7 +26926,7 @@ def run_fast_beam_search(
         
     return best_meta
 
-def compute_batch_scores_gpu(
+def compute_batch_scores_gpu_deprecated(
     batch_preserved_indices: list[list[int]], 
     batch_candidate_indices: list[list[int]], # Can be different per edge
     S_tensor_stack: torch.Tensor,             # Shape [Num_Ks, Num_Graph_Nodes, Num_Graph_Nodes]
@@ -31247,6 +31710,120 @@ def best_K_combo_for_true_nodes_dummy(
     }
 
 
+def analyze_transition_matrix_spectral_gap(R, W, trial, split_idx, node_map, cfg, check_func):
+    """
+    Computes spectral gaps for:
+    1. The Clique Expansion matrix (P_EDVW_clique)
+    2. The K steps of the Hypergraph Approximation matrix (P_steps_hyper)
+    """
+    results_list = []
+
+    # --- Helper to compute lambda_2 ---
+    def get_lambda_2(Matrix):
+        try:
+            # If matrix is small/dense, use numpy for stability, else sparse
+            if Matrix.shape[0] < 3: # Too small for eigs k=2
+                vals = np.linalg.eigvals(Matrix)
+            elif issparse(Matrix):
+                vals = eigs(Matrix, k=2, which='LR', return_eigenvectors=False)
+            else:
+                # Dense matrix optimization
+                vals = np.linalg.eigvals(Matrix)
+            
+            # Sort by magnitude descending
+            sorted_vals = np.sort(np.abs(vals))[::-1]
+            # 2nd largest is at index 1 (index 0 is 1.0)
+            return sorted_vals[1] if len(sorted_vals) > 1 else 0.0
+        except Exception as e:
+            print(f"Warning: Spectral computation failed: {e}")
+            return np.nan
+
+    # 1. Clique Expansion Analysis
+    P_EDVW_clique = compute_clique_P(R, W)
+    l2_clique = get_lambda_2(P_EDVW_clique)
+    """
+    results_list.append({
+        "trial": trial,
+        "split_idx": split_idx,
+        "method": "Clique",
+        "step": -1, # N/A for clique
+        "second_eigenvalue": l2_clique,
+        "spectral_gap": 1.0 - l2_clique if not np.isnan(l2_clique) else np.nan
+    })
+    """
+    # 2. Hypergraph Approximation Steps Analysis
+    # We assume single_trial_check is available in your scope
+    P_steps_hyper = check_func(R=R, W=W, node_map=node_map, cfg=cfg)    
+    # P_steps_hyper shape is (K, N, N)
+    K = P_steps_hyper.shape[0]
+    
+    for k in np.arange(0,K,10):
+        P_k = P_steps_hyper[k]
+        l2_k = get_lambda_2(P_k)
+        
+        results_list.append({
+            "trial": trial,
+            "split_idx": split_idx,
+            "method": f"Hyper_Step",
+            "step": k + 1, # 1-based indexing for display
+            "second_eigenvalue": l2_k,
+            "spectral_gap": l2_clique - l2_k if not np.isnan(l2_k) else np.nan
+        })
+
+    return pd.DataFrame(results_list)
+
+def plot_eigenvalue_evolution(all_spectral_df, output_dir):
+    """
+    Plots the mean of the second eigenvalue across splits.
+    Handles 'Clique' and multiple 'Hyper_Step' curves.
+    """
+    # Create a unique identifier for the legend: "Clique" or "Step 1", "Step 2", etc.
+    all_spectral_df['label'] = all_spectral_df.apply(
+        lambda r: r['method'] if r['method'] == 'Clique' else f"Step {int(r['step'])}", axis=1
+    )
+
+    # Group by split_idx and label to average across trials
+    summary = all_spectral_df.groupby(['split_idx', 'label', 'method', 'step'])['spectral_gap'].agg(['mean', 'std']).reset_index()
+
+    # Sort so the legend is logical (Clique, Step 1, Step 2...)
+    summary.sort_values(by=['method', 'step'], inplace=True)
+    
+    unique_labels = summary['label'].unique()
+    
+    plt.figure(figsize=(10, 6))
+    
+    # Color map
+    colors = plt.cm.viridis(np.linspace(0, 1, len(unique_labels)))
+    
+    for i, label in enumerate(unique_labels):
+        subset = summary[summary['label'] == label]
+        
+        # Distinguish style: Dashed for Clique, Solid for Steps
+        linestyle = '--' if 'Clique' in label else '-'
+        marker = 'o' if 'Clique' in label else 's'
+        
+        plt.plot(subset['split_idx'], subset['mean'], 
+                 marker=marker, linestyle=linestyle, 
+                 label=label, color=colors[i], linewidth=2)
+        
+        # Add shading for variance (std dev)
+        plt.fill_between(subset['split_idx'], 
+                         subset['mean'] - subset['std'], 
+                         subset['mean'] + subset['std'], 
+                         color=colors[i], alpha=0.15)
+
+    plt.title("Evolution of $\lambda_2$ (Algebraic Connectivity) Across Splits")
+    plt.xlabel("Split Index (Evolution Time)")
+    plt.ylabel("Second Eigenvalue Magnitude ($\lambda_2$)")
+    plt.grid(True, linestyle=':', alpha=0.6)
+    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    
+    save_path = os.path.join(output_dir, "eigenvalue_evolution_comparison.png")
+    plt.savefig(save_path, dpi=300)
+    plt.show()
+    print(f"Comparison plot saved to {save_path}")
+
 def analyze_structural_distributions(Heo, W, Em_list, alpha, node_map, MAX_COMBOS_PER_EM, trial, split_idx):
     """
     Calculates structural metrics for each edge split and merges global graph stats (density).
@@ -31269,6 +31846,8 @@ def analyze_structural_distributions(Heo, W, Em_list, alpha, node_map, MAX_COMBO
         max_order_in_graph = max((len(e) for e in Heo.edges.members()), default=2)
     except:
         max_order_in_graph = 2
+
+    mean_order_in_graph = np.mean([len(e) for e in Heo.edges.members()])
     
     print(f"Computing densities for orders 2 to {max_order_in_graph}...")
     
@@ -31281,7 +31860,6 @@ def analyze_structural_distributions(Heo, W, Em_list, alpha, node_map, MAX_COMBO
             # Handle cases where combinatorics might fail or order doesn't exist
             # print(f"Warning: Could not compute density for order {order}: {e}")
             global_stats[f"density_order_{order}"] = np.nan
-
 
     Heo_degree = np.array(list(Heo.degree().values()))
     W_bool = W > 0
@@ -31457,3 +32035,237 @@ def diagnose_score_matrix(S_steps, name="Matrix"):
             print(f"  [WARNING] {zero_var_rows} rows have zero variance (completely flat).")
 
     print("-" * 30)
+
+
+
+
+
+
+def analyze_transition_matrix_spectral_lag_time(R, W, trial, split_idx, node_map, walk_type, cfg, check_func):
+    """
+    Computes spectral gaps for:
+    1. The Clique Expansion matrix (P_EDVW_clique)
+    2. The K steps of the Hypergraph Approximation matrix (P_steps_hyper)
+    """
+    results_list = []
+
+    # --- Helper to compute lambda_k ---
+    def get_lambdas(Matrix):
+        """Return the list of eigenvalues
+        Args:
+            Matrix (nd.array): Propagator matrix at a specific lag time (N,N)
+        Returns:
+            nd.array : list of eigenvalues (N,)
+        """        
+        try:
+            # Dense matrix optimization
+            vals = np.linalg.eigvals(Matrix)
+            # Sort by magnitude descending
+            sorted_vals = np.sort(np.abs(vals))[::-1] 
+            return sorted_vals
+        except Exception as e:
+            print(f"Warning: Spectral computation failed: {e}")
+            return np.nan
+
+
+    # Clique Transition matrix
+    P_EDVW_clique = compute_clique_P(R,W)
+    # Compute the lambda_2 for clique
+    lambda_clique = get_lambdas(P_EDVW_clique)
+
+    # Propagators list
+    P_steps_hyper = check_func(R=R, W=W, node_map=node_map, cfg=cfg, walk_type= walk_type)    
+    # P_steps_hyper (propagators) shape is (K, N, N)
+    K = P_steps_hyper.shape[0] #Longest lag time
+    
+    for k in range(K):
+        P_k = P_steps_hyper[k]
+        lambda_k = get_lambdas(P_k)
+        
+        results_list.append({
+            "trial": trial,
+            "split_idx": split_idx,
+            "method": f"Hyper_Step",
+            "lag_time": k + 1, # 1-based indexing for display
+            "propagator_eigenvalues": lambda_k,
+            "clique_eigenvalues": lambda_clique,
+        })
+
+    return pd.DataFrame(results_list)
+
+
+def plot_slowest_implied_timescale(spectral_df, trial, split_idx, save_dir=None,verbose=False):
+    """
+    Takes the spectral results DataFrame and plots the slowest implied timescale
+    (derived from the 2nd largest eigenvalue) as a function of lag time.
+    """
+    # Strict validation of input data
+    if 'propagator_eigenvalues' not in spectral_df.columns or 'lag_time' not in spectral_df.columns:
+        raise ValueError("Critical error: DataFrame must contain 'eigenvalues' and 'lag_time' columns.")
+
+    lag_times = spectral_df['lag_time'].values
+    eigenvalues_series = spectral_df['propagator_eigenvalues'].values
+    
+    t2_timescales = []
+    valid_lags = []
+
+    for tau, eigs in zip(lag_times, eigenvalues_series):
+        # Defend against NaN arrays or failed eigenvalue computations
+        if not isinstance(eigs, np.ndarray) or len(eigs) < 2:
+            print(f"Warning: Insufficient or corrupted eigenvalues at lag time {tau}. Skipping.")
+            continue
+            
+        # Extract lambda_2 (index 1, since index 0 is lambda_1 ≈ 1.0)
+        lambda_2 = eigs[1] 
+        
+        # Mathematical constraint: 
+        # lambda_2 must be strictly between 0 and 1 (exclusive) for a valid timescale.
+        # If lambda_2 == 1, log(1) = 0 (Divide by Zero).
+        # If lambda_2 >= 1, the system is divergent/non-physical.
+        if 0 < lambda_2 < 1.0:
+            t2 = -tau / np.log(lambda_2)
+            t2_timescales.append(t2)
+            valid_lags.append(tau)
+        else:
+            print(f"Warning: Invalid lambda_2 ({lambda_2:.4f}) at lag time {tau}. Cannot compute timescale.")
+
+    if not valid_lags:
+        print("Error: No valid timescales could be computed. Check your transition matrices for severe connectivity issues.")
+        return
+
+    if verbose==True:
+    # --- Plotting Routine ---
+        plt.figure(figsize=(8, 6))
+        
+        # Plot the implied timescale
+        plt.plot(valid_lags, t2_timescales, marker='o', linestyle='-', color='b', label='Slowest Timescale ($t_2$)')
+        
+        # Plot the resolution limit (tau = t_i). 
+        # Any timescale falling below this line is mathematically unresolvable by the model.
+        plt.plot(valid_lags, valid_lags, color='k', linestyle='--', label=r'Limit: $\tau = t_i$')
+        plt.fill_between(valid_lags, 0, valid_lags, color='grey', alpha=0.2)
+
+        plt.xlabel('Lag Time ($\\tau$)')
+        plt.ylabel('Implied Timescale ($t_i$)')
+        plt.title(f'Slowest Implied Timescale vs Lag Time\nTrial: {trial} | Split: {split_idx}')
+        
+        # A logarithmic y-axis is mandatory for evaluating timescale convergence
+        plt.yscale('log') 
+        plt.grid(True, which="both", ls="--", alpha=0.5)
+        plt.legend()
+        plt.tight_layout()
+
+        # Save handling
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            save_path = os.path.join(save_dir, f"implied_timescale_T{trial}_S{split_idx}.png")
+            plt.savefig(save_path, dpi=300)
+            print(f"Plot saved strictly to: {save_path}")
+            
+        plt.show()
+        plt.close()
+
+
+def extract_msm_timescales(input_csv_path, 
+                           converged_csv_out="converged_timescales.csv", 
+                           splits_to_extract=None, 
+                           specific_splits_csv_out="specific_splits_timescales.csv",
+                           window_size=10, 
+                           cv_threshold=0.02):
+    """
+    Rigorously computes the implied timescales for all splits in the MSM data,
+    identifies the lowest valid lag time where the timescale converges, and exports
+    the results to a CSV.
+    
+    Parameters:
+    - input_csv_path: Path to the raw spectral data CSV.
+    - converged_csv_out: Path to save the converged timescales.
+    - splits_to_extract: List of split indices (e.g. [0, 4, 18, 23, 29]) to extract full curves for.
+    - specific_splits_csv_out: Path to save the full curves for the specific splits.
+    - window_size: The number of consecutive lag times the curve must remain flat to be considered "converged".
+    - cv_threshold: The maximum allowed variation (std/mean) across the window (0.02 = 2%).
+    """
+    print(f"Loading spectral data from {input_csv_path}...")
+    df = pd.read_csv(input_csv_path)
+    
+    # 1. Parse the string representation of eigenvalues safely
+    def parse_eigenvalues(eigenvalue_str):
+        if pd.isna(eigenvalue_str):
+            return np.array([])
+        # Strip brackets and clean the string array formatting
+        cleaned = str(eigenvalue_str).strip().strip('[]').replace('\n', ' ')
+        return np.array([float(x) for x in cleaned.split() if x.strip()])
+    
+    print("Parsing eigenvalues and mathematically restricting lambda_2...")
+    df['eigvals'] = df['eigenvalues'].apply(parse_eigenvalues)
+    
+    # Extract lambda_2 (index 1, since index 0 is lambda_1 == 1.0)
+    df['lambda_2'] = df['eigvals'].apply(lambda x: x[1] if len(x) > 1 else np.nan)
+    
+    # 2. Compute Implied Timescale (t_2)
+    # Strict mathematical enforcement: 0 < lambda_2 < 1
+    valid_mask = (df['lambda_2'] > 0) & (df['lambda_2'] < 1.0)
+    df['t_2'] = np.nan
+    df.loc[valid_mask, 't_2'] = -df.loc[valid_mask, 'lag_time'] / np.log(df.loc[valid_mask, 'lambda_2'])
+    
+    # 3. Compute Convergence for Each Split Programmatically
+    print(f"Hunting for convergence plateaus (Window: {window_size} steps, Max Var: {cv_threshold*100}%)...")
+    results = []
+    
+    # Group by trial and split_idx
+    for (trial, split_idx), group in df.groupby(['trial', 'split_idx']):
+        group = group.sort_values('lag_time')
+        t2_vals = group['t_2'].values
+        lag_times = group['lag_time'].values
+        
+        converged_tau = np.nan
+        converged_t2 = np.nan
+        
+        # Sliding window over the lag times
+        for i in range(len(t2_vals) - window_size + 1):
+            window_t2 = t2_vals[i:i+window_size]
+            window_tau = lag_times[i:i+window_size]
+            
+            # Constraint A: Are there any NaNs or broken math in this window?
+            if np.any(np.isnan(window_t2)) or np.any(window_t2 <= 0):
+                continue
+                
+            # Constraint B: The Markovian Blind Spot. 
+            # The ENTIRE window MUST strictly satisfy t_2 > tau
+            if np.any(window_t2 <= window_tau):
+                continue
+                
+            # Constraint C: Convergence Plateau Detection
+            mean_t2 = np.mean(window_t2)
+            std_t2 = np.std(window_t2)
+            
+            # If standard deviation is less than cv_threshold relative to the mean
+            if (std_t2 / mean_t2) < cv_threshold:
+                # We found the earliest lag time where the curve flattens out
+                converged_tau = window_tau[0]
+                converged_t2 = mean_t2
+                break
+                
+        results.append({
+            'trial': trial,
+            'split_idx': split_idx,
+            'converged_lag_time': converged_tau,
+            'converged_t2': converged_t2
+        })
+        
+    # Save the convergence results to CSV
+    res_df = pd.DataFrame(results)
+    res_df.to_csv(converged_csv_out, index=False)
+    print(f"--> [SUCCESS] Saved converged timescales to: {converged_csv_out}")
+    
+    # 4. Extract full curves for manually specified splits
+    if splits_to_extract is not None:
+        print(f"Extracting full lag time curves for user-specified splits: {splits_to_extract}...")
+        specific_df = df[df['split_idx'].isin(splits_to_extract)].copy()
+        
+        # Keep only the relevant kinetic columns, dump the raw unparsed string arrays
+        out_cols = ['trial', 'split_idx', 'lag_time', 'lambda_2', 't_2']
+        specific_df = specific_df[out_cols]
+        
+        specific_df.to_csv(specific_splits_csv_out, index=False)
+        print(f"--> [SUCCESS] Saved specific splits full curves to: {specific_splits_csv_out}")

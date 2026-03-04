@@ -5,12 +5,13 @@ import random
 import numpy as np
 import xgi
 import pandas as pd
+from joblib import Parallel, delayed
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 from collections import defaultdict
 import os
 from src.utils.utils import compute_hyperedge_scores_steps, generate_connected_Em_Eo_split_from_H_list
-from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, calculate_model_gap_with_ci, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, plot_jaccard_distribution_evolution, summarize_performances, summarize_hypergraph_performance, summarize_performances_two_folders, investigate_model_superiority, analyze_shortest_paths, analyze_crossover_points, analyze_centrality_disparity, analyze_degree_assortativity, analyze_assortativity_by_regime, analyze_hierarchical_scaling_hypergraph, plot_regime_distributions, analyze_synthetic_structural_evolution, analyze_k_selection_vs_hub_density, analyze_synthetic_2d_regimes, analyze_synthetic_structural_evolution_per_split, analyze_crossover_points_per_split, summarize_hypergraph_splits, plot_performance_comparison_across_splits, plot_phase_diagram, plot_gap_analysis
+from src.utils.edge_pred_diagnostic import plot_corpus_degree_distribution, calculate_model_gap_with_ci, analyze_single_vs_multi_k_impact, analyze_structural_drivers_of_multi_k, plot_jaccard_distribution_evolution, summarize_performances, summarize_hypergraph_performance, summarize_performances_two_folders, investigate_model_superiority, analyze_shortest_paths, analyze_crossover_points, analyze_centrality_disparity, analyze_degree_assortativity, analyze_assortativity_by_regime, analyze_hierarchical_scaling_hypergraph, plot_regime_distributions, analyze_synthetic_structural_evolution, analyze_k_selection_vs_hub_density, analyze_synthetic_2d_regimes, analyze_synthetic_structural_evolution_per_split, analyze_crossover_points_per_split, summarize_hypergraph_splits, plot_performance_comparison_across_splits, plot_phase_diagram, plot_gap_analysis, plot_gap_vs_mt_per_kmax, plot_gap_vs_mt_per_dataset, analyze_model_TASK2, plot_TASK2_results, merge_fold_files, process_single_dataset
 from src.utils.hypergraph_utils import create_hypergraph
 from collections import defaultdict
 import os
@@ -454,7 +455,14 @@ def run_diagnostic_phase_diagram(cfg):
     diag_type = cfg.diagnostics.diagnostics_type
     datasets = cfg['diagnostics'][diag_type]['datasets']
     save_dir = cfg['diagnostics'][diag_type]['save_dir']
-    plot_phase_diagram(dataset_names=datasets,save_path=save_dir)
+    models_compared= cfg['diagnostics'][diag_type]['models_compared']
+    results_path_template = cfg['diagnostics'][diag_type]['results_path_template']
+    path_mt_template = cfg['diagnostics'][diag_type]['mixing_time_path_template']
+    path_density_template = cfg['diagnostics'][diag_type]['density_path_template']
+    win_rate_feature = cfg['diagnostics'][diag_type]['win_rate_feat']
+    Gap_feature = cfg['diagnostics'][diag_type]['Gap_feat']
+    density_feat = cfg['diagnostics'][diag_type]['density_feat']
+    plot_phase_diagram(dataset_names=datasets,models_compared=models_compared, path_results_template=results_path_template, path_mt_template=path_mt_template, path_density_template=path_density_template, win_rate_col=win_rate_feature, gap_mean_col=Gap_feature, density_col=density_feat, save_dir=save_dir)
 
 def run_size_influence(cfg):
     diag_type = cfg.diagnostics.diagnostics_type
@@ -462,39 +470,57 @@ def run_size_influence(cfg):
     base_root = cfg['diagnostics'][diag_type]['base_root']
     plot_gap_analysis(dataset_names=datasets,base_root=base_root)
 
-
-
-
-def run_diagnostic_TASK_2(cfg):
-
-    # Datasets to process
+def run_coherence_length(cfg):
     diag_type = cfg.diagnostics.diagnostics_type
     datasets = cfg['diagnostics'][diag_type]['datasets']
-    RESULTS_ROOT = Path("/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/results/TASK_2_Diagnostic")
-    results_summary = {}
+    base_root = cfg['diagnostics'][diag_type]['base_root']
+    plot_gap_vs_mt_per_kmax(dataset_names=datasets,base_root=base_root)
 
-    for dataset_name in datasets:
-        ## Reset directories
-        input_dir = cfg['diagnostics'][diag_type]['input_dir']
-        output_dir = cfg['diagnostics'][diag_type]['output_dir']
+def run_compare_datasets(cfg):
+    diag_type = cfg.diagnostics.diagnostics_type
+    datasets = cfg['diagnostics'][diag_type]['datasets']
+    data_base_root = cfg['diagnostics'][diag_type]['data_base_root']
+    mt_base_root = cfg['diagnostics'][diag_type]['mt_base_root']
+    plot_gap_vs_mt_per_dataset(dataset_names=datasets,data_base_root=data_base_root,mt_base_root=mt_base_root)
+    
+def run_diagnostic_TASK_2(cfg):
 
-        print(f"Running TASK 2 Diagnostic on dataset: {dataset_name}")
-        results_dir = RESULTS_ROOT / dataset_name / "no_hubs_removed"
-        hyper_clique_dir = results_dir / "beaming_deterministic_Hyperwalk_Clique"
-        edvw_dir = results_dir / "beaming_deterministic_EDVW_Hypergraph"
-        base_path = cfg['diagnostics'][diag_type]['non_markov_P_Path']
-        size_bins = cfg['diagnostics'][diag_type]['size_bins']
-        input_dir = os.path.join(input_dir, dataset_name)
-        output_dir = os.path.join(output_dir, dataset_name)
-        # 1. Load the Hypergraph using your custom loader
+    # Datasets to process and Path setup
+    diag_type = cfg.diagnostics.diagnostics_type
+    datasets = cfg['diagnostics'][diag_type]['datasets']
+    RESULTS_ROOT = cfg['diagnostics'][diag_type]['results_root']
+    input_dir = cfg['diagnostics'][diag_type]['input_dir']
+    output_dir = cfg['diagnostics'][diag_type]['output_dir']
+    #Paths to load hypergraph structure data (W,R,edge_role_mapping) for structural analyses
+    base_path = cfg['diagnostics'][diag_type]['non_markov_P_Path']
+    size_range = cfg['diagnostics'][diag_type]['size_range']
+    # Configuration
+    # n_jobs=-1 uses ALL available cores. 
+    # n_jobs=4 uses 4 cores (set this if you run out of RAM).
+    N_JOBS = -1 
+    
+    print(f"Starting parallel processing on {len(datasets)} datasets with {N_JOBS} jobs...")
 
+    # The Magic Line
+    results = Parallel(n_jobs=N_JOBS)(
+        delayed(process_single_dataset)(
+            name, 
+            RESULTS_ROOT, 
+            output_dir,  # Pass the ROOT output dir
+            size_range,
+        ) 
+        for name in tqdm(datasets, desc="Parallel Analysis")
+    )
+
+    # --- 3. REPORTING ---
+    print("\n" + "="*30)
+    print("       PROCESSING REPORT       ")
+    print("="*30)
+    for res in results:
+        if "FAILED" in res:
+            print(res) # Print errors explicitly
         
-        H_list, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
-            input_dir, dataset_name, cfg
-        )
-        plot_corpus_degree_distribution(cfg=cfg,dataset_name=dataset_name, input_dir=input_dir)
-        summarize_hypergraph_splits(hypergraphs=H_list, dataset_name=dataset_name, output_folder=output_dir)
-        
+        continue
         if 'watts_strogatz' not in dataset_name and 'synthetic' not in dataset_name:
             # --- STANDARD ANALYSIS ---
 
@@ -502,7 +528,7 @@ def run_diagnostic_TASK_2(cfg):
             
             
             res_struct = analyze_structural_drivers_of_multi_k(
-                summary_folder=str(hyper_clique_dir),
+                summary_folder=str(det_beaming_dir),
                 cfg=cfg,
                 dataset_name=dataset_name,
                 base_path=base_path,
@@ -510,7 +536,7 @@ def run_diagnostic_TASK_2(cfg):
             )
             
             res_hub = analyze_k_selection_vs_hub_density(
-                summary_folder=str(hyper_clique_dir),
+                summary_folder=str(det_beaming_dir),
                 cfg=cfg,
                 dataset_name=dataset_name,
                 base_path=base_path,
@@ -518,14 +544,13 @@ def run_diagnostic_TASK_2(cfg):
             )
             
             res_impact = analyze_single_vs_multi_k_impact(
-                summary_folder=str(hyper_clique_dir),
+                summary_folder=str(det_beaming_dir),
                 cfg=cfg,
                 dataset_name=dataset_name,
                 base_path=base_path,
                 size_bins=size_bins
             )
             
-            calculate_model_gap_with_ci(summary_folder=str(hyper_clique_dir))
             """
             clique_vs_hyperwalk_comparison = analyze_crossover_points(
                 summary_folder=str(hyper_clique_dir),
@@ -589,6 +614,7 @@ def run_diagnostic_TASK_2(cfg):
             )
             """
         else:
+            continue
             # WATTS-STROGATZ / SYNTHETICS HYPERGRAPHS ANALYSIS
             det_beaming_dir = results_dir / "deterministic_beaming"
             #plot_jaccard_distribution_evolution(dataset_name=dataset_name, graph_data_folder=base_path,output_path=det_beaming_dir) 

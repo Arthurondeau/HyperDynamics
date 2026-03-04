@@ -3,7 +3,7 @@ import numpy as np
 from src.utils.utils import (
     random_walk_P,
     generate_connected_Em_Eo_split_from_H,
-    generate_connected_Em_Eo_split_from_H_old,
+    generate_connected_Em_Eo_split_from_H_list,
     random_walk_P_from_hyperedges,
     compute_pairwise_transition_matrix,
     random_walk_P_from_hyperedges_old,
@@ -22,6 +22,7 @@ from src.utils.utils import (
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
+from scripts.generate_transition_matrix_pipeline import generate_P_steps
 from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
 from collections import defaultdict
 import xgi 
@@ -31,7 +32,7 @@ from collections import Counter
 import matplotlib.pyplot as plt
 import os
 
-def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_trials: int = 10, seeds = list):
+def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict, edge_ID_mapping: dict, cfg: DictConfig, num_folds: int, seeds = list):
     """
     Check if the hypergraph random walk can be reduced to a random walk on an undirected graph.
     This function generates Em and Eo sets from the hypergraph, check if the random walk on the hypergraph is reversible for each Eo set.
@@ -50,7 +51,7 @@ def check_MC_hypergraph_reversibility(H: xgi.hypergraph, edge_role_mapping: dict
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     experiment_type = cfg.experiments.experiment_type
-    splits, _ = generate_connected_Em_Eo_split_from_H_old(H, num_trials=num_trials, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'], seeds=seeds, cfg=cfg)
+    splits, _ = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=cfg['experiments'][experiment_type]['params']['ratio_split'], seeds=seeds, cfg=cfg)
     
     # Compute the time reversibility check for all splits 
     results_list = []
@@ -135,24 +136,20 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
     nodes_sorted = sorted(list(Heo.nodes), key=stable_key_node)
     node_map = {node: i for i, node in enumerate(nodes_sorted)}
     print('node map', node_map,'for trial', trial)
-    if cfg['experiments'][experiment_type]['walk_type'] == 'markov':
-        R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
+    R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
 
-        # EDVW Hypergraph
-        P_hyper = compute_EDVW_Hyper_P(R,W)
+    ### COMPUTE TRANSITION MATRIXES ### 
 
-        # Clique Graph 
-        P_clique = compute_clique_P(R,W)
-        # Check if the transition matrices are equal
-        result = compare_matrices(P_clique,P_hyper,tol=1e-10)
-        print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
-    else : 
-        V = len(node_map)
+    # EDVW Hypergraph
+    P_hyper_MC = compute_EDVW_Hyper_P(R,W) #(N,N) matrix
+    P_hyper_MC = np.expand_dims(P_hyper_MC, axis=0) # (1, N, N)
+    # Clique Graph 
+    P_clique = compute_clique_P(R,W) #(N,N) matrix
+    P_clique = np.expand_dims(P_clique, axis=0) # (1, N, N)
 
+
+    if cfg['experiments'][experiment_type]['load_matrix'] == True:
         # HyperWalk
-        
-        R, W  = compute_R_W_EDVW(Eo_raw, edge_role_mapping, node_map, edge_map, cfg, normalized=False)
-        
         # load previous R, W 
         dir_RW = cfg['experiments'][experiment_type]['non_markov_P_Path']
         R1_path = dir_RW + 'trial_00' + str(trial) + '/R.npy'
@@ -167,12 +164,18 @@ def single_trial_check(Eo_raw, edge_role_mapping, edge_ID_mapping, cfg, trial):
             raise ValueError("Loaded matrices (R1, W1) do not match expected (R, W).")
         
         P_steps_hyper = np.load(os.path.join(cfg['experiments'][experiment_type]['non_markov_P_Path'], 'trial_00' + str(trial) + '/' + 'matrix.npy'))
-
-        P_hyper = P_steps_hyper[0]
-    if cfg['experiments'][experiment_type]['architecture'] == 'hypergraph':
-        P = P_hyper
     else:
-        P = P_clique
+        P_steps_hyper = generate_P_steps(R=R, W=W, node_map=node_map, cfg=cfg)    
+
+    P_hyper_NMC = P_steps_hyper #(K,N,N) matrix
+
+
+
+    ### DEPRECATED PART WHERE THE FUNCTIONS ONLY HANDLE A SINGLE P as A 2D MATRIX 
+    
+    # Check if the transition matrices from Markovian RW are equal
+    result = compare_matrices(P_clique,P_hyper_MC,tol=1e-10) #Handles 2D Matrices
+    print(f"Pairwise and Hypergraph transition matrices are equal: {result}")
 
     # Check if P is a valid probability matrix
     is_prob_matrix, diagnostics = is_probability_matrix(P, tol=cfg['experiments'][experiment_type]['params']['tol'])

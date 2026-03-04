@@ -1,18 +1,9 @@
 import random
 import numpy as np
 from src.utils.utils import (
-    random_walk_P,
-    generate_connected_Em_Eo_split_from_H,
     generate_connected_Em_Eo_split_from_H_old,
     random_walk_P_from_hyperedges,
-    compute_pairwise_transition_matrix,
-    random_walk_P_from_hyperedges_old,
-    compute_gh_transition_matrix,
-    random_walk_P_old,
-    random_walk_sanity_check,
     compare_matrices,
-    compute_projected_transition_matrix,
-    compute_weighted_adjacency_simple,
     compute_clique_P,
     compute_R_W_EDVW,
     compute_R_W_EDVW_clique,
@@ -21,7 +12,7 @@ from src.utils.utils import (
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
-from src.utils.NMC_utils import simulate_random_walks_hyperwalk, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
+from src.utils.NMC_utils import simulate_random_walks_hyperwalk,simulate_random_walks_hyperwalk_NL, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -57,6 +48,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
 
     # --- config & splits ---
     experiment_type = cfg.experiments.experiment_type
+    walk_type = cfg['experiments'][experiment_type]['walk_type']
     splits = generate_connected_Em_Eo_split_from_H_old(
         H,
         num_folds=num_folds,
@@ -78,7 +70,7 @@ def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: D
         trial_dir = base_dir / f"trial_{trial_idx:03d}"
         trial_dir.mkdir(parents=True, exist_ok=True)
 
-        out_path = trial_dir / "matrix.npy"
+        out_path = trial_dir / f"matrix_{walk_type}.npy"
         Eo_path = trial_dir / "Eo.npy"
         R_path = trial_dir / "R.npy"
         W_path = trial_dir / "W.npy"
@@ -189,6 +181,8 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
     #check that non edge is empty
     if any(len(e) == 0 for e in all_edges):
         raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+    if any(len(e) == 1 for e in all_edges):
+        raise ValueError("Eo_raw contains singleton hyperedges. This is not allowed.")    
     ###############
     # Building maps:
     Eo_raw = canonicalize_edge_list(Eo_raw)    
@@ -229,31 +223,61 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
 
         base_seed = 42  # set None if you don't care about reproducibility
 
-        with ProcessPoolExecutor(max_workers=n_workers) as executor:
-            futures = [
-                executor.submit(
-                    simulate_random_walks_hyperwalk,
-                    W, R, node_map,
-                    K=K,
-                    N=n_i,                         # << many walks per worker
-                    seed=(None if base_seed is None else base_seed + 9973*i),
-                    # progress should be False inside simulate to avoid TQDM contention
-                )
-                for i, n_i in enumerate(per_worker)
-            ]
+        walk_type = cfg['experiments'][experiment_type]['walk_type']
+        if walk_type == 'non_markov_NL':
+            with ProcessPoolExecutor(max_workers=n_workers) as executor:
+                futures = [
+                    executor.submit(
+                        simulate_random_walks_hyperwalk_NL,
+                        W, R, node_map,
+                        K=K,
+                        N=n_i,                         # << many walks per worker
+                        seed=(None if base_seed is None else base_seed + 9973*i),
+                        # progress should be False inside simulate to avoid TQDM contention
+                    )
+                    for i, n_i in enumerate(per_worker)
+                ]
 
-            for future in as_completed(futures):
-                try:
-                    paths_vertex, paths_edge = future.result()
-                except Exception as e:
-                    print(f"[WARN] A trial failed: {e}")
-                    continue
+                for future in as_completed(futures):
+                    try:
+                        paths_vertex, paths_edge = future.result()
+                    except Exception as e:
+                        print(f"[WARN] A trial failed: {e}")
+                        continue
 
                 # Merge results
-                for k, paths in paths_vertex.items():
-                    vertex_paths_by_start_hyperwalk[k].extend(paths)
-                for k, paths in paths_edge.items():
-                    edge_paths_by_start_hyperwalk[k].extend(paths)
+                    for k, paths in paths_vertex.items():
+                        vertex_paths_by_start_hyperwalk[k].extend(paths)
+                    for k, paths in paths_edge.items():
+                            edge_paths_by_start_hyperwalk[k].extend(paths)
+                            
+        elif walk_type == 'non_markov_L':
+            with ProcessPoolExecutor(max_workers=n_workers) as executor:
+                futures = [
+                    executor.submit(
+                        simulate_random_walks_hyperwalk,
+                        W, R, node_map,
+                        K=K,
+                        N=n_i,                         # << many walks per worker
+                        seed=(None if base_seed is None else base_seed + 9973*i),
+                        # progress should be False inside simulate to avoid TQDM contention
+                    )
+                    for i, n_i in enumerate(per_worker)
+                ]
+
+                for future in as_completed(futures):
+                    try:
+                        paths_vertex, paths_edge = future.result()
+                    except Exception as e:
+                        print(f"[WARN] A trial failed: {e}")
+                        continue
+
+                # Merge results
+                    for k, paths in paths_vertex.items():
+                        vertex_paths_by_start_hyperwalk[k].extend(paths)
+                    for k, paths in paths_edge.items():
+                            edge_paths_by_start_hyperwalk[k].extend(paths)
+
 
         P_hyper = step_distributions_from_paths(
             vertex_paths_by_start_hyperwalk,
@@ -271,6 +295,88 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
 
     #return P, Eo_raw, R, W, edge_role_mapping, node_map, edge_map
     return P, None, R, W, None, node_map, edge_map
+
+def generate_P_steps(W, R, node_map, cfg, walk_type: str):
+    """
+    Generates transition matrices (P_steps) for hypergraph random walks.
+    """
+    experiment_type = 'Transition_Matrix_Generation'
+    V = len(node_map)
+    
+    # Extract parameters
+    try:
+        K = cfg['experiments'][experiment_type]['params']['walk_length']
+        N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
+    except KeyError as e:
+        raise KeyError(f"Missing required configuration key: {e}")
+
+    # Route the function based on walk_type
+    if walk_type == 'NL':
+        target_func = simulate_random_walks_hyperwalk_NL
+    elif walk_type == 'L':
+        target_func = simulate_random_walks_hyperwalk
+    else:
+        raise ValueError(f"Invalid walk_type '{walk_type}'. Must be 'NL' or 'L'.")
+
+    # Worker distribution
+    max_workers = max(1, os.cpu_count() or 1)
+    n_workers = min(max_workers, N_walks)
+
+    per_worker = [N_walks // n_workers] * n_workers
+    for i in range(N_walks % n_workers):
+        per_worker[i] += 1
+    per_worker = [n for n in per_worker if n > 0]
+
+    base_seed = 42
+
+    vertex_paths_by_start_hyperwalk = defaultdict(list)
+    edge_paths_by_start_hyperwalk = defaultdict(list)
+    
+    successful_trials = 0
+
+    # Single executor block - DRY principle applied
+    with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        futures = []
+        for i, n_i in enumerate(per_worker):
+            seed = None if base_seed is None else base_seed + 9973 * i
+            
+            # CRITICAL FIX: Ensure these positional arguments match the target_func exactly!
+            futures.append(
+                executor.submit(
+                    target_func,
+                    W, R, node_map,  # Check your parameter order here!
+                    K=K,
+                    N=n_i,
+                    seed=seed
+                )
+            )
+
+        for future in as_completed(futures):
+            try:
+                paths_vertex, paths_edge = future.result()
+                successful_trials += 1
+                
+                # Merge results
+                for k, paths in paths_vertex.items():
+                    vertex_paths_by_start_hyperwalk[k].extend(paths)
+                for k, paths in paths_edge.items():
+                    edge_paths_by_start_hyperwalk[k].extend(paths)
+                    
+            except Exception as e:
+                # Do not silently swallow. Log it aggressively.
+                print(f"[ERROR] Worker failed during {walk_type} simulation. Exception: {e}")
+
+    # Hard stop if all workers failed
+    if successful_trials == 0:
+        raise RuntimeError(f"All workers failed for walk_type '{walk_type}'. Aborting.")
+
+    P_hyper = step_distributions_from_paths(
+        vertex_paths_by_start_hyperwalk,
+        V,
+        K
+    )
+        
+    return P_hyper
 
 #######
 #UTILS#

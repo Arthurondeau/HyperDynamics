@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 import random
 from math import comb, log, floor
 from tqdm import tqdm
+from collections import Counter
 
 def deduplicate_preserve_order(items):
     seen = set()
@@ -1078,9 +1079,9 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             edge_list.append(nodes)
 
             # Assign roles
-            entity_roles = {sender: ['From']}
+            entity_roles = {sender: ['Main']}
             for r in receivers:
-                entity_roles[r] = ['To']
+                entity_roles[r] = ['Secondary']
             cables_with_entities.append(entity_roles)
 
         # Create the hypergraph
@@ -1105,6 +1106,95 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
 
         return [H], None, None, edge_role_mapping, node_map, None
 
+    elif 'contact-high-school' in dataset_name:
+
+        node_labels_file = os.path.join(path_folder, f"node-labels-{dataset_name}.txt")
+        label_names_file = os.path.join(path_folder, f"label-names-{dataset_name}.txt")
+        hyperedges_file = os.path.join(path_folder, f"hyperedges-{dataset_name}.txt")
+
+        # 1. Load node_id -> label index
+        node_labels = {}
+        with open(node_labels_file, 'r') as f:
+            for i, line in enumerate(f, start=1):
+                try:
+                    node_labels[i] = int(line.strip())
+                except ValueError:
+                    continue
+
+        # 2. Load label index -> label name
+        labels_names = {}
+        with open(label_names_file, 'r') as f:
+            for i, line in enumerate(f, start=1):
+                labels_names[i] = line.strip()
+
+        # --- PRE-CALCULATE WEIGHTS (Unit Scaling) ---
+        # Calculate weights based on the total population in node_labels
+        all_labels = list(node_labels.values())
+        label_counts = Counter(all_labels)
+        num_classes = len(label_counts)
+
+        # Formula: Weight = 1 / (Number_of_Classes * Count_of_Specific_Class)
+        # This ensures the sum of weights for Class A == sum of weights for Class B
+        label_weights = {}
+        for label, count in label_counts.items():
+            if count > 0:
+                label_weights[label] = 1.0 / (num_classes * count)
+            else:
+                label_weights[label] = 0.0
+        
+        print(f"Class Weights Calculated: {label_weights}")
+        # --------------------------------------------
+
+        edge_set = set()
+        edge_list = []
+        cables_with_entities = []
+
+        with open(hyperedges_file, 'r') as f:
+            for line in f:
+                nodes = [int(x.strip()) for x in line.strip().split(',')]
+                
+                if len(nodes) < 2:
+                    continue 
+
+                edge_key = frozenset(nodes)
+                if edge_key in edge_set:
+                    continue 
+
+                edge_set.add(edge_key)
+                edge_list.append(nodes)
+
+                # Assign roles AND weights based on node labels
+                entity_roles = {}
+                for node in nodes:
+                    label_idx = node_labels.get(node, -1)
+                    
+                    # Retrieve the pre-calculated weight for this class
+                    # Default to 0 if label is missing
+                    weight = label_weights.get(label_idx, 0.0)
+                    
+                    # Store both label and weight in the list
+                    # Structure: [label_index, normalized_weight]
+                    entity_roles[node] = [label_idx, weight]
+                    
+                cables_with_entities.append(entity_roles)
+
+        # Create hypergraph
+        H = xgi.Hypergraph()
+        H.add_edges_from(edge_list)
+
+        node_map = {node: i for i, node in enumerate(H.nodes)}
+        
+        # Note: edge_roles_final keys are frozensets of nodes, values are the entity_roles dicts
+        edge_roles_final = {
+            frozenset(entity_roles.keys()): entity_roles
+            for entity_roles in cables_with_entities
+        }
+
+        print(f"Loaded unique hypergraph with {len(edge_list)} hyperedges.")
+        print(f"Number of nodes: {len(H.nodes)}")
+
+        return [H], None, None, edge_roles_final, node_map, None
+    
     elif dataset_name == 'email-eu':
         nverts_file = os.path.join(path_folder, "email-Eu-full-nverts.txt")
         simplices_file = os.path.join(path_folder, "email-Eu-full-simplices.txt")
@@ -1178,7 +1268,6 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
     elif dataset_name == 'email-enron':
             nverts_file = os.path.join(path_folder, "email-Enron-full-nverts.txt")
             simplices_file = os.path.join(path_folder, "email-Enron-full-simplices.txt")
-
             # Load simplex sizes
             with open(nverts_file, 'r') as f:
                 nverts = [int(line.strip()) for line in f]
@@ -1403,7 +1492,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         max_order  = cfg["networks"][dataset_name]["max_order"]
         order_step = cfg["networks"][dataset_name]["order_step"]        
         k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
-        lratio = cfg["networks"][dataset_name]["lratio"] # Overlap between edges
+        lratio = cfg["networks"][dataset_name]["lratio"]# Overlap between edges
         p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
         p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
         nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
@@ -1416,6 +1505,63 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         for p in plist:
             print('p',p)
             H_union = xgi.Hypergraph()
+            for i, d in enumerate(orders_list):
+                print('d',d)
+                if isinstance(lratio, (float, int)):
+                    l = int(d / lratio)
+                else:
+                    l = lratio[i]
+                print('l',l)
+                H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
+            Hlist.append(H_union)
+            orders = H_union.edges.order.aslist()
+        return Hlist, None, None, None, None, None
+
+    elif 'synthetic_heterogeneous_watts_strogatz_density_hypergraph' in dataset_name: 
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]        
+        klist = cfg["networks"][dataset_name]["klist"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        lratio = cfg["networks"][dataset_name]["lratio"]# Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nb_k_values = cfg["networks"][dataset_name]["nb_k_values"]
+        orders_list = np.arange(min_order,max_order+1,step=order_step)
+        klist = np.arange(klist[0], klist[1]+1, step=(klist[1]-klist[0])//(nb_k_values-1))
+        print('order list',orders_list)
+        print('k_list', klist)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = []
+        for k in klist:
+            H_union = xgi.Hypergraph()
+            for i, d in enumerate(orders_list):
+                if isinstance(lratio, (float, int)):
+                    l = int(d / lratio)
+                else:
+                    l = lratio[i]
+                H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
+            Hlist.append(H_union)
+        return Hlist, None, None, None, None, None
+    
+    elif 'synthetic_heterogeneous_watts_strogatz_degree_hypergraph' in dataset_name: 
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]        
+        kmin = cfg["networks"][dataset_name]["kmin"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        kmax = cfg["networks"][dataset_name]["kmax"] # Number of edges of which a node is a part. Should be a multiple of 2.
+        lratio = cfg["networks"][dataset_name]["lratio"] # Overlap between edges
+        p = cfg["networks"][dataset_name]["p"] # The rewiring probability
+        nb_k_values = cfg["networks"][dataset_name]["nb_k_values"]
+        klist = np.arange(kmin, kmax, step=(kmax-kmin)//(nb_k_values-1))
+        orders_list = np.arange(min_order,max_order+1,step=order_step)
+        print('order list',orders_list)
+        print('klist', klist)
+        seed = cfg["networks"][dataset_name]["seed"]
+        Hlist = []
+        for k in klist:
+            print('k',k)
+            H_union = xgi.Hypergraph()
             for d in orders_list:
                 l = int(d / lratio)
                 H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
@@ -1423,7 +1569,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             orders = H_union.edges.order.aslist()
         print('Hlist length', len(Hlist))
         return Hlist, None, None, None, None, None
-
+    
     elif 'synthetic_heterogeneous_watts_strogatz_overlap_hypergraph' in dataset_name: 
         n = cfg["networks"][dataset_name]["n"]
         min_order  = cfg["networks"][dataset_name]["min_order"]
@@ -1533,6 +1679,23 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
                print('number of components:', len(list(xgi.connected_components(H))))
                Warning(f"Generated hypergraph at p={p} for graph {idx} with {H.num_nodes} nodes and {H.num_edges} edges may be disconnected. Consider increasing p or n.")
 
+        return Hlist, None, None, None, None, None
+    
+    elif 'synthetic_random_hypergraph_linear_PA' in dataset_name:
+        
+        n = cfg["networks"][dataset_name]["n"]
+        min_order  = cfg["networks"][dataset_name]["min_order"]
+        max_order  = cfg["networks"][dataset_name]["max_order"]
+        order_step = cfg["networks"][dataset_name]["order_step"]
+        seed = cfg["networks"][dataset_name]["seed"]
+        max_comb = cfg["networks"][dataset_name]["max_comb"]
+        orders_list = np.arange(min_order,max_order,step=order_step)
+        plist = [order for order in orders_list]/ (np.sum(orders_list))
+        Hlist = [fast_random_hypergraph(n=n,order=orders_list,ps=plist, seed=seed, max_comb=max_comb )]
+
+        for H in Hlist:
+            if len(list(xgi.connected_components(H))) > 1: 
+                   ValueError('More than one component')
         return Hlist, None, None, None, None, None
     
     elif 'synthetic_random_hypergraph_custom_jaccard' in dataset_name:

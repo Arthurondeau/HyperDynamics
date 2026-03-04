@@ -4,6 +4,7 @@ import random
 import matplotlib.pyplot as plt
 import multiprocessing as mp
 from tqdm.auto import tqdm
+import torch
 
 def simulate_random_walks_hyperwalk(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
@@ -153,6 +154,179 @@ def simulate_random_walks_hyperwalk(
 
             paths_by_start[v0].append(path)
             edge_paths_by_start[v0].append(edge_path)
+            if pbar is not None:
+                pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
+
+    return paths_by_start, edge_paths_by_start
+
+def simulate_random_walks_hyperwalk_NL(
+    W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating non-lazy walks"
+):
+    """
+    Simulate the two-stage EDVW non-Markovian walk with 'sticky edge' restarts.
+    STRICTLY NON-LAZY: The walker is forbidden from transitioning to the node it is 
+    currently standing on within the same hyperedge.
+
+    Fail-fast guarantees:
+      - Every vertex has >=1 incident edge in W.
+      - Every edge has >=2 effective vertices in R.
+      - On restart (or whenever we need a new edge), if no valid edge can be drawn
+        or the drawn edge is invalid, we RAISE with a clear error message.
+    """
+    # Optional tqdm import with graceful fallback
+    if progress:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+        except Exception:
+            def _tqdm(iterable=None, **kwargs):
+                return iterable if iterable is not None else None
+    else:
+        def _tqdm(iterable=None, **kwargs):
+            return iterable if iterable is not None else None
+
+    rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+
+    V, E = W.shape[0], W.shape[1]
+    assert R.shape == (E, V), "Shape mismatch: R must be (|E|, |V|), W must be (|V|, |E|)."
+
+    # -------- Precompute incident edges for each vertex and their (locally) normalized ω --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v = [[] for _ in range(V)]  # aligned with incident_edges[v]
+
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)  # edges containing v
+        if edges_v.size == 0:
+            raise ValueError(
+                f"[W invalid] Vertex {v} has no incident edges (row sum == 0). "
+                "Ensure W is constructed so every vertex participates in >=1 edge."
+            )
+        incident_edges[v] = edges_v.tolist()
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        if s <= 0:
+            # Shouldn't happen if weights > 0, but guard anyway
+            probs = np.full(edges_v.size, 1.0 / edges_v.size)
+        else:
+            probs = weights / s
+        p_edge_given_v[v] = probs.tolist()
+
+    # -------- Precompute vertices per edge and their (locally) normalized γ_e --------
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e = [[] for _ in range(E)]  # aligned with vertices_in_edge[e]
+
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        if verts_e.size < 2:
+            raise ValueError(
+                f"[R invalid] Edge {e} has < 2 incident vertices after weighting/filtering "
+                f"(found {verts_e.size}). Every edge must have at least 2 vertices."
+            )
+        vertices_in_edge[e] = verts_e.tolist()
+
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        if s <= 0:
+            # Shouldn't happen if gammas > 0, but guard anyway
+            probs = np.full(verts_e.size, 1.0 / verts_e.size)
+        else:
+            probs = gammas / s
+        p_vertex_given_e[e] = probs.tolist()
+
+    # -------- Drawing helpers (raise if draw is impossible) --------
+    def draw_edge_given_vertex(v):
+        Ev = incident_edges[v]
+        if not Ev:
+            raise RuntimeError(
+                f"[Draw error] Vertex {v} has no incident edges at draw time. "
+                "Check W construction and prechecks."
+            )
+        return int(rng.choice(Ev, p=p_edge_given_v[v]))
+
+    # ---> NEW: STRICTLY NON-LAZY DRAWING <---
+    def draw_vertex_given_edge_non_lazy(e, current_v):
+        Ve = vertices_in_edge[e]
+        base_probs = p_vertex_given_e[e]
+        
+        valid_targets = []
+        valid_probs = []
+        
+        # Dynamically mask out the current vertex to prevent self-loops
+        for i, v in enumerate(Ve):
+            if v != current_v:
+                valid_targets.append(v)
+                valid_probs.append(base_probs[i])
+                
+        s = sum(valid_probs)
+        if s <= 0:
+            # Failsafe: if all remaining nodes have 0 weight, distribute uniformly
+            if not valid_targets:
+                # Extreme fallback: should never trigger given the >=2 vertices precheck
+                return current_v 
+            n_valid = len(valid_targets)
+            valid_probs = [1.0 / n_valid] * n_valid
+        else:
+            # Renormalize the probabilities over the remaining valid targets
+            valid_probs = [p / s for p in valid_probs]
+            
+        return int(rng.choice(valid_targets, p=valid_probs))
+
+    # -------- Simulate N walks from each start vertex --------
+    from collections import defaultdict
+    paths_by_start = defaultdict(list)
+    edge_paths_by_start = defaultdict(list)
+
+    total_walks = V * N
+    pbar = _tqdm(total=total_walks, desc=desc, unit="walk")
+
+    for v0 in range(V):
+        for _ in range(N):
+            path = [v0]
+            edge_path = [None]
+
+            current_vertex = v0
+            current_edge = None
+            keep_edge = False  # ensures we choose an edge on the first step
+
+            for _step in range(K):
+                # (1) Choose an edge if we just restarted or we don't have one yet
+                if not keep_edge or current_edge is None:
+                    current_edge = draw_edge_given_vertex(current_vertex)
+                    if current_edge is None:
+                        raise RuntimeError(
+                            f"[Draw error] draw_edge_given_vertex({current_vertex}) returned None. "
+                            "This indicates a logic error in the prechecks."
+                        )
+
+                    if len(vertices_in_edge[current_edge]) < 2:
+                        raise RuntimeError(
+                            f"[Draw error] Drawn edge {current_edge} has < 2 vertices. "
+                            "This should have been caught by prechecks."
+                        )
+
+                # (2) Move to a vertex inside the chosen edge (NON-LAZY)
+                w = draw_vertex_given_edge_non_lazy(current_edge, current_vertex)
+                current_vertex = w
+
+                # Record this step
+                path.append(current_vertex)
+                edge_path.append(current_edge)
+
+                # (3) Decide whether to keep the same edge (non-Markovian “stickiness”)
+                s_size = len(vertices_in_edge[current_edge])  # |e|
+                p_keep = (s_size - 2) / s_size
+                p_keep = max(0.0, min(1.0, p_keep))  # clamp for numerical safety
+                keep_edge = (rng.random() < p_keep)
+
+                if not keep_edge:
+                    # We will re-draw a new edge at the next step
+                    current_edge = None
+
+            paths_by_start[v0].append(path)
+            edge_paths_by_start[v0].append(edge_path)
+            
             if pbar is not None:
                 pbar.update(1)
 
@@ -809,3 +983,319 @@ def check_row_stochastic_3d(P, tol=1e-12, allow_zero_rows=True, clip_tiny_negati
         "shape": P.shape,
     }
     return ok, info
+
+
+import numpy as np
+from itertools import combinations
+from scipy import sparse as sp
+from itertools import combinations
+from tqdm import tqdm  # <-- IMPORT TQDM
+
+def fast_clique_expansion_sparse(W_raw, R_raw):
+    W_sparse = sp.csc_matrix(W_raw)
+    V, E = W_sparse.shape
+    
+    new_W_row, new_W_col, new_W_data = [], [], []
+    new_R_row, new_R_col, new_R_data = [], [], []
+    
+    new_edge_idx = 0
+    
+    # WRAP RANGE(E) WITH TQDM
+    for e in tqdm(range(E), desc="Shattering Hyperedges into Cliques"):
+        nodes_in_e = W_sparse.indices[W_sparse.indptr[e]:W_sparse.indptr[e+1]]
+        
+        if len(nodes_in_e) < 2:
+            continue
+        elif len(nodes_in_e) == 2:
+            pairs = [tuple(nodes_in_e)]
+        else:
+            pairs = combinations(nodes_in_e, 2)
+            
+        for u, v in pairs:
+            new_W_row.extend([u, v])
+            new_W_col.extend([new_edge_idx, new_edge_idx])
+            new_W_data.extend([W_raw[u, e], W_raw[v, e]]) 
+            
+            new_R_row.extend([new_edge_idx, new_edge_idx])
+            new_R_col.extend([u, v])
+            new_R_data.extend([R_raw[e, u], R_raw[e, v]])
+            
+            new_edge_idx += 1
+            
+    print("\nCompiling sparse matrices...")
+    W_clique_sparse = sp.csr_matrix((new_W_data, (new_W_row, new_W_col)), shape=(V, new_edge_idx))
+    R_clique_sparse = sp.csr_matrix((new_R_data, (new_R_row, new_R_col)), shape=(new_edge_idx, V))
+    
+    print(f"Original Hyperedges: {E} | Explicit Dyadic Pipes: {new_edge_idx}")
+    
+    return W_clique_sparse, R_clique_sparse
+
+def convert_to_clique_expansion_matrices(W_raw, R_raw):
+    """
+    Explicitly destroys multi-body interactions by decomposing every hyperedge 
+    of size > 2 into a set of independent pairwise links (hyperedges of size 2).
+    
+    Returns new W and R matrices that map strictly to a dyadic topology, 
+    ready to be fed into the exact same broadcast algorithm.
+    """
+    V, E = W_raw.shape
+    
+    new_W_cols = []
+    new_R_rows = []
+    
+    for e in range(E):
+        # Find all nodes participating in this hyperedge
+        # (Assuming non-zero weight indicates membership)
+        nodes_in_e = np.where(W_raw[:, e] > 0)[0]
+        
+        # Ignore isolated nodes (size < 2 cannot transmit)
+        if len(nodes_in_e) < 2:
+            continue
+            
+        # If it's already a pair, keep it exactly as is
+        elif len(nodes_in_e) == 2:
+            u, v = nodes_in_e
+            
+            col_W = np.zeros(V)
+            col_W[u] = W_raw[u, e]
+            col_W[v] = W_raw[v, e]
+            new_W_cols.append(col_W)
+            
+            row_R = np.zeros(V)
+            row_R[u] = R_raw[e, u]
+            row_R[v] = R_raw[e, v]
+            new_R_rows.append(row_R)
+            
+        # THE DESTRUCTION OF HIGHER-ORDER PHYSICS:
+        # If size > 2, rip it apart into independent pairwise dyads
+        else:
+            for u, v in combinations(nodes_in_e, 2):
+                col_W = np.zeros(V)
+                # Assign the original structural weight to the dyad
+                col_W[u] = W_raw[u, e]
+                col_W[v] = W_raw[v, e]
+                new_W_cols.append(col_W)
+                
+                row_R = np.zeros(V)
+                row_R[u] = R_raw[e, u]
+                row_R[v] = R_raw[e, v]
+                new_R_rows.append(row_R)
+                
+    # Stack into the new, expanded incidence matrices
+    W_clique = np.column_stack(new_W_cols) if new_W_cols else np.zeros((V, 0))
+    R_clique = np.vstack(new_R_rows) if new_R_rows else np.zeros((0, V))
+    
+    print(f"Original Hyperedges: {E} | New Pairwise Edges: {W_clique.shape[1]}")
+    
+    return W_clique, R_clique
+
+
+def simulate_nonlinear_simultaneous_broadcast(W_raw, R_raw, K, alpha=2.0):
+    V, E = W_raw.shape
+    
+    # (Normalization steps remain exactly the same...)
+    W_sums = np.array(W_raw.sum(axis=1)).flatten()
+    W_sums[W_sums == 0] = 1.0 
+    W_norm = sp.diags(1.0 / W_sums) @ W_raw 
+    
+    R_sums = np.array(R_raw.sum(axis=1)).flatten()
+    R_sums[R_sums == 0] = 1.0
+    R_norm = sp.diags(1.0 / R_sums) @ R_raw
+
+    X = np.eye(V, dtype=float)
+    P_steps = np.zeros((K, V, V), dtype=float)
+
+    # WRAP RANGE(K) WITH TQDM
+    for step in tqdm(range(K), desc=f"Broadcasting (alpha={alpha})"):
+        Y = X @ W_norm
+        Y_nonlinear = np.power(Y, alpha)
+        X_next = Y_nonlinear @ R_norm
+        
+        X_sums = X_next.sum(axis=1, keepdims=True)
+        X_sums[X_sums == 0] = 1.0
+        X = X_next / X_sums
+        
+        P_steps[step, :, :] = X
+
+    return P_steps
+
+import torch
+import numpy as np
+from tqdm import tqdm
+import numpy as np
+from tqdm import tqdm
+import scipy.sparse as sp
+
+def simulate_nonlinear_simultaneous_broadcast_gpu(W_raw, R_raw, K, alpha):
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    V = W_raw.shape[0]
+
+    def prepare_matrix_robust(mat):
+        # 1. Calculate row sums
+        # Works for both scipy.sparse and numpy.ndarray
+        if sp.issparse(mat):
+            row_sums = np.array(mat.sum(axis=1)).flatten()
+        else:
+            row_sums = mat.sum(axis=1)
+        
+        # 2. Normalize
+        with np.errstate(divide='ignore', invalid='ignore'):
+            # This creates a NEW object, it does NOT modify the original 'mat'
+            mat_norm = sp.diags(1.0 / row_sums) @ mat
+            
+        # 3. Handle conversion to dense numpy array safely
+        if sp.issparse(mat_norm):
+            mat_dense = mat_norm.toarray()
+        else:
+            mat_dense = mat_norm
+            
+        return torch.from_numpy(mat_dense).to(torch.float32).to(device)
+
+    print(f"Transferring matrices to Mac GPU ({device})...")
+    W_norm = prepare_matrix_robust(W_raw)
+    R_norm = prepare_matrix_robust(R_raw)
+
+    # Initialize State
+    X = torch.eye(V, device=device, dtype=torch.float32)
+    
+    # Storage logic
+    store_all = V <= 5000
+    if store_all:
+        P_steps = torch.zeros((K, V, V), device=device, dtype=torch.float32)
+
+    for step in tqdm(range(K), desc=f"Broadcasting (alpha={alpha})", leave=False):
+        Y = torch.mm(X, W_norm)
+        Y = torch.pow(Y, alpha)
+        X_next = torch.mm(Y, R_norm)
+        
+        # Row Normalization
+        X_sums = X_next.sum(dim=1, keepdim=True)
+        X = X_next / X_sums 
+        
+        if store_all:
+            P_steps[step] = X
+
+    final_result = P_steps.cpu().numpy() if store_all else X.cpu().numpy()
+    return final_result
+
+def simulate_nonlinear_simultaneous_broadcast_extreme(W_raw, R_raw, K, alpha, batch_size=1024):
+    """
+    Maximized for Mac GPU (MPS) for the FULL V x V case.
+    Uses row-batching to manage memory bandwidth and in-place math.
+    """
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    V = W_raw.shape[0]
+
+    def prepare_matrix(mat):
+        if sp.issparse(mat):
+            row_sums = np.array(mat.sum(axis=1)).flatten()
+            mat_norm = sp.diags(1.0 / row_sums) @ mat
+            mat_dense = mat_norm.toarray()
+            
+        else:
+            row_sums = mat.sum(axis=1)
+            mat_dense = mat / row_sums[:, np.newaxis]
+                
+        # Ship directly to Mac GPU (NaNs and Infs will be preserved in PyTorch)
+        return torch.from_numpy(mat_dense).to(torch.float32).to(device)
+
+    # 1. Pre-densify weights (one-time cost)
+    print(f"Moving Weights to GPU...")
+    W_norm = prepare_matrix(W_raw)
+    R_norm = prepare_matrix(R_raw)
+
+    # 2. Final Output Allocation (on CPU to save GPU VRAM)
+    # Storing (K, V, V) is almost always a bad idea for large V.
+    # We will only return the final state unless V is small.
+    store_all = V <= 4000 
+    if store_all:
+        # Note: We allocate this on the CPU to keep GPU memory free for the 'mm' operations
+        P_steps = np.zeros((K, V, V), dtype=np.float32)
+    
+    # 3. Current state X (Full Identity)
+    # We process X in batches to avoid allocating one massive V x V block if possible,
+    # but since you want the full result, we'll maintain the current state in memory.
+    X = torch.eye(V, device=device, dtype=torch.float32)
+
+    # 4. Iterative Loop
+    for step in tqdm(range(K), desc=f"Extreme Broadcast (α={alpha})"):
+        
+        # We process in batches of rows to stay within the L3 cache/Memory bandwidth limits
+        for i in range(0, V, batch_size):
+            end = min(i + batch_size, V)
+            
+            # Step A: Linear Move (X[batch] @ W)
+            # We use torch.mm on the slice
+            Y_batch = torch.mm(X[i:end], W_norm)
+            
+            # Step B: In-place Non-linearity
+            Y_batch.pow_(alpha)
+            
+            # Step C: Back-step (Y @ R)
+            X_batch_next = torch.mm(Y_batch, R_norm)
+            
+            # Step D: In-place Row Normalization
+            row_sums = X_batch_next.sum(dim=1, keepdim=True)
+            row_sums.clamp_min_(1e-12) # Faster than the if-sum-is-zero check
+            X_batch_next.div_(row_sums)
+            
+            # Update the main X matrix
+            X[i:end] = X_batch_next
+            
+        if store_all:
+            P_steps[step] = X.cpu().numpy()
+
+    final_output = P_steps if store_all else X.cpu().numpy()
+
+    # CRITICAL CLEANUP:
+    # Explicitly delete the GPU-resident tensors
+    del W_norm
+    del R_norm
+    del X
+    
+    # Force the Mac GPU to release the memory back to the system
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    
+    return final_output
+
+def simulate_nonlinear_pairwise_broadcast(W_raw, R_raw, K, alpha=2.0):
+    """
+    Executes a deterministic non-linear broadcast on a projected PAIRWISE graph (Clique Expansion).
+    This serves as the mathematical baseline to prove hypergraph irreducibility.
+    """
+    V, E = W_raw.shape
+    
+    # 1. Normalize Incidence Matrices
+    W_sums = W_raw.sum(axis=1, keepdims=True)
+    W_sums[W_sums == 0] = 1.0 
+    W_norm = W_raw / W_sums
+    
+    R_sums = R_raw.sum(axis=1, keepdims=True)
+    R_sums[R_sums == 0] = 1.0
+    R_norm = R_raw / R_sums
+
+    # 2. COLLAPSE THE HYPERGRAPH INTO A PAIRWISE CLIQUE GRAPH
+    # This matrix multiplication permanently deletes the hyperedge structure.
+    P_pairwise = W_norm @ R_norm  # Shape: (|V|, |V|)
+
+    # 3. Initialize the State Matrix
+    X = np.eye(V, dtype=float)
+    P_steps = np.zeros((K, V, V), dtype=float)
+
+    # 4. Execute the Pairwise Broadcast
+    for step in range(K):
+        # Step A: Mass flows directly from node to node via pairwise links
+        Y_target = X @ P_pairwise
+        
+        # Step B: Apply non-linearity at the TARGET NODE
+        X_next_nonlinear = np.power(Y_target, alpha)
+        
+        # Step C: Enforce Conservation of Mass
+        X_sums = X_next_nonlinear.sum(axis=1, keepdims=True)
+        X_sums[X_sums == 0] = 1.0
+        X = X_next_nonlinear / X_sums
+        
+        P_steps[step, :, :] = X
+
+    return P_steps

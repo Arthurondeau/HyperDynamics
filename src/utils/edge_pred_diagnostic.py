@@ -1,14 +1,24 @@
 import pandas as pd
+import numpy as np
 from src.utils.NMC_utils import (simulate_random_walks_hyperwalk, simulate_random_walks_EDVW_hypergraph, step_distributions_from_paths,score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow,check_row_stochastic_3d)
 import os
 import networkx as nx
 from src.utils.hypergraph_utils import create_hypergraph
 import xgi
-from pathlib import Path
-import matplotlib.patches as patches
 from itertools import permutations
 from scipy.stats import linregress, skew, kurtosis
 import scipy.stats as stats
+import csv
+from scipy import stats
+from collections import defaultdict
+from statsmodels.stats.proportion import proportion_confint, proportions_ztest
+from statsmodels.stats.power import TTestIndPower
+from tqdm import tqdm
+from pathlib import Path
+from scipy.interpolate import griddata
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from scipy.interpolate import Rbf, CloughTocher2DInterpolator, NearestNDInterpolator
+
 def edge_participation_diversity_diagnostic(
     res,
     Eo,
@@ -11618,7 +11628,192 @@ import matplotlib.pyplot as plt
 import os
 import numpy as np
 
-def plot_phase_diagram(dataset_names, save_path=None):
+def plot_phase_diagram(
+    dataset_names, 
+    models_compared, 
+    path_results_template, 
+    path_mt_template, 
+    path_density_template, 
+    save_dir=None,
+    win_rate_col="Win_Rate",
+    gap_mean_col="Gap_Mean",
+    density_col="density_overall"
+):
+    """
+    Generates Phase Diagrams using RBF Interpolation (Supersmooth).
+    
+    Fixes 'Matrix is singular' by:
+    1. Averaging duplicates (same MT/Density coordinates).
+    2. Adding tiny jitter if necessary.
+    """
+
+    all_records = []
+    print(f"Aggregating Phase Diagram data for {len(dataset_names)} datasets...")
+
+    # --- 1. DATA COLLECTION ---
+    for dataset_name in tqdm(dataset_names, desc="Processing Datasets"):
+        path_results = path_results_template.format(dataset=dataset_name)
+        if not os.path.exists(path_results): continue
+            
+        try:
+            df_res = pd.read_csv(path_results)
+            if 'Comparison' in df_res.columns:
+                df_res = df_res[df_res['Comparison'] == models_compared]
+            if df_res.empty: continue
+
+            for _, row in df_res.iterrows():
+                split_idx = int(row['Split_Index'])
+                num_folds = int(row['Num_Folds'])
+                val_win_rate = row.get(win_rate_col, np.nan)
+                val_gap_mean = row.get(gap_mean_col, np.nan)
+
+                fold_mts = []
+                fold_densities = []
+                
+                for fold in range(num_folds):
+                    p_mt = path_mt_template.format(dataset=dataset_name, trial=fold)
+                    p_density = path_density_template.format(dataset=dataset_name, trial=fold, split=split_idx)
+                    
+                    if os.path.exists(p_density):
+                        try:
+                            d_metrics = pd.read_csv(p_density)
+                            if density_col in d_metrics.columns:
+                                v = d_metrics[density_col].iloc[0]
+                                if pd.notna(v): fold_densities.append(v)
+                        except: pass
+                    
+                    if os.path.exists(p_mt):
+                        try:
+                            mt_data = pd.read_csv(p_mt)
+                            target_mt = np.nan
+                            if 'split_idx' in mt_data.columns and 'tmix_clique' in mt_data.columns:
+                                m = mt_data[mt_data['split_idx'] == split_idx]
+                                if not m.empty: target_mt = m['tmix_clique'].values[0]
+                            elif 'tmix_clique' in mt_data.columns:
+                                if split_idx < len(mt_data): target_mt = mt_data.iloc[split_idx]['tmix_clique']
+                            else:
+                                mt_data = pd.read_csv(p_mt, header=None)
+                                if split_idx < len(mt_data): target_mt = mt_data.iloc[split_idx, 0]
+                            if pd.notna(target_mt): fold_mts.append(target_mt)
+                        except: pass
+
+                if len(fold_mts) > 0 and len(fold_densities) > 0:
+                    all_records.append({
+                        'Dataset': dataset_name,
+                        'Split_Index': split_idx,
+                        'Mean_MixingTime': np.mean(fold_mts),
+                        'Mean_Density': np.mean(fold_densities),
+                        'Win_Rate': val_win_rate,
+                        'Gap_Mean': val_gap_mean
+                    })
+        except Exception as e:
+            print(f"Error processing {dataset_name}: {e}")
+
+    if not all_records:
+        print("Error: No valid data points found.")
+        return
+
+    master_df = pd.DataFrame(all_records)
+    master_df = master_df.dropna(subset=['Mean_MixingTime', 'Mean_Density'])
+    print(f"Total raw points: {len(master_df)}")
+
+    if save_dir and not os.path.exists(save_dir): os.makedirs(save_dir)
+
+    # --- 2. SMOOTH PLOTTING HELPER ---
+    def generate_single_plot(z_col, title_suffix, fname_suffix, base_cmap='coolwarm'):
+        # 1. Filter Data
+        clean_df = master_df.dropna(subset=[z_col])
+        if clean_df.empty: return
+
+        # 2. CRITICAL: Handle Duplicates (The cause of Singular Matrix)
+        # If two points have the exact same MixingTime and Density, RBF crashes.
+        # We group by coordinates and take the mean of the Z-value.
+        clean_df = clean_df.groupby(['Mean_MixingTime', 'Mean_Density'], as_index=False)[z_col].mean()
+        
+        x = clean_df['Mean_MixingTime'].values
+        y = clean_df['Mean_Density'].values
+        z = clean_df[z_col].values
+
+        # 3. Create Grid
+        # Expand slightly beyond min/max to ensure points on edge are shown
+        x_range = x.max() - x.min()
+        y_range = y.max() - y.min()
+        buffer_x = x_range * 0.05
+        buffer_y = y_range * 0.05
+        
+        xi = np.linspace(x.min() - buffer_x, x.max() + buffer_x, 300)
+        yi = np.linspace(y.min() - buffer_y, y.max() + buffer_y, 300)
+        Xi, Yi = np.meshgrid(xi, yi)
+
+        # 4. Interpolation (Try RBF, fallback to Cubic)
+        try:
+            # 'linear' RBF: f(r) = r. Good general purpose, no epsilon tuning needed usually.
+            rbf = Rbf(x, y, z, function='linear')
+            Zi = rbf(Xi, Yi)
+        except Exception as e:
+            print(f"RBF failed ({e}). Attempting Cubic Interpolation...")
+            try:
+                # CloughTocher is piecewise cubic, very smooth, robust to singularity
+                interp = CloughTocher2DInterpolator(list(zip(x, y)), z)
+                Zi = interp(Xi, Yi)
+                
+                # Fill NaNs (outside convex hull) with Nearest Neighbor to avoid white corners
+                # Only if using Cubic/LinearND
+                if np.isnan(Zi).any():
+                    nearest = NearestNDInterpolator(list(zip(x, y)), z)
+                    Zi_near = nearest(Xi, Yi)
+                    Zi[np.isnan(Zi)] = Zi_near[np.isnan(Zi)]
+                    
+            except Exception as e2:
+                print(f"All interpolation methods failed: {e2}")
+                return
+
+        plt.figure(figsize=(10, 7))
+
+        # --- A. Win Rate Logic ---
+        if z_col == 'Win_Rate':
+            # Clip to valid range
+            Zi = np.clip(Zi, 0.0, 1.0)
+            
+            levels = [0.0, 0.5, 0.6, 0.7, 1.0]
+            colors = ['#4575b4', '#ffffbf', '#fdae61', '#d73027']
+            cmap_custom = ListedColormap(colors)
+            norm = BoundaryNorm(levels, ncolors=cmap_custom.N, clip=True)
+            
+            cf = plt.contourf(Xi, Yi, Zi, levels=levels, cmap=cmap_custom, norm=norm, alpha=0.9)
+            
+            cbar = plt.colorbar(cf, ticks=[0.25, 0.55, 0.65, 0.85])
+            cbar.ax.set_yticklabels(['< 0.5', '0.5 - 0.6', '0.6 - 0.7', '> 0.7'])
+            cbar.set_label("Win Rate Regions", fontsize=12)
+
+        # --- B. Gap Mean Logic ---
+        else:
+            levels = np.linspace(z.min(), z.max(), 200)
+            cf = plt.contourf(Xi, Yi, Zi, levels=levels, cmap=base_cmap, extend='both', alpha=0.9)
+            cbar = plt.colorbar(cf)
+            cbar.set_label(z_col, fontsize=12)
+
+        # Overlay Points
+        plt.scatter(x, y, c='black', s=25, alpha=0.5, linewidth=0.5, edgecolors='white', label='Data Points')
+
+        plt.title(f"{models_compared}\n{title_suffix}", fontsize=14)
+        plt.xlabel("Mean Mixing Time", fontsize=12)
+        plt.ylabel("Mean Density", fontsize=12)
+        plt.grid(True, linestyle=':', alpha=0.3)
+
+        if save_dir:
+            safe_name = models_compared.replace(" ", "_").replace("/", "-")
+            fname = os.path.join(save_dir, f"phase_diagram_{safe_name}_{fname_suffix}_smooth.png")
+            plt.savefig(fname, dpi=300, bbox_inches='tight')
+            print(f"Saved: {fname}")
+        
+        plt.show()
+
+    # --- 3. EXECUTE ---
+    generate_single_plot('Win_Rate', "Win Rate Regions (Smooth)", "win_rate_regions")
+    generate_single_plot('Gap_Mean', "Gap Mean Landscape (Smooth)", "gap_mean_smooth", base_cmap='coolwarm')
+
+def plot_phase_diagram_old(dataset_names, path_mt, path_gaps, path_density_template, save_path=None):
     """
     Generates a Continuous Phase Diagram using Contour interpolation.
     Scales colors from Data-Min (Blue) to Data-Max (Red) for maximum contrast.
@@ -11832,3 +12027,1247 @@ def plot_gap_analysis(dataset_names, base_root):
     plt.legend(title="Dataset Size")
     plt.grid(True, linestyle='--', alpha=0.5)
     plt.show()
+
+
+
+def plot_gap_vs_mt_per_kmax(dataset_names, base_root):
+    """
+    Plots the Hyperwalk_vs_Clique gap against Mixing Time for each dataset,
+    labeled by the Kmax parameter extracted from the dataset name.
+    """
+    # Store data here to sort by Kmax before plotting
+    plot_data = []
+
+    print("Loading and processing data...")
+    
+    for dataset in tqdm(dataset_names, desc="Processing"):
+        try:
+            # --- 1. Extract Kmax from dataset name ---
+            match = re.search(r"Kmax[_\-]?(\d+)", dataset, re.IGNORECASE)
+            if not match:
+                print(f"Skipping {dataset}: Could not find Kmax in name.")
+                continue
+            kmax_val = int(match.group(1))
+
+            # --- 2. Define Paths ---
+            # Path to the specific dataset's gap results
+            path_gaps = os.path.join(base_root, f"results/TASK_2_Diagnostic/{dataset}/no_hubs_removed/deterministic_beaming/{dataset}_mean_gaps.csv")
+            
+            # Path to the reference Mixing Time file (using the reference path from your snippet)
+            path_mt = os.path.join(base_root, f"experiments/MC_convergence/synthetic_heterogeneous_watts_strogatz_hypergraph_config41_Kmax60/trial_000/tmix_scaling_trial_0.csv")
+
+            # --- 3. Load & Merge Data ---
+            if not os.path.exists(path_gaps) or not os.path.exists(path_mt):
+                print(f"Skipping {dataset}: Required files not found.")
+                continue
+
+            # Load Gaps
+            df = pd.read_csv(path_gaps)
+            df['split_idx'] = df['split'].astype(int)
+
+            # Load Mixing Time
+            mt_data = pd.read_csv(path_mt)
+            print('mt_data',mt_data)
+            if 'tmix_clique' in mt_data.columns:
+                mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})[['split_idx', 'MixingTime']]
+            else:
+                mt_data = pd.read_csv(path_mt, header=None, names=['MixingTime'])
+                mt_data['split_idx'] = mt_data.index
+            
+            # Merge
+            df = pd.merge(df, mt_data, on='split_idx')
+
+            # --- 4. Process Curve Data ---
+            # Sort by mixing time for a clean line plot
+            df_sorted = df.sort_values(by='MixingTime')
+            
+            # Smooth data: Average gap for identical mixing times (handles duplicates)
+            df_mean = df_sorted.groupby('MixingTime')['Hyperwalk_vs_Clique'].mean().reset_index()
+
+            # Store the processed dataframe and the kmax label
+            plot_data.append({
+                'kmax': kmax_val,
+                'data': df_mean
+            })
+
+        except Exception as e:
+            print(f"Error processing {dataset}: {e}")
+
+    print('plot_data',plot_data)
+    # --- 5. Plotting ---
+    if not plot_data:
+        print("No valid data found to plot.")
+        return
+
+    # Sort the data by Kmax so the legend is in order (e.g., 5, 10, 20...)
+    plot_data.sort(key=lambda x: x['kmax'])
+
+    plt.figure(figsize=(12, 8))
+    
+    # Iterate through the sorted data and plot
+    for item in plot_data:
+        kmax = item['kmax']
+        df = item['data']
+        
+        plt.plot(
+            df['MixingTime'], 
+            df['Hyperwalk_vs_Clique'], 
+            label=f'Kmax {kmax}', 
+            linewidth=2,
+            alpha=0.8
+        )
+
+    # --- 6. Formatting ---
+    plt.axhline(0, color='black', linewidth=1, linestyle='-') # Zero line for reference
+    plt.axhline(0.10, color='red', linestyle=':', label='10% Threshold') # Reference line for your 10% interest
+    
+    plt.xlabel("Mixing Time (Reference)", fontsize=12)
+    plt.ylabel("Gap (Hyperwalk vs Clique)", fontsize=12)
+    plt.title("Performance Gap vs Mixing Time across Kmax", fontsize=14)
+    plt.legend(title="Dataset Parameter", fontsize=10)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    
+    plt.tight_layout()
+    plt.show()
+
+
+
+def plot_gap_vs_mt_per_dataset(dataset_names, data_base_root, mt_base_root):
+    """
+    Plots the 'WR_CI_Low' (Win Rate Confidence Interval Low) for the 
+    'Hyperwalk vs Clique' comparison against Mixing Time for each dataset.
+    """
+    # Store data here to sort by label/kmax before plotting
+    plot_data = []
+
+    print("Loading and processing data...")
+    
+    # Use tqdm for a progress bar if available
+    iterator = tqdm(dataset_names, desc="Processing") if 'tqdm' in globals() else dataset_names
+    
+    for dataset in iterator:
+        # --- 1. Define Paths ---
+        # Path to the specific dataset's model comparison results
+        # Assuming the structure is: base_root/results/TASK_2_Diagnostic/{dataset}/model_comparison.csv
+        path_comparison = os.path.join(data_base_root, f"{dataset}/model_comparison.csv")
+        
+        # Path to the reference Mixing Time file
+        # Assuming the structure is: base_root/experiments/MC_convergence/{dataset}/trial_000/tmix_scaling_trial_0.csv
+        path_mt = os.path.join(mt_base_root, f"{dataset}/trial_000/tmix_scaling_trial_0.csv")
+
+        # --- 2. Validation ---
+        if not os.path.exists(path_comparison):
+            print(f"Skipping {dataset}: Comparison file not found at {path_comparison}")
+            continue
+        if not os.path.exists(path_mt):
+            print(f"Skipping {dataset}: Mixing Time file not found at {path_mt}")
+            continue
+
+        try:
+            # --- 3. Load & Filter Comparison Data ---
+            df_comp = pd.read_csv(path_comparison)
+            
+            # Filter for the specific comparison of interest
+            mask = df_comp['Comparison'] == "Hyperwalk vs Clique"
+            df_filtered = df_comp[mask].copy()
+            
+            if df_filtered.empty:
+                print(f"Warning: No 'Hyperwalk vs Clique' comparisons found in {dataset}")
+                continue
+                
+            # Keep only relevant columns to avoid merge conflicts
+            # We need Split_Index for merging and WR_CI_Low for plotting
+            df_filtered = df_filtered[['Split_Index', 'WR_CI_Low']]
+
+            # --- 4. Load Mixing Time Data ---
+            # Handling different formats of mixing time files as per original code
+            try:
+                mt_data = pd.read_csv(path_mt)
+                
+                # Check if it has a header or not
+                if 'tmix_clique' in mt_data.columns:
+                    # Case 1: Header exists with 'tmix_clique'
+                    mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})
+                    # Assume index corresponds to Split_Index unless a column exists
+                    if 'split' in mt_data.columns:
+                         mt_data['Split_Index'] = mt_data['split'].astype(int)
+                    else:
+                         mt_data['Split_Index'] = mt_data.index
+                    mt_data = mt_data[['Split_Index', 'MixingTime']]
+                    
+                elif 'MixingTime' in mt_data.columns:
+                     # Case 2: Header exists with 'MixingTime'
+                    if 'Split_Index' not in mt_data.columns:
+                         mt_data['Split_Index'] = mt_data.index
+                    mt_data = mt_data[['Split_Index', 'MixingTime']]
+                    
+                else:
+                    # Case 3: No header, assume first column is MixingTime
+                    # Reload with header=None to be safe
+                    mt_data = pd.read_csv(path_mt, header=None)
+                    mt_data.columns = ['MixingTime']
+                    mt_data['Split_Index'] = mt_data.index
+            except Exception as e:
+                print(f"Error reading mixing time for {dataset}: {e}")
+                continue
+            
+            # --- 5. Merge Data ---
+            # Inner join on Split_Index to match the correct fold/split
+            df_merged = pd.merge(df_filtered, mt_data, on='Split_Index', how='inner')
+
+            if df_merged.empty:
+                print(f"Warning: No matching splits found between comparison and mixing time for {dataset}")
+                continue
+
+            # --- 6. Process Curve Data ---
+            # Sort by mixing time for a clean line plot
+            df_sorted = df_merged.sort_values(by='MixingTime')
+            
+            # Smooth data: Average WR_CI_Low for identical mixing times (handles duplicates/multi-folds)
+            df_mean = df_sorted.groupby('MixingTime')['WR_CI_Low'].mean().reset_index()
+
+            # Store the processed dataframe
+            plot_data.append({
+                'label': dataset,
+                'data': df_mean
+            })
+            
+        except Exception as e:
+            print(f"Error processing {dataset}: {e}")
+            continue
+
+    # --- 7. Plotting ---
+    if not plot_data:
+        print("No valid data found to plot.")
+        return
+
+    # Sort the data by label (dataset name) for consistent legend
+    # If dataset names contain numbers (e.g. kmax=5), you might want a natural sort here
+    plot_data.sort(key=lambda x: x['label'])
+
+    plt.figure(figsize=(12, 8))
+    sns.set_theme(style="whitegrid") # Optional: cleaner look
+    
+    # Iterate through the sorted data and plot
+    for item in plot_data:
+        label = item['label']
+        df = item['data']
+        
+        plt.plot(
+            df['MixingTime'], 
+            df['WR_CI_Low'], 
+            label=label, 
+            linewidth=2,
+            alpha=0.8,
+            marker='o',    # Added markers to see data points clearly
+            markersize=4
+        )
+
+    # --- 8. Formatting ---
+    plt.axhline(0, color='black', linewidth=1, linestyle='-') 
+    # Reference line for 50% Win Rate (Indistinguishable performance usually implies WR ~ 0.5 depending on metric definition)
+    # If WR_CI_Low is the lower bound of win rate > 0.5 means significant win.
+    plt.axhline(0.5, color='red', linestyle=':', label='50% Win Rate Threshold') 
+    
+    plt.xlabel("Mixing Time (Log Scale recommended if wide range)", fontsize=12)
+    plt.ylabel("Win Rate (Lower CI) - Hyperwalk vs Clique", fontsize=12)
+    plt.title("Lower Bound of Hyperwalk Win Rate vs Mixing Time", fontsize=14)
+    plt.legend(title="Dataset", bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.grid(True, linestyle='--', alpha=0.5)
+    
+    # Optional: Log scale for X axis if mixing times vary by orders of magnitude
+    # plt.xscale('log') 
+    
+    plt.tight_layout()
+    plt.show()
+
+def plot_gap_vs_mt_per_dataset_old(dataset_names, base_root):
+    """
+    Plots the Hyperwalk_vs_Clique gap against Mixing Time for each dataset,
+    labeled by their name.
+    """
+    # Store data here to sort by Kmax before plotting
+    plot_data = []
+
+    print("Loading and processing data...")
+    
+    for dataset in tqdm(dataset_names, desc="Processing"):
+
+        # --- 1. Define Paths ---
+        # Path to the specific dataset's gap results
+        path_gaps = os.path.join(base_root, f"results/TASK_2_Diagnostic/{dataset}/no_hubs_removed/deterministic_beaming/{dataset}_mean_gaps.csv")
+        
+        # Path to the reference Mixing Time file (using the reference path from your snippet)
+        path_mt = os.path.join(base_root, f"experiments/MC_convergence/{dataset}/trial_000/tmix_scaling_trial_0.csv")
+
+        # --- 3. Load & Merge Data ---
+        if not os.path.exists(path_gaps) or not os.path.exists(path_mt):
+            print(f"Skipping {dataset}: Required files not found.")
+            continue
+
+        # Load Gaps
+        df = pd.read_csv(path_gaps)
+        df['split_idx'] = df['split'].astype(int)
+
+        # Load Mixing Time
+        mt_data = pd.read_csv(path_mt)
+        if 'tmix_clique' in mt_data.columns:
+            mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})[['split_idx', 'MixingTime']]
+        else:
+            mt_data = pd.read_csv(path_mt, header=None, names=['MixingTime'])
+            mt_data['split_idx'] = mt_data.index
+        
+        # Merge
+        df = pd.merge(df, mt_data, on='split_idx')
+
+        # --- 4. Process Curve Data ---
+        # Sort by mixing time for a clean line plot
+        df_sorted = df.sort_values(by='MixingTime')
+        
+        # Smooth data: Average gap for identical mixing times (handles duplicates)
+        df_mean = df_sorted.groupby('MixingTime')['Hyperwalk_vs_Clique'].mean().reset_index()
+
+        # Store the processed dataframe and the kmax label
+        plot_data.append({
+            'label': dataset,
+            'data': df_mean
+        })
+        print('data',df_mean)
+
+    # --- 5. Plotting ---
+    if not plot_data:
+        print("No valid data found to plot.")
+        return
+
+    # Sort the data by Kmax so the legend is in order (e.g., 5, 10, 20...)
+    plot_data.sort(key=lambda x: x['label'])
+
+    plt.figure(figsize=(12, 8))
+    
+    # Iterate through the sorted data and plot
+    for item in plot_data:
+        label = item['label']
+        df = item['data']
+        
+        plt.plot(
+            df['MixingTime'], 
+            df['Hyperwalk_vs_Clique'], 
+            label=f'label {label}', 
+            linewidth=2,
+            alpha=0.8
+        )
+
+    # --- 6. Formatting ---
+    plt.axhline(0, color='black', linewidth=1, linestyle='-') # Zero line for reference
+    plt.axhline(0.10, color='red', linestyle=':', label='10% Threshold') # Reference line for your 10% interest
+    
+    plt.xlabel("Mixing Time (Reference)", fontsize=12)
+    plt.ylabel("Gap (Hyperwalk vs Clique)", fontsize=12)
+    plt.title("Performance Gap vs Mixing Time across Kmax", fontsize=14)
+    plt.legend(title="Dataset Parameter", fontsize=10)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    
+    plt.tight_layout()
+    plt.show()
+
+
+
+
+
+# =========================================
+# 1. STATISTICAL ENGINE (The Validator)
+# =========================================
+class StatisticalValidator:
+    """
+    Handles robust CI generation and Statistical Diagnostics (Size/Power)
+    for the Pooled (Low-K) method.
+    """
+    def __init__(self, seed: int = 42):
+        self.rng = np.random.default_rng(seed)
+
+    def _get_wilson_ci(self, array_a, array_b, alpha=0.05):
+        """Standard Wilson Interval for Win Rate (A > B)"""
+        # Ensure numpy arrays
+        a = np.asarray(array_a)
+        b = np.asarray(array_b)
+        
+        wins = np.sum(a > b)
+        n = len(a)
+        ties = np.sum(a == b)
+        if n == 0: return 0.0, 0.0
+        low, high = proportion_confint(wins, n, alpha=alpha, method='wilson') ## Confidence interval for a binomial proportion
+        low_tie, high_tie = proportion_confint(ties, n, alpha=alpha, method='wilson')
+        return low, high, low_tie, high_tie
+
+    def _get_bootstrap_ci(self, diffs, alpha=0.05, n_boot=2000):
+        """Full Bootstrap CI for Continuous Gaps (No shortcuts, full vectorization)"""
+        diffs = np.asarray(diffs)
+        n = len(diffs)
+        if n == 0: return 0.0, 0.0
+        
+        # Generate indices: (n_boot, n)
+        idxs = self.rng.integers(0, n, size=(n_boot, n))
+        samples = diffs[idxs] # Broadcast indexing
+        means = np.mean(samples, axis=1)
+        
+        low = np.percentile(means, (alpha/2)*100)
+        high = np.percentile(means, (1 - alpha/2)*100)
+        return low, high
+
+    def run_diagnostics(self, array_a, array_b, metric_type="continuous", B=500):
+        """
+        Runs SIZE (False Positive Rate) and POWER (True Positive Rate) checks via simulation.
+        """
+        a = np.asarray(array_a)
+        b = np.asarray(array_b)
+        n = len(a)
+        if n == 0: return {"size_rate": 0, "power_rate": 0}
+
+        if metric_type == "continuous":
+            # Continuous Gap (F1). Null Hypothesis H0: Mean Diff = 0.
+            D_obs = a - b
+            null_ref = 0.0
+            # Lambda to just get CIs quickly
+            ci_func = lambda d: self._get_bootstrap_ci(d, n_boot=1000) 
+        else:
+            # Binary Win Rate. Null Hypothesis: Win Rate = 0.5.
+            D_obs = np.stack((a, b), axis=1)
+            # Since Hyperwalk and Clique could have a significant proportion of ties, 
+            # the random baseline is NOT 0.5.
+            # It is 0.5 * (1 - Tie_Rate). 
+            n_ties = np.sum(a == b)
+            tie_rate = n_ties / n
+            null_ref = 0.5 * (1.0 - tie_rate)
+            ci_func = lambda d: self._get_wilson_ci(d[:,0], d[:,1])
+
+        # --- CHECK 1: SIZE (Type I Error) ---
+        # Force Null Hypothesis (Destroy Signal)
+        rejections_size = 0
+        for _ in range(B):
+            if metric_type == "continuous":
+                # Random Sign Flip (Mean -> 0)
+                signs = self.rng.choice([-1.0, 1.0], size=n)
+                D_null = D_obs * signs
+                low, high = ci_func(D_null)
+
+            else:
+                # Random Swap A/B (WinRate -> 0.5)
+                swap_mask = self.rng.integers(0, 2, size=n).astype(bool)
+                D_null = D_obs.copy()
+                D_null[swap_mask, 0], D_null[swap_mask, 1] = D_null[swap_mask, 1], D_null[swap_mask, 0].copy()
+
+                low, high, low_tie, high_tie = ci_func(D_null)
+            if not (low <= null_ref <= high):
+                rejections_size += 1
+        
+        # --- CHECK 2: POWER (Type II Error) ---
+        # Keep Signal (Bootstrap Observed)
+        rejections_power = 0
+        for _ in range(B):
+            # Bootstrap Resample
+            idxs = self.rng.integers(0, n, size=n)
+            D_boot = D_obs[idxs]
+            low, high, *_ = ci_func(D_boot)
+            if not (low <= null_ref <= high):
+                rejections_power += 1
+
+        size_rate = rejections_size / B    # Target ~0.05
+        power_rate = rejections_power / B   # Target > 0.80
+        if size_rate > 0.10:
+            print(f"  [Warning] Size too high: {size_rate:.3f} (Expected ~0.05). CI may be too narrow.")
+        if power_rate < 0.80:
+            print(f"  [Warning] Power too low: {power_rate:.3f} (Expected >0.80). CI may be too wide or data too noisy.")
+
+        return {
+            "size_rate": size_rate,    # Target ~0.05
+            "power_rate": power_rate,  # Target > 0.80
+        }
+
+
+# =========================================
+# 2. MAIN ANALYSIS FUNCTION
+# =========================================
+def analyze_model_TASK2(summary_folder: str, size_range, output_csv: str = "adaptive_tournament_results.csv"):
+    """
+    Adaptive Statistical Analysis:
+    1. Scans folder to find (Split, Fold) pairs.
+    2. IF Folds < 5: Uses POOLED Analysis (Wilson/Bootstrap + Size/Power Checks).
+    3. IF Folds >= 5: Uses FOLD-LEVEL Analysis (Paired T-Tests + Analytic Power).
+    4. Saves all results to a unified CSV.
+    """
+    
+    # --- 1. DISCOVERY PHASE ---
+    files = [f for f in os.listdir(summary_folder) if f.startswith("summary_run_") and f.endswith(".json")]
+    name_pattern = re.compile(r"summary_run_(\d+)_split_(\d+)_")
+    
+    split_map = defaultdict(list)
+    file_map = {} 
+    
+    print(f"Scanning {len(files)} files...")
+    
+    for fname in files:
+        match = name_pattern.search(fname)
+        if not match: continue
+        fold_idx = int(match.group(1))
+        split_idx = int(match.group(2))
+        split_map[split_idx].append(fold_idx)
+        file_map[(split_idx, fold_idx)] = os.path.join(summary_folder, fname)
+
+    # --- 2. EXECUTION PHASE ---
+    all_results = []
+    comparisons = [
+        # Non Markovian Comparison
+        ("Hyperwalk_NL", "H_NL", "Clique", "C"),
+        ("Hyperwalk_L", "H_L", "Clique", "C"),
+
+        # State of the art comparison
+        ("EDVW", "EDVW_H", "Clique", "C"),
+        
+        # Non-Linear Hypergraph Models vs. Clique
+        ("NL_alpha_0_5_hypergraph", "NL_alpha_0_5_hypergraph", "Clique", "C"),
+        ("NL_alpha_2_hypergraph", "NL_alpha_2_hypergraph", "Clique", "C"),
+        
+        # Non-Linear Pairwise Models vs. Clique
+        ("NL_alpha_0_5_pairwise", "NL_alpha_0_5_pairwise", "Clique", "C"),
+        ("NL_alpha_2_pairwise", "NL_alpha_2_pairwise", "Clique", "C")
+    ]
+    
+    sorted_splits = sorted(split_map.keys())
+    
+    for split_id in sorted_splits:
+        folds = sorted(list(set(split_map[split_id]))) 
+        num_folds = len(folds)
+        
+        print(f"\n" + "="*60)
+        print(f">>> SPLIT {split_id} | Found {num_folds} Folds: {folds}")
+        
+        # Load data
+        split_data = _load_split_data(split_id, folds, file_map, size_range)
+        
+        # --- BRANCHING LOGIC ---
+        if num_folds < 5:
+            print(f"    [MODE] Low K ({num_folds}). Using POOLED Analysis with Simulated Power Checks.")
+            method = "Pooled_Sample_Level"
+            stats_func = _analyze_pooled_low_k
+        else:
+            print(f"    [MODE] High K ({num_folds}). Using FOLD Aggregation with Analytic Power.")
+            method = "Fold_Aggregated_Level"
+            stats_func = _analyze_aggregated_high_k
+
+        # Run comparisons
+        for name_A, key_A, name_B, key_B in comparisons:
+            res = stats_func(split_data, name_A, key_A, name_B, key_B)
+            if res:
+                res["Split_Index"] = split_id
+                res["Num_Folds"] = num_folds
+                res["Method"] = method
+                all_results.append(res)
+
+    # --- 3. SAVE TO CSV ---
+    _save_to_csv(all_results, os.path.join(summary_folder, output_csv))
+
+
+# =========================================
+# 3. HELPER FUNCTIONS (Strategies)
+# =========================================
+
+
+import json
+from collections import defaultdict
+
+def _load_split_data(split_id, folds, file_map, size_range):
+    """
+    Loads data for a specific split and set of folds, filtering edges by size.
+    Asserts that at least one edge meets the size criteria.
+    """
+    data = defaultdict(lambda: defaultdict(lambda: {'f1': [], 'hits': []}))
+    total_edges_passed = 0
+    
+    # Unpack size range for readability
+    min_size, max_size = size_range
+
+    for fold in folds:
+        path = file_map.get((split_id, fold))
+        if not path:
+            continue
+            
+        try:
+            with open(path, 'r') as f:
+                content = json.load(f)
+            
+            if 'per_edge' not in content:
+                continue
+            
+            for edge in content['per_edge']:
+                em_nodes = edge.get('em_nodes', [])
+                edge_size = len(em_nodes)
+                
+                if min_size <= edge_size <= max_size:
+                    total_edges_passed += 1
+                    
+                    # Mapping of internal keys to their metrics
+                    model_keys = {
+                        'H_NL': 'H_NL', 'H_L': 'H_L', 'C': 'C', 
+                        'EDVW_H': 'EDVW_H', 
+                        'NL_alpha_0_5_hypergraph': 'NL_alpha_0_5_hypergraph',
+                        'NL_alpha_2_hypergraph': 'NL_alpha_2_hypergraph',
+                        'NL_alpha_0_5_pairwise': 'NL_alpha_0_5_pairwise',
+                        'NL_alpha_2_pairwise': 'NL_alpha_2_pairwise'
+                    }
+
+                    for m_name, prefix in model_keys.items():
+                        f1_val = edge.get(f'{prefix}_f1')
+                        hits_val = edge.get(f'{prefix}_hits')
+                        
+                        if f1_val is not None:
+                            data[fold][m_name]['f1'].append(float(f1_val))
+                        if hits_val is not None:
+                            data[fold][m_name]['hits'].append(int(hits_val))
+        except (json.JSONDecodeError, IOError) as e:
+            # Silently passing on all exceptions is dangerous; 
+            # at least catch specific IO/JSON errors.
+            print(f"Warning: Failed to process {path}: {e}")
+            pass
+
+    # ASSERTION: Ensure the filtering wasn't so strict that it returned nothing
+    assert total_edges_passed > 0, (
+        f"Data Loading Error: Zero edges found within size range {size_range} "
+        f"for split {split_id}."
+    )
+    print(f'Analyzed Split {split_id}: Total Edges Passed Size Filter = {total_edges_passed}')
+    return data
+
+
+def _analyze_pooled_low_k(fold_data, name_A, key_A, name_B, key_B):
+    """
+    Strategy for Low K:
+    1. Pool all edges.
+    2. Run Validator Diagnostics (Simulated Size/Power).
+    3. Run Bootstrap/Wilson CIs.
+    4. Check Stability (Fold 1 vs Fold 2).
+    """
+    validator = StatisticalValidator()
+
+    # 1. Flatten Data
+    pool_f1_A, pool_f1_B = [], []
+    pool_hits_A, pool_hits_B = [], []
+    
+    # Store per-fold data for stability check
+    f1_pairs_folds = [] 
+    
+    sorted_folds = sorted(fold_data.keys())
+    for f in sorted_folds:
+        f1_a = fold_data[f][key_A]['f1']
+        f1_b = fold_data[f][key_B]['f1']
+        hits_a = fold_data[f][key_A]['hits']
+        hits_b = fold_data[f][key_B]['hits']
+        
+        if not f1_a: continue
+        
+        f1_pairs_folds.append((f1_a, f1_b))
+        pool_f1_A.extend(f1_a); pool_f1_B.extend(f1_b)
+        pool_hits_A.extend(hits_a); pool_hits_B.extend(hits_b)
+
+    if not pool_f1_A: return None
+
+    # 2. Run Diagnostics (Size/Power)
+    # Note: B=500 is a good trade-off between speed and accuracy for diagnostics
+    print(f"      Running Diagnostics for {name_A} vs {name_B}...")
+    diag_f1 = validator.run_diagnostics(pool_f1_A, pool_f1_B, metric_type="continuous", B=500)
+    diag_wr = validator.run_diagnostics(pool_hits_A, pool_hits_B, metric_type="binary", B=500)
+
+    # 3. Calculate Actual Metrics (Production Quality)
+    # Win Rate
+    wr_lo, wr_hi, ti_lo, ti_hi = validator._get_wilson_ci(pool_hits_A, pool_hits_B)
+    wins = np.sum(np.array(pool_hits_A) > np.array(pool_hits_B))
+    tie = np.sum(np.array(pool_hits_A) == np.array(pool_hits_B))
+    win_rate = wins / len(pool_hits_A)
+    tie_rate = tie / len(pool_hits_A)
+
+    # F1 Gap
+    gaps = np.array(pool_f1_A) - np.array(pool_f1_B)
+    mean_gap = np.mean(gaps)
+    gap_lo, gap_hi = validator._get_bootstrap_ci(gaps, n_boot=5000)
+    
+    # 4. Stability Check (Fold Consistency)
+    stable = True
+    p_val_stab = 1.0
+    if len(sorted_folds) >= 2:
+        g0 = np.array(f1_pairs_folds[0][0]) - np.array(f1_pairs_folds[0][1])
+        g1 = np.array(f1_pairs_folds[1][0]) - np.array(f1_pairs_folds[1][1])
+        try:
+            _, p_val_stab = stats.ttest_ind(g0, g1, equal_var=False)
+            if p_val_stab < 0.05: stable = False
+        except: pass
+
+    # Verdict
+    verdict = "Draw"
+    if gap_lo > 0: verdict = name_A
+    elif gap_hi < 0: verdict = name_B
+
+    return {
+        "Comparison": f"{name_A} vs {name_B}",
+        "Model_A": name_A, "Model_B": name_B,
+        
+        "Win_Rate": win_rate, "WR_CI_Low": wr_lo, "WR_CI_High": wr_hi,
+        "Tie_Rate": tie_rate, "Tie_CI_Low": ti_lo, "Tie_CI_High": ti_hi,
+        "Gap_Mean": mean_gap, "Gap_CI_Low": gap_lo, "Gap_CI_High": gap_hi,
+        
+        # Simulated Diagnostics
+        "Gap_TypeI_Check": diag_f1['size_rate'], 
+        "Gap_Power_Check": diag_f1['power_rate'],
+        "WR_TypeI_Check": diag_wr['size_rate'], 
+        "WR_Power_Check": diag_wr['power_rate'],
+        
+        "Folds_Stability_P": p_val_stab, "Is_Stable": stable, "Verdict": verdict
+    }
+
+def _analyze_aggregated_high_k(fold_data, name_A, key_A, name_B, key_B):
+    """
+    Strategy for High K (e.g., 10 Folds):
+    1. Aggregates metrics per fold.
+    2. CHECKS for NaNs and Zero Variance (Critical Diagnostics).
+    3. CHECKS Normality assumption (Shapiro-Wilk).
+    4. Uses Paired T-Test for CIs.
+    5. Calculates Analytic Power.
+    """
+    fold_win_rates = []
+    fold_tie_rates = []
+    fold_gaps = []
+    
+    sorted_folds = sorted(fold_data.keys())
+    
+    # --- 1. COLLECT DATA ---
+    for f in sorted_folds:
+        hits_a = np.array(fold_data[f][key_A]['hits'])
+        hits_b = np.array(fold_data[f][key_B]['hits'])
+        f1_a   = np.array(fold_data[f][key_A]['f1'])
+        f1_b   = np.array(fold_data[f][key_B]['f1'])
+        
+        if len(hits_a) == 0: continue
+
+        # Calculate raw metrics
+        try:
+            wr = np.sum(hits_a > hits_b) / len(hits_a)
+            tr = np.sum(hits_a == hits_b) / len(hits_a)
+            gap = np.mean(f1_a - f1_b)
+            fold_win_rates.append(wr)
+            fold_tie_rates.append(tr)
+            fold_gaps.append(gap)
+        except Exception as e:
+            print(f"[WARNING] Fold {f} failed metric calc: {e}")
+            continue
+
+    if len(fold_win_rates) < 2: 
+        print(f"[WARNING] Skipping {name_A} vs {name_B}: Not enough valid folds (Found {len(fold_win_rates)}).")
+        return None
+    
+    K = len(fold_win_rates)
+    
+    # --- 2. DIAGNOSE ISSUES ---
+    # Check for NaNs
+    if np.isnan(fold_gaps).any():
+        print(f"!!! [CRITICAL] NaNs detected in F1 Gaps for {name_A} vs {name_B} !!!")
+        print(f"    Gaps: {fold_gaps}")
+        return None # Stop here, data is corrupted
+
+    # Check for Zero Variance (Perfect Consistency)
+    std_gap = np.std(fold_gaps, ddof=1)
+    if std_gap < 1e-12:
+        print(f"!!! [CRITICAL] Zero Variance detected for {name_A} vs {name_B} !!!")
+        print(f"    All {K} folds have identical performance gap: {fold_gaps[0]:.4f}")
+        
+        # Handle Zero Variance Case Manually
+        mean_gap = np.mean(fold_gaps)
+        mean_wr = np.mean(fold_win_rates)
+        mean_tr = np.mean(fold_tie_rates)
+        return {
+            "Comparison": f"{name_A} vs {name_B}", "Model_A": name_A, "Model_B": name_B,
+            "Win_Rate": mean_wr, "WR_CI_Low": mean_wr, "WR_CI_High": mean_wr,
+            "Tie_Rate": mean_tr, "Tie_CI_Low": mean_tr, "Tie_CI_High": mean_tr,
+            "Gap_Mean": mean_gap, "Gap_CI_Low": mean_gap, "Gap_CI_High": mean_gap,
+            "Gap_TypeI_Check": 0.05, "Gap_Power_Check": 1.0, 
+            "WR_TypeI_Check": 0.05, "WR_Power_Check": 1.0,
+            "Folds_Stability_P": 0.0 if abs(mean_gap) > 1e-9 else 1.0,
+            "Normality_P": 1.0, # Uniform distribution is not normal, but assumption is moot here
+            "Verdict": name_A if mean_gap > 0 else name_B
+        }
+
+    # --- 3. CHECK NORMALITY ASSUMPTION (Shapiro-Wilk) ---
+    # We check if the F1-scores gaps are normally distributed.
+    try:
+        shapiro_stat_gaps, shapiro_p_gaps = stats.shapiro(fold_gaps)
+    except:
+        print(f"[WARNING] Shapiro-Wilk test failed for F1 Gaps in {name_A} vs {name_B}. Assuming normality for CI calculation.")
+
+    # We check if the wins rates are normally distributed.
+    try:
+        shapiro_stat_win, shapiro_p_win = stats.shapiro(fold_win_rates)
+    except:
+        print(f"[WARNING] Shapiro-Wilk test failed for {name_A} vs {name_B}. Assuming normality for CI calculation.")
+        shapiro_p_win = 1.0 # Should not fail with N >= 3, but fallback just in case
+
+
+    # --- 4. STANDARD CALCULATION (Safe path) ---
+    # Win Rate
+    mean_wr = np.mean(fold_win_rates)
+    se_wr = stats.sem(fold_win_rates)
+    wr_ci = stats.t.interval(0.95, df=K-1, loc=mean_wr, scale=se_wr)
+    
+    # Tie Rate
+    mean_tr = np.mean(fold_tie_rates)
+    se_tr = stats.sem(fold_tie_rates)
+    tr_ci = stats.t.interval(0.95, df=K-1, loc=mean_tr, scale=se_tr)
+
+    # F1 Gap
+    mean_gap = np.mean(fold_gaps)
+    se_gap = std_gap / np.sqrt(K)
+    gap_ci = stats.t.interval(0.95, df=K-1, loc=mean_gap, scale=se_gap)
+    
+    # Stability P-Value (Is Gap significantly different from 0?)
+    # This is redundant with checking if CI includes 0, but good for reporting evidence strength.
+    t_stat, p_val = stats.ttest_1samp(fold_gaps, 0.0)
+    Is_Stable = p_val >= 0.05
+
+    # --- 5. ANALYTIC POWER ---
+    # Effect Size d = Mean / Std
+    cohens_d = mean_gap / std_gap
+    
+    try:
+        from statsmodels.stats.power import TTestPower
+        power_solver = TTestPower()
+        analytic_power = power_solver.solve_power(
+            effect_size=abs(cohens_d), 
+            nobs=K, 
+            alpha=0.05, 
+            alternative='two-sided'
+        )
+    except:
+        print(f"[WARNING] Failed to calculate analytic power for {name_A} vs {name_B}. Setting to 0.0.")
+
+    # Verdict
+    verdict = "Draw"
+    if gap_ci[0] > 0: verdict = name_A
+    elif gap_ci[1] < 0: verdict = name_B
+
+    return {
+        "Comparison": f"{name_A} vs {name_B}",
+        "Model_A": name_A, "Model_B": name_B,
+        
+        "Win_Rate": mean_wr, "WR_CI_Low": wr_ci[0], "WR_CI_High": wr_ci[1],
+        "Tie_Rate": mean_tr, "Tie_CI_Low": tr_ci[0], "Tie_CI_High": tr_ci[1],
+        "Gap_Mean": mean_gap, "Gap_CI_Low": gap_ci[0], "Gap_CI_High": gap_ci[1],
+        
+        "Gap_TypeI_Check": 0.05,  
+        "Gap_Power_Check": analytic_power, # Probability of failing to identify a true gap effect of 5% or larger
+        
+        "WR_TypeI_Check": 0.05,
+        "WR_Power_Check": analytic_power, 
+        
+        "Folds_Stability_P": p_val, 
+        "Is_Stable": Is_Stable,
+        "Normality_Gaps_P_Val": shapiro_p_gaps, # P value shapiro test for normality
+        "Normality_Wins_Rate_P_Val": shapiro_p_win, # P value shapiro test for normality
+        "Verdict": verdict
+    }
+
+def _save_to_csv(results, path):
+    if not results: return
+    # Extended Keys
+    keys = [
+        "Split_Index", "Num_Folds", "Method",
+        "Comparison", "Model_A", "Model_B",
+        "Win_Rate", "WR_CI_Low", "WR_CI_High",
+        "Tie_Rate", "Tie_CI_Low", "Tie_CI_High",
+        "Gap_Mean", "Gap_CI_Low", "Gap_CI_High",
+        "Folds_Stability_P", "Is_Stable", "Verdict",
+        "Gap_TypeI_Check", "Gap_Power_Check", 
+        "WR_TypeI_Check", "WR_Power_Check",
+        "Normality_Wins_Rate_P_Val", "Normality_Gaps_P_Val"
+    ]
+    try:
+        with open(path, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=keys)
+            writer.writeheader()
+            for r in results:
+                row = r.copy()
+                for k, v in row.items():
+                    if isinstance(v, float): row[k] = round(v, 4)
+                writer.writerow(row)
+        print(f"\n[SUCCESS] Adaptive results saved to: {path}")
+    except Exception as e:
+        print(f"[ERROR] CSV Save failed: {e}")
+
+
+
+def plot_TASK2_results(summary_folder: str, csv_filename: str):
+    """
+    Plots Win Rates and F1 Gaps with 95% Confidence Intervals across Splits.
+    
+    Features:
+    - Visualizes 'adaptive_tournament_results.csv'.
+    - Top Chart: Win Rate (Reference line at 0.5).
+    - Bottom Chart: F1 Gap (Reference line at 0.0).
+    - Offsets markers slightly so error bars do not overlap.
+    """
+    
+    file_path = os.path.join(summary_folder, csv_filename)
+    if not os.path.exists(file_path):
+        print(f"[ERROR] Could not find file: {file_path}")
+        return
+
+    # 1. Load Data
+    try:
+        df = pd.read_csv(file_path)
+    except Exception as e:
+        print(f"[ERROR] Failed to read CSV: {e}")
+        return
+
+    if df.empty:
+        print("[WARNING] CSV is empty. Nothing to plot.")
+        return
+
+    # Ensure Split_Index is sorted
+    df = df.sort_values(by="Split_Index")
+    
+    # Identify unique comparisons (e.g., "H vs C", "H vs EDVW")
+    comparisons = df["Comparison"].unique()
+    splits = df["Split_Index"].unique()
+    
+    # 2. Setup Plot
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 10), sharex=True)
+    
+    # Color map for consistency
+    colors = plt.cm.tab10(np.linspace(0, 1, len(comparisons)))
+    
+    # Jitter logic: Offset each comparison slightly on the X-axis
+    # e.g., if 3 comparisons, offsets might be [-0.1, 0, 0.1]
+    width = 0.15
+    offsets = np.linspace(-width * (len(comparisons)-1)/2, width * (len(comparisons)-1)/2, len(comparisons))
+
+    # --- PLOT 1: WIN RATES ---
+    for i, comp in enumerate(comparisons):
+        subset = df[df["Comparison"] == comp]
+        
+        x = subset["Split_Index"] + offsets[i]
+        y = subset["Win_Rate"]
+        
+        # Calculate Error bars (distance from mean)
+        # Matplotlib expects shape (2, N): [[lower_errors], [upper_errors]]
+        y_err_lower = y - subset["WR_CI_Low"]
+        y_err_upper = subset["WR_CI_High"] - y
+        y_err = [y_err_lower, y_err_upper]
+        
+        ax1.errorbar(x, y, yerr=y_err, fmt='o-', label=comp, capsize=5, color=colors[i], markersize=6)
+
+    # Styling Plot 1
+    ax1.axhline(0.5, color='gray', linestyle='--', linewidth=1.5, alpha=0.7, label='Random/Tie (0.5)')
+    ax1.set_ylabel("Win Rate (Pr[A > B])", fontsize=12, fontweight='bold')
+    ax1.set_title("Model Win Rates across Splits (with 95% CI)", fontsize=14)
+    ax1.grid(True, linestyle=':', alpha=0.6)
+    ax1.legend(loc='upper right', fontsize=9, frameon=True)
+
+    # --- PLOT 2: F1 GAPS ---
+    for i, comp in enumerate(comparisons):
+        subset = df[df["Comparison"] == comp]
+        
+        x = subset["Split_Index"] + offsets[i]
+        y = subset["Gap_Mean"]
+        
+        # Calculate Error bars
+        y_err_lower = y - subset["Gap_CI_Low"]
+        y_err_upper = subset["Gap_CI_High"] - y
+        y_err = [y_err_lower, y_err_upper]
+        
+        ax2.errorbar(x, y, yerr=y_err, fmt='s-', label=comp, capsize=5, color=colors[i], markersize=6)
+
+    # Styling Plot 2
+    ax2.axhline(0.0, color='black', linestyle='-', linewidth=1, alpha=0.8, label='No Difference (0.0)')
+    ax2.set_ylabel("F1 Score Gap (Model A - Model B)", fontsize=12, fontweight='bold')
+    ax2.set_xlabel("Split Index (Configuration)", fontsize=12)
+    ax2.set_title("F1 Performance Gap (Magnitude of Improvement)", fontsize=14)
+    ax2.grid(True, linestyle=':', alpha=0.6)
+    
+    # Ensure X-ticks are integers (Splits)
+    ax2.set_xticks(splits)
+    ax2.set_xticklabels(splits)
+
+    # --- FINAL LAYOUT & SAVE ---
+    plt.tight_layout()
+    
+    output_path = os.path.join(summary_folder, "TASK2_results_plot.png")
+    plt.savefig(output_path, dpi=300)
+    print(f"[SUCCESS] Plot saved to: {output_path}")
+    plt.close()
+
+
+
+### HELPERS FILES MERGER FOR OLD EMPIRICAL ANALYSIS (NOT USED IN ADAPTIVE TOURNAMENT)
+def merge_fold_files(source_folder: str, output_folder: str = None):
+    """
+    Scans for files like 'summary_run_03_14.json' (Fold 0) or 'summary_run_115_30.json' (Fold 1).
+    Concatenates the 'per_edge' lists into a single file per fold: 'summary_run_{fold}_split_0_3_inf.json'.
+    """
+    if output_folder is None:
+        output_folder = source_folder
+    
+    # Pattern: summary_run_ + ONE DIGIT (Fold) + ANYTHING ELSE + .json
+    filename_pattern = re.compile(r"summary_run_(\d)(.+)\.json")
+    
+    fold_groups = defaultdict(list)
+    
+    # 1. Group Files by Fold
+    print(f"--- Scanning {source_folder} ---")
+    files = [f for f in os.listdir(source_folder) if f.endswith(".json")]
+    
+    for fname in files:
+        match = filename_pattern.search(fname)
+        # We skip files that look like our OUTPUT format (split_0_3_inf) to avoid recursion
+        if match and "split_0_3_inf" not in fname:
+            fold_idx = match.group(1) # The single digit (e.g., '0' or '1')
+            fold_groups[fold_idx].append(fname)
+
+    # 2. Process Each Fold
+    for fold_idx, file_list in sorted(fold_groups.items()):
+        print(f"\nProcessing Fold {fold_idx} ({len(file_list)} files found)...")
+        
+        # This list will hold the edge objects directly
+        master_edge_list = []
+        
+        for fname in sorted(file_list):
+            path = os.path.join(source_folder, fname)
+            try:
+                with open(path, 'r') as f:
+                    data = json.load(f)
+                    
+                    # Extract ONLY the list items from "per_edge"
+                    if "per_edge" in data and isinstance(data["per_edge"], list):
+                        # Append the items one by one (extend)
+                        master_edge_list.extend(data["per_edge"])
+                        print(f"  + Added {len(data['per_edge'])} edges from {fname}")
+                    else:
+                        print(f"  [WARNING] Skipped {fname} (No 'per_edge' list found)")
+                        
+            except Exception as e:
+                print(f"  [ERROR] Could not read {fname}: {e}")
+
+        # 3. Save to the Final Structure
+        output_filename = f"summary_run_{fold_idx}_split_0_3_inf.json"
+        output_path = os.path.join(output_folder, output_filename)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        # The structure remains strictly {"per_edge": [...]}
+        final_structure = {
+            "per_edge": master_edge_list
+        }
+        
+        with open(output_path, 'w') as f:
+            json.dump(final_structure, f, indent=2) # indent=2 makes it readable like your example
+        
+        print(f"  >>> SAVED: {output_filename}")
+        print(f"      Total Edges: {len(master_edge_list)}")
+
+
+
+
+import os
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+
+def plot_phase_diagram_win_rate(
+    dataset_names, 
+    results_path_template, 
+    mt_path_template, 
+    density_path_template, 
+    save_path=None
+):
+    """
+    Generates a Continuous Phase Diagram for WIN RATE (Hyperwalk vs Clique).
+    
+    Args:
+        dataset_names (list): List of dataset names to process.
+        results_path_template (str): Path to results CSV with '{dataset}' placeholder.
+        mt_path_template (str): Path to mixing time CSV with '{dataset}' placeholder.
+        density_path_template (str): Path to density metrics CSV with '{dataset}' and '{split}' placeholders.
+        save_path (str, optional): Directory to save the plot.
+    """
+    
+    all_records = []
+    print(f"Aggregating Phase Diagram (Win Rate) for {len(dataset_names)} datasets...")
+
+    # --- 1. DATA COLLECTION ---
+    for dataset_name in tqdm(dataset_names, desc="Processing Datasets"):
+        
+        # Resolve specific paths for this dataset
+        # We use .replace() instead of .format() to preserve the '{split}' placeholder for later
+        path_results = results_path_template.replace("{dataset}", dataset_name)
+        path_mt = mt_path_template.replace("{dataset}", dataset_name)
+        path_density_base = density_path_template.replace("{dataset}", dataset_name)
+
+        if not os.path.exists(path_results):
+            # print(f"Skipping {dataset_name}: Results file not found.")
+            continue 
+        
+        try:
+            # --- A. LOAD WIN RATES ---
+            df_results = pd.read_csv(path_results)
+            
+            # Filter for Hyperwalk vs Clique
+            # Standardizing Model Names just in case
+            mask = (df_results['Model_A'] == 'Hyperwalk') & (df_results['Model_B'] == 'Clique')
+            df = df_results[mask].copy()
+            
+            if df.empty:
+                continue
+
+            # Standardize Columns
+            if 'Split_Index' in df.columns:
+                df['split_idx'] = df['Split_Index'].astype(int)
+            elif 'split' in df.columns:
+                 df['split_idx'] = df['split'].astype(int)
+            
+            if 'Win_Rate' not in df.columns:
+                print(f"Skipping {dataset_name}: 'Win_Rate' column missing.")
+                continue
+                
+            initial_count = len(df)
+
+            # --- B. LOAD MIXING TIMES ---
+            if os.path.exists(path_mt):
+                mt_data = pd.read_csv(path_mt)
+
+                if 'tmix_clique' in mt_data.columns and 'split_idx' in mt_data.columns:
+                    mt_data = mt_data[['split_idx', 'tmix_clique']]
+                    mt_data = mt_data.rename(columns={'tmix_clique': 'MixingTime'})
+                else:
+                    mt_data = pd.read_csv(path_mt, header=None, names=['MixingTime'])
+                    mt_data['split_idx'] = mt_data.index
+
+                # Merge
+                df = pd.merge(df, mt_data, on='split_idx', how='inner')
+            else: 
+                print(f"Skipping {dataset_name}: Mixing Time file not found.")
+                continue
+
+            # --- C. LOAD DENSITIES ---
+            densities = []
+            
+            for split_id in df['split_idx']:
+                # Resolve the split placeholder
+                file_path = path_density_base.replace("{split}", str(split_id))
+                
+                val = np.nan
+                if os.path.exists(file_path):
+                    try:
+                        d_metrics = pd.read_csv(file_path)
+                        if 'density_overall' in d_metrics.columns:
+                            val = d_metrics['density_overall'].iloc[0]
+                    except:
+                        pass
+                densities.append(val)
+            
+            df['Density'] = densities
+
+            # --- D. CLEANUP ---
+            df_clean = df.dropna(subset=['MixingTime', 'Density', 'Win_Rate'])
+            df_clean = df_clean[['MixingTime', 'Density', 'Win_Rate']]
+            df_clean['Dataset'] = dataset_name 
+            
+            all_records.extend(df_clean.to_dict('records'))
+
+        except Exception as e:
+            print(f"Skipping {dataset_name}: Error -> {e}")
+
+    if not all_records:
+        print("Error: No valid data points found.")
+        return
+
+    master_df = pd.DataFrame(all_records)
+    print('-' * 30)
+    print(f"Total points in Phase Diagram: {len(master_df)}")
+    print('-' * 30)
+
+    # --- 2. SETUP COLOR SCALE ---
+    data_min = master_df['Win_Rate'].min()
+    data_max = master_df['Win_Rate'].max()
+    
+    # --- 3. PLOTTING ---
+    plt.figure(figsize=(10, 8))
+    
+    levels = np.linspace(data_min, data_max, 200)
+
+    try:
+        cntr = plt.tricontourf(
+            master_df['MixingTime'],
+            master_df['Density'],
+            master_df['Win_Rate'],
+            levels=levels,
+            cmap='viridis', 
+            extend='both'
+        )
+    except Exception as e:
+        print(f"Plotting Error (Tricontourf): {e}")
+        return
+    
+    cbar = plt.colorbar(cntr)
+    cbar.set_label('Win Rate (Hyperwalk > Clique)', fontsize=12)
+    cbar.set_ticks(np.linspace(data_min, data_max, 10))
+
+    # Scatter points for reference
+    plt.scatter(
+        master_df['MixingTime'], 
+        master_df['Density'], 
+        c='white', 
+        edgecolors='black',
+        s=30, 
+        alpha=0.5, 
+        linewidth=0.5
+    )
+
+    plt.title(f"Phase Diagram: Reliability (Win Rate)\n(N={len(master_df)} Points)", fontsize=15)
+    plt.xlabel("Mixing Time (MC Convergence)", fontsize=12)
+    plt.ylabel("Overall Density", fontsize=12)
+    plt.grid(True, linestyle=':', alpha=0.3, color='black')
+
+    if save_path:
+        if not os.path.exists(save_path): os.makedirs(save_path)
+        filename = os.path.join(save_path, "phase_diagram_win_rate.png")
+        plt.savefig(filename, dpi=300, bbox_inches='tight')
+        print(f"Plot saved to {filename}")
+
+    plt.show()
+
+
+def process_single_dataset(dataset_name, results_root, base_output_dir, size_range):
+    try:
+        # print(f"Starts: {dataset_name}") # Optional: creates clutter in parallel
+
+        # Initialize path for TASK 2 results
+        results_root = Path(results_root)
+
+        results_dir = results_root / dataset_name / "no_hubs_removed"
+        det_beaming_dir = results_dir / "deterministic_beaming" 
+
+        dataset_output_dir = os.path.join(base_output_dir, dataset_name)
+        
+        # Create output dir if it doesn't exist (safety check for parallel write)
+        os.makedirs(dataset_output_dir, exist_ok=True)
+        # --- EXECUTE ANALYSIS ---
+        # 1. Analyze
+        analyze_model_TASK2(
+            summary_folder=str(det_beaming_dir),
+            output_csv=str(os.path.join(dataset_output_dir, "model_comparison.csv")),
+            size_range = size_range,
+        )
+
+        # 2. Plot
+        plot_TASK2_results(
+            summary_folder=dataset_output_dir,
+            csv_filename='model_comparison.csv'
+        )
+        
+        return f"SUCCESS: {dataset_name}"
+
+    except Exception as e:
+        return f"FAILED: {dataset_name} | Error: {str(e)}"
