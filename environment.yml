@@ -11,3 +11,4 @@ dependencies:
       - omegaconf==2.2.3
       - networkx==3.1
       - xgi==0.9.4
+      - statsmodels

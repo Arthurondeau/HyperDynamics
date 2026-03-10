@@ -4,7 +4,7 @@ PLOT_TYPE: markov_models
 markov_models:
   markov_data_path: ${experiments.markov_models.output_path}
   Figure4:
-    window_size: 20
+    window_size: 15
     cv_threshold: 1
     logs_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/converged_timescales.csv
     fig_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/converged_timescales.png

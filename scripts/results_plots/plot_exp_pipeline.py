@@ -19,19 +19,20 @@ def process_msm_timescales_and_gaps(
     for the clique expansion, and generates three diagnostic plots including Gap vs Split Index.
     """
     print(f"Loading spectral data from {input_csv_path}...")
-    df = pd.read_csv(input_csv_path)
+    #df = pd.read_csv(input_csv_path)
+    # Load the pickle file (it preserves data types!)
+    df = pd.read_pickle(input_csv_path.replace('.csv', '.pkl')) # adjust path as needed
+
+    # --- 1. Extract Eigenvalues ---
+    # No string parsing needed. The data is already arrays, so we just grab index [1].
+    # We include a small safety check just in case a row is empty or NaN.
+    df['prop_lambda_2'] = df['propagator_eigenvalues'].apply(
+        lambda x: x[1] if isinstance(x, (list, np.ndarray)) and len(x) > 1 else np.nan
+    )
     
-    # --- 1. Parse Eigenvalues ---
-    def parse_eigenvalues(eigenvalue_str):
-        if pd.isna(eigenvalue_str): return np.array([])
-        cleaned = str(eigenvalue_str).strip().strip('[]').replace('\n', ' ')
-        return np.array([float(x) for x in cleaned.split() if x.strip()])
-    
-    df['prop_eigvals'] = df['propagator_eigenvalues'].apply(parse_eigenvalues)
-    df['prop_lambda_2'] = df['prop_eigvals'].apply(lambda x: x[1] if len(x) > 1 else np.nan)
-    
-    df['clique_eigvals'] = df['clique_eigenvalues'].apply(parse_eigenvalues)
-    df['clique_lambda_2'] = df['clique_eigvals'].apply(lambda x: x[1] if len(x) > 1 else np.nan)
+    df['clique_lambda_2'] = df['clique_eigenvalues'].apply(
+        lambda x: x[1] if isinstance(x, (list, np.ndarray)) and len(x) > 1 else np.nan
+    )
     
     # --- 2. Compute Physical Timescales ---
     prop_valid = (df['prop_lambda_2'] > 0) & (df['prop_lambda_2'] < 1.0)

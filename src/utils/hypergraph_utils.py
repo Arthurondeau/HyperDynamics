@@ -2,7 +2,7 @@ import xgi as xgi
 import pandas as pd
 import os
 import warnings
-from src.utils.scrapping import mapping_variations, mapping_variations_clean
+#from src.utils.scrapping import mapping_variations, mapping_variations_clean
 from omegaconf import DictConfig
 import numpy as np
 from scipy.special import comb

@@ -5,9 +5,7 @@ from src.utils.utils import (
     random_walk_P_from_hyperedges,
     compare_matrices,
     compute_clique_P,
-    compute_R_W_EDVW,
-    compute_R_W_EDVW_clique,
-    build_pairwise_role_mapping_with_edge_list,
+    clear_gpu_memory,
 )
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -26,6 +24,11 @@ from pathlib import Path
 import numpy as np
 import gc
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
+import torch
+import torch.multiprocessing as mp
+from collections import defaultdict
+from concurrent.futures import as_completed
+
 
 def compute_transition_matrix(H: xgi.hypergraph, edge_role_mapping: dict, cfg: DictConfig, num_folds: int = 10, seeds: list = None):
     """
@@ -296,7 +299,97 @@ def single_trial_check(Eo_raw, edge_role_mapping, cfg):
     #return P, Eo_raw, R, W, edge_role_mapping, node_map, edge_map
     return P, None, R, W, None, node_map, edge_map
 
+
+
 def generate_P_steps(W, R, node_map, cfg, walk_type: str):
+    """
+    Generates transition matrices (P_steps) for hypergraph random walks.
+    Optimized for CPU via Shared Memory and Device-Agnostic cleanup.
+    """
+    experiment_type = 'Transition_Matrix_Generation'
+    V = len(node_map)
+    
+    # 1. Device Setup (Ensures cleanup is ready for CUDA/MPS later)
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+    
+    try:
+        K = cfg['experiments'][experiment_type]['params']['walk_length']
+        N_walks = cfg['experiments'][experiment_type]['params']['N_walks']
+    except KeyError as e:
+        raise KeyError(f"Missing required configuration key: {e}")
+
+    # 2. Convert W and R to Shared Tensors
+    W_tensor = torch.from_numpy(W).share_memory_() if not torch.is_tensor(W) else W.share_memory_()
+    R_tensor = torch.from_numpy(R).share_memory_() if not torch.is_tensor(R) else R.share_memory_()
+
+    if walk_type == 'NL':
+        target_func = simulate_random_walks_hyperwalk_NL
+    elif walk_type == 'L':
+        target_func = simulate_random_walks_hyperwalk
+    else:
+        raise ValueError(f"Invalid walk_type '{walk_type}'. Must be 'NL' or 'L'.")
+
+    # 3. Dynamic Load Balancing
+    n_workers = max(1, os.cpu_count() or 1)
+    n_tasks = n_workers * 4 
+    
+    walks_per_task = [N_walks // n_tasks] * n_tasks
+    for i in range(N_walks % n_tasks):
+        walks_per_task[i] += 1
+    walks_per_task = [n for n in walks_per_task if n > 0]
+
+    base_seed = 42
+    vertex_paths_by_start_hyperwalk = defaultdict(list)
+    edge_paths_by_start_hyperwalk = defaultdict(list)
+    successful_trials = 0
+
+
+    
+    with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        futures = []
+        for i, n_i in enumerate(walks_per_task):
+            seed = None if base_seed is None else base_seed + 9973 * i
+            
+            futures.append(
+                executor.submit(
+                    target_func,
+                    W_tensor, R_tensor, node_map, 
+                    K=K,
+                    N=n_i,
+                    seed=seed
+                )
+            )
+
+        for future in as_completed(futures):
+            try:
+                paths_vertex, paths_edge = future.result()
+                successful_trials += 1
+                
+                # Merge results efficiently
+                for k, paths in paths_vertex.items():
+                    vertex_paths_by_start_hyperwalk[k].extend(paths)
+                for k, paths in paths_edge.items():
+                    edge_paths_by_start_hyperwalk[k].extend(paths)
+                    
+            except Exception as e:
+                print(f"[ERROR] Worker failed during {walk_type} simulation: {e}")
+
+    if successful_trials == 0:
+        raise RuntimeError(f"All workers failed for walk_type '{walk_type}'.")
+
+    # 5. Final Step Distribution (CPU fallback but structure allows GPU transition)
+    P_hyper = step_distributions_from_paths(
+        vertex_paths_by_start_hyperwalk,
+        V,
+        K
+    )
+    
+    clear_gpu_memory()
+        
+    return P_hyper
+
+def generate_P_steps_old_PoolExecutor(W, R, node_map, cfg, walk_type: str):
     """
     Generates transition matrices (P_steps) for hypergraph random walks.
     """

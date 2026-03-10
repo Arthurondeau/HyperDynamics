@@ -121,6 +121,7 @@ def single_trial_overview_splits(split_list, edge_role_mapping, cfg, trial, outp
         Heo = xgi.Hypergraph()
         Heo.add_edges_from(Eo)
 
+        """
         print("Computing Spectral Metrics")
         spectral_results = analyze_transition_matrix_spectral_gap(
         R, W, trial, split_idx,
@@ -129,7 +130,7 @@ def single_trial_overview_splits(split_list, edge_role_mapping, cfg, trial, outp
         check_func=generate_P_steps 
         )
         trial_spectral_data.append(spectral_results)
-
+        """
         print("Computing Topological Metrics")
         results_analysis = analyze_structural_distributions(Heo=Heo, W=W, Em_list=Em, alpha=cfg['experiments'][experiment_type]['params']['alpha'], 
                                             node_map=node_map,
@@ -145,12 +146,12 @@ def single_trial_overview_splits(split_list, edge_role_mapping, cfg, trial, outp
         results_analysis.to_csv(csv_filename, index=False)
         
         print(f"Saved: {csv_filename}")
-    
+        """
         # Save spectral results
         spectral_csv = os.path.join(split_save_path, "transition_spectral_metrics.csv")
         spectral_results.to_csv(spectral_csv, index=False)
         
         print(f"Saved: {spectral_csv}")
-
+        """
     # Return the concatenated spectral results for this trial
     return pd.concat(trial_spectral_data, ignore_index=True)

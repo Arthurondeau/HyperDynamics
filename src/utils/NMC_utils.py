@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import multiprocessing as mp
 from tqdm.auto import tqdm
 import torch
+from src.utils.utils import clear_gpu_memory
 
 def simulate_random_walks_hyperwalk(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating walks"
@@ -18,6 +19,14 @@ def simulate_random_walks_hyperwalk(
       - On restart (or whenever we need a new edge), if no valid edge can be drawn
         or the drawn edge is invalid, we RAISE with a clear error message.
     """
+
+
+
+    if torch.is_tensor(W):
+            W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+        
     # Optional tqdm import with graceful fallback
     if progress:
         try:
@@ -176,6 +185,13 @@ def simulate_random_walks_hyperwalk_NL(
       - On restart (or whenever we need a new edge), if no valid edge can be drawn
         or the drawn edge is invalid, we RAISE with a clear error message.
     """
+
+
+    if torch.is_tensor(W):
+        W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+
     # Optional tqdm import with graceful fallback
     if progress:
         try:
@@ -346,6 +362,12 @@ def simulate_random_walks_EDVW_hypergraph(
     - If `progress=True`, shows a tqdm progress bar over total walks (|V| * N).
     - Falls back silently (no bar) if tqdm is not available.
     """
+
+    if torch.is_tensor(W):
+        W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+
     # Optional tqdm import with graceful fallback
     if progress:
         try:
@@ -1183,7 +1205,14 @@ def simulate_nonlinear_simultaneous_broadcast_extreme(W_raw, R_raw, K, alpha, ba
     Maximized for Mac GPU (MPS) for the FULL V x V case.
     Uses row-batching to manage memory bandwidth and in-place math.
     """
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else 
+        "mps" if torch.backends.mps.is_available() else 
+        "cpu"
+    )
+
+    print(f"Using device: {device}")
+
     V = W_raw.shape[0]
 
     def prepare_matrix(mat):
@@ -1253,9 +1282,7 @@ def simulate_nonlinear_simultaneous_broadcast_extreme(W_raw, R_raw, K, alpha, ba
     del R_norm
     del X
     
-    # Force the Mac GPU to release the memory back to the system
-    if torch.backends.mps.is_available():
-        torch.mps.empty_cache()
+    clear_gpu_memory()
     
     return final_output
 

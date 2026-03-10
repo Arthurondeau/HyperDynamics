@@ -59,7 +59,8 @@ def run_MSM(
     output_dir = Path(output_path).parent
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    master_spectral_df.to_csv(output_path,index=False)
+    #master_spectral_df.to_csv(output_path,index=False)
+    master_spectral_df.to_pickle(f"{output_dir}/MSM_lagtime_analysis.pkl")
 
 def single_trial_MSM_splits(split_list, edge_role_mapping, cfg, trial,output_path, walk_type):
     """

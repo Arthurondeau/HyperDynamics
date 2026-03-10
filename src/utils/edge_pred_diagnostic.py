@@ -12601,7 +12601,7 @@ def _load_split_data(split_id, folds, file_map, size_range):
             for edge in content['per_edge']:
                 em_nodes = edge.get('em_nodes', [])
                 edge_size = len(em_nodes)
-                
+                print('edge size',edge_size)
                 if min_size <= edge_size <= max_size:
                     total_edges_passed += 1
                     

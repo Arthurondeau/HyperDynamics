@@ -27,7 +27,7 @@ def main(cfg: DictConfig):
     # 2. Run random walk hyperedge prediction evaluation
     # Sets parameters
     experiment_type = cfg.experiments.experiment_type
-    
+
     if experiment_type == 'prediction_interactions_intervals':
     
         intervals = []
