@@ -6886,6 +6886,1414 @@ def find_global_best_K(
 
     return best_meta["Ks"]
 
+######COMBOS AGGREGATED SIMILARITY SCORES ####### 
+def summarize_best_K_combo_over_edges_batch_early_fusion(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        stacked_numpy = np.stack(s_steps)
+        return torch.from_numpy(stacked_numpy).float().to(device)
+
+    # Note: Assuming select_balanced_tasks_by_jaccard is defined elsewhere in your environment
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed, Vpool
+    )
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+
+    max_node_idx = max(node_map.values())
+    all_node_names = [None] * (max_node_idx + 1)
+    for name, idx in node_map.items():
+        all_node_names[idx] = name
+    all_node_names = np.array(all_node_names, dtype=object) 
+
+    valid_cand_array = np.array(list(valid_cand_ints))
+
+    all_batches = []
+    global_task_idx = 0 
+    
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            
+            cand_ints_array = valid_cand_array.copy()
+            rng_task = np.random.default_rng(seed + global_task_idx)
+            rng_task.shuffle(cand_ints_array)
+            global_task_idx += 1
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints_array.tolist())
+            b_cand_strs.append(all_node_names[cand_ints_array].tolist())
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+    model_tasks = [
+        ("H_L",  S_steps_hyperwalk_L),
+        ("C",    S_steps_clique),
+        ('RANDOM', S_steps_random)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}     
+    
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        
+        for batch in tqdm(all_batches, desc=f"Computing {label} (Early Fusion)", leave=False):
+            
+            for j in range(len(batch['keys'])):
+                missing_true = batch['missing'][j]
+                cand_strs = batch['cand_strs'][j]
+                preserved_nodes = batch['preserved_orig'][j]
+                c_idx = batch['cand_ints'][j]
+                p_idx = batch['pres_ints'][j]
+                
+                # Execute the heavy search
+                res = run_early_fusion_auc_search(
+                    S_tensor_stack=current_stack,
+                    c_idx=c_idx,
+                    p_idx=p_idx,
+                    missing_true=missing_true,
+                    preserved_strs=preserved_nodes,
+                    candidate_strs=cand_strs,
+                    K_candidates=K_candidates,
+                    combo_sizes=combo_sizes,
+                    beam_width=beam_width,
+                )
+                model_results[label].append(res)
+
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    per_edge = []
+    global_task_idx = 0
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            m_true_set = batch['missing'][j]
+            
+            r_h_l  = model_results["H_L"][global_task_idx]
+            r_c    = model_results["C"][global_task_idx]
+            r_random = model_results["RANDOM"][global_task_idx]
+
+            row = {
+                "edge": batch['keys'][j],
+                "em_nodes": batch['em'][j],
+                "missing": list(sorted(m_true_set, key=str)),
+                "preserved": batch['preserved_orig'][j],
+                "m_true": len(m_true_set),
+                "H_L_auc": float(r_h_l["true_auc"]),
+                "C_auc": float(r_c["true_auc"]),
+                "RANDOM_auc": float(r_random["true_auc"]),
+                "H_L_margin": float(r_h_l["margin"]),
+                "C_margin": float(r_c["margin"]),
+                "RANDOM_margin": float(r_random["margin"]),
+                "H_L_Ks": tuple(r_h_l["Ks"]), "H_L_hits": int(r_h_l["hits"]), "H_L_prec": float(r_h_l["precision"]), "H_L_rec": float(r_h_l["recall"]), "H_L_f1": float(r_h_l["f1"]), "H_L_TOP_N": list(r_h_l["topN"]), "H_L_corrects_nodes": list(sorted(set(r_h_l["topN"]) & m_true_set, key=str)), "H_L_N": int(r_h_l["N_top"]),
+                "C_Ks": tuple(r_c["Ks"]), "C_hits": int(r_c["hits"]), "C_prec": float(r_c["precision"]), "C_rec": float(r_c["recall"]), "C_f1": float(r_c["f1"]), "C_TOP_N": list(r_c["topN"]), "C_corrects_nodes": list(sorted(set(r_c["topN"]) & m_true_set, key=str)), "C_N": int(r_c["N_top"]),
+                "RANDOM": tuple(r_random["Ks"]), "RANDOM_hits": int(r_random["hits"]), "RANDOM_prec": float(r_random["precision"]), "RANDOM_rec": float(r_random["recall"]), "RANDOM_f1": float(r_random["f1"]), "RANDOM_TOP_N": list(r_random["topN"]), "RANDOM_corrects_nodes": list(sorted(set(r_random["topN"]) & m_true_set, key=str)), "RANDOM_N": int(r_random["N_top"]),
+                "RANDOM_raw_targets": r_random["raw_targets"], # ADDED
+                "RANDOM_raw_noise": r_random["raw_noise"],     # ADDED
+                "C_raw_targets": r_c["raw_targets"],     # ADDED
+                "C_raw_noise": r_c["raw_noise"],         # ADDED
+                "H_L_raw_targets": r_h_l["raw_targets"], # ADDED
+                "H_L_raw_noise": r_h_l["raw_noise"],     # ADDED
+            }
+            per_edge.append(row)
+            global_task_idx += 1
+
+    def _get_micro(prefix):
+        h = sum(r[f"{prefix}_hits"] for r in per_edge)
+        s = sum(r[f"{prefix}_N"] for r in per_edge)
+        t = sum(r["m_true"] for r in per_edge)
+        p = h/s if s > 0 else 0.0
+        r = h/t if t > 0 else 0.0
+        return p, r, _f1(p, r)
+
+    m_h_l  = (_safe_mean([r["H_L_prec"] for r in per_edge]), _safe_mean([r["H_L_rec"] for r in per_edge]), _safe_mean([r["H_L_f1"] for r in per_edge]), *_get_micro("H_L"))
+    m_c    = (_safe_mean([r["C_prec"] for r in per_edge]), _safe_mean([r["C_rec"] for r in per_edge]), _safe_mean([r["C_f1"] for r in per_edge]), *_get_micro("C"))
+    m_rand = (_safe_mean([r["RANDOM_prec"] for r in per_edge]), _safe_mean([r["RANDOM_rec"] for r in per_edge]), _safe_mean([r["RANDOM_f1"] for r in per_edge]), *_get_micro("RANDOM"))
+    
+    m_h_l_margin = _safe_mean([r["H_L_margin"] for r in per_edge])
+    m_c_margin = _safe_mean([r["C_margin"] for r in per_edge])
+    m_rand_margin = _safe_mean([r["RANDOM_margin"] for r in per_edge])
+    m_h_l_auc = _safe_mean([r["H_L_auc"] for r in per_edge])
+    m_c_auc = _safe_mean([r["C_auc"] for r in per_edge])
+    m_rand_auc = _safe_mean([r["RANDOM_auc"] for r in per_edge])
+
+    print(f"--- Hyperwalk Lazy --- \n True Mean AUC={m_h_l_auc:.6f} | Old Margin={m_h_l_margin:.6f}")
+    print(f"--- Clique --- \n True Mean AUC={m_c_auc:.6f} | Old Margin={m_c_margin:.6f}")
+    print(f"--- Random --- \n True Mean AUC={m_rand_auc:.6f} | Old Margin={m_rand_margin:.6f}")
+
+    print(f"\n--- EXPRESSIVITY BOUNDS (ORACLE VS PROXY) ---")
+    print(f"--- Hyperwalk Lazy --- \n Mean F1={m_h_l[2]:.6f} | Old Margin={m_h_l_margin:.6f}")
+    print(f"--- Clique ---         \n Mean F1={m_c[2]:.6f} | Old Margin={m_c_margin:.6f}")
+    print(f"--- Random ---         \n Mean F1={m_rand[2]:.6f} | Old Margin={m_rand_margin:.6f}")
+    
+    if print_summary:
+        print(f"\n================ SUMMARY: Best K-combo (Preserved Hits -> AUC) ================\nEdges evaluated: {len(per_edge)}")
+        for label, m in [("Hyperwalk Lazy", m_h_l),("Clique", m_c), ("Random", m_rand)]:
+            print(f"--- {label} ---\nMacro AUC={m[2]:.6f}")
+
+    plot_k_combo_heatmap(per_edge, model_prefix="H_L")
+
+    def compute_structural_diagnostics(row, model_prefix="H_L"):
+        """
+        Calculates the physical separation metrics between target and noise distributions.
+        Used to invalidate 'lucky' ranking hits from pure noise.
+        """
+        targets = np.array(row[f'{model_prefix}_raw_targets'], dtype=float)
+        noise = np.array(row[f'{model_prefix}_raw_noise'], dtype=float)
+        
+        if len(targets) == 0 or len(noise) < 2:
+            return {"margin": 0.0, "cohens_d": 0.0, "z_score": 0.0}
+
+        mu_t, mu_n = np.mean(targets), np.mean(noise)
+        std_t, std_n = np.std(targets, ddof=1), np.std(noise, ddof=1)
+        
+        # 1. Raw Margin (The Physical Gap)
+        margin = mu_t - mu_n
+        
+        # 2. Pooled Standard Deviation (Denominator for Cohen's d)
+        n_t, n_n = len(targets), len(noise)
+        pooled_std = np.sqrt(((n_t - 1) * std_t**2 + (n_n - 1) * std_n**2) / (n_t + n_n - 2))
+        
+        # 3. Cohen's d (Effect Size)
+        # Note: If std is near zero (Random model variance collapse), d becomes massive.
+        cohens_d = margin / (pooled_std + 1e-9)
+        
+        # 4. Standard Z-score of targets relative to noise
+        z_score = margin / (std_n + 1e-9)
+        
+        return {
+            "margin": float(margin),
+            "cohens_d": float(cohens_d),
+            "z_score": float(z_score)
+        }
+        
+    for r in per_edge:
+        # Diagnostic for Hyperwalk
+        hw_diag = compute_structural_diagnostics(r, "H_L")
+        r['H_L_d'] = hw_diag['cohens_d']
+        r['H_L_z'] = hw_diag['z_score']
+        
+        # Diagnostic for Random
+        rnd_diag = compute_structural_diagnostics(r, "RANDOM")
+        r['RANDOM_d'] = rnd_diag['cohens_d']
+        r['RANDOM_z'] = rnd_diag['z_score']
+        
+    def plot_rigorous_performance_summary(per_edge, margin_threshold=0.05):
+        # Convert per_edge list to DataFrame
+        data = []
+        for r in per_edge:
+            data.append({'Model': 'Hyperwalk', 'F1': r['H_L_f1'], 'Margin': r['H_L_margin']})
+            data.append({'Model': 'Clique', 'F1': r['C_f1'], 'Margin': r['C_margin']})
+            data.append({'Model': 'Random', 'F1': r['RANDOM_f1'], 'Margin': r['RANDOM_margin']})
+        
+        df = pd.DataFrame(data)
+        
+        # Calculate Rigorous F1 (M > threshold)
+        df['Rigorous_F1'] = np.where(df['Margin'] > margin_threshold, df['F1'], 0)
+        
+        summary = df.groupby('Model').agg({
+            'F1': 'mean',
+            'Rigorous_F1': 'mean',
+            'Margin': 'mean'
+        }).reindex(['Clique', 'Hyperwalk', 'Random'])
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+        # Scatter Plot
+        colors = {'Hyperwalk': 'royalblue', 'Clique': 'seagreen', 'Random': 'gray'}
+        for model in colors.keys():
+            sub = df[df['Model'] == model]
+            ax1.scatter(sub['Margin'], sub['F1'], color=colors[model], alpha=0.3, label=model, s=12)
+
+        ax1.axvline(x=margin_threshold, color='red', linestyle='--', label=f'Rigor Threshold (M={margin_threshold})')
+        ax1.set_xlabel('Structural Margin ($\mu_T - \mu_F$)')
+        ax1.set_ylabel('F1 Score')
+        ax1.set_title('Structural Margin vs. Ranking Accuracy')
+        ax1.legend()
+
+        # Bar Plot
+        x = np.arange(len(summary.index))
+        width = 0.35
+        ax2.bar(x - width/2, summary['F1'], width, label='Raw F1', color='lightgray')
+        ax2.bar(x + width/2, summary['Rigorous_F1'], width, label=f'Rigorous F1 (M > {margin_threshold})', color='darkblue')
+
+        ax2.set_ylabel('Mean Score')
+        ax2.set_title('Impact of Structural Filtering on Performance')
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(summary.index)
+        ax2.legend()
+        
+        plt.tight_layout()
+        plt.savefig('/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/final_rigorous_expressivity_report.png')
+        plt.show()
+
+    # Run it:
+    plot_rigorous_performance_summary(per_edge)
+
+    # =====================================================================
+    # ---> TRIGGER THE DIAGNOSTIC PLOT FOR THE FIRST EDGE <---
+    # =====================================================================
+    if len(model_results["H_L"]) > 0:
+        plot_3_model_distributions(
+            model_results["H_L"][0],
+            model_results["C"][0],
+            model_results["RANDOM"][0],
+            edge_id=str(per_edge[0]["edge"][:2])
+        )
+
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": len(per_edge),
+            "Hyperwalk_L": {"macro": {"precision": m_h_l[0], "recall": m_h_l[1], "f1": m_h_l[2], "margin": m_h_l_margin}, "micro": {"precision": m_h_l[3], "recall": m_h_l[4], "f1": m_h_l[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "H_L_Ks"), "best_K_hist": _k_usage_hist(per_edge, "H_L_Ks")},
+            "Clique": {"macro": {"precision": m_c[0], "recall": m_c[1], "f1": m_c[2], "margin": m_c_margin}, "micro": {"precision": m_c[3], "recall": m_c[4], "f1": m_c[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "C_Ks"), "best_K_hist": _k_usage_hist(per_edge, "C_Ks")},
+            "Random": {"macro": {"precision": m_rand[0], "recall": m_rand[1], "f1": m_rand[2], "margin": m_rand_margin}, "micro": {"precision": m_rand[3], "recall": m_rand[4], "f1": m_rand[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "RANDOM"), "best_K_hist": _k_usage_hist(per_edge, "RANDOM")},
+        }
+    }
+    
+    # Note: Assuming compute_statistical_dominance is defined in your environment
+    try:
+        out["statistical_significance"] = compute_statistical_dominance(per_edge)
+    except NameError:
+        print("\n[Note] compute_statistical_dominance not defined in this scope, skipping stats.")
+
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    gc.collect()
+    
+    return out
+
+
+
+##### BEAM SEARCH PER SAMPLE SIZE BATCH ##### 
+def summarize_best_K_combo_over_edges_batch_early_fusion_category(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        stacked_numpy = np.stack(s_steps)
+        return torch.from_numpy(stacked_numpy).float().to(device)
+
+    # Note: Assuming select_balanced_tasks_by_jaccard is defined elsewhere in your environment
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed, Vpool
+    )
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+
+    max_node_idx = max(node_map.values())
+    all_node_names = [None] * (max_node_idx + 1)
+    for name, idx in node_map.items():
+        all_node_names[idx] = name
+    all_node_names = np.array(all_node_names, dtype=object) 
+
+    valid_cand_array = np.array(list(valid_cand_ints))
+
+    all_batches = []
+    global_task_idx = 0 
+    
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            
+            cand_ints_array = valid_cand_array.copy()
+            rng_task = np.random.default_rng(seed + global_task_idx)
+            rng_task.shuffle(cand_ints_array)
+            global_task_idx += 1
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints_array.tolist())
+            b_cand_strs.append(all_node_names[cand_ints_array].tolist())
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+    model_tasks = [
+        ("H_L",  S_steps_hyperwalk_L),
+        ("C",    S_steps_clique),
+        ('RANDOM', S_steps_random)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}     
+    
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        
+        for batch in tqdm(all_batches, desc=f"Computing {label} (Category Fusion)", leave=False):
+            
+            # Execute the search globally for the entire batch category
+            batch_results = run_category_early_fusion_auc_search_category(
+                batch_data=batch,
+                S_tensor_stack=current_stack,
+                K_candidates=K_candidates,
+                combo_sizes=combo_sizes,
+                beam_width=beam_width,
+                chunk_size=64, # Adjust down if VRAM runs out
+                strict_snr_threshold=2.0 
+            )
+            
+            # Extend the model results with the output list
+            model_results[label].extend(batch_results)
+
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    per_edge = []
+    global_task_idx = 0
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            m_true_set = batch['missing'][j]
+            
+            r_h_l  = model_results["H_L"][global_task_idx]
+            r_c    = model_results["C"][global_task_idx]
+            r_random = model_results["RANDOM"][global_task_idx]
+
+            row = {
+                "edge": batch['keys'][j],
+                "em_nodes": batch['em'][j],
+                "missing": list(sorted(m_true_set, key=str)),
+                "preserved": batch['preserved_orig'][j],
+                "m_true": len(m_true_set),
+                "H_L_auc": float(r_h_l["true_auc"]),
+                "C_auc": float(r_c["true_auc"]),
+                "RANDOM_auc": float(r_random["true_auc"]),
+                "H_L_margin": float(r_h_l["margin"]),
+                "C_margin": float(r_c["margin"]),
+                "RANDOM_margin": float(r_random["margin"]),
+                "H_L_Ks": tuple(r_h_l["Ks"]), "H_L_hits": int(r_h_l["hits"]), "H_L_prec": float(r_h_l["precision"]), "H_L_rec": float(r_h_l["recall"]), "H_L_f1": float(r_h_l["f1"]), "H_L_TOP_N": list(r_h_l["topN"]), "H_L_corrects_nodes": list(sorted(set(r_h_l["topN"]) & m_true_set, key=str)), "H_L_N": int(r_h_l["N_top"]),
+                "C_Ks": tuple(r_c["Ks"]), "C_hits": int(r_c["hits"]), "C_prec": float(r_c["precision"]), "C_rec": float(r_c["recall"]), "C_f1": float(r_c["f1"]), "C_TOP_N": list(r_c["topN"]), "C_corrects_nodes": list(sorted(set(r_c["topN"]) & m_true_set, key=str)), "C_N": int(r_c["N_top"]),
+                "RANDOM": tuple(r_random["Ks"]), "RANDOM_hits": int(r_random["hits"]), "RANDOM_prec": float(r_random["precision"]), "RANDOM_rec": float(r_random["recall"]), "RANDOM_f1": float(r_random["f1"]), "RANDOM_TOP_N": list(r_random["topN"]), "RANDOM_corrects_nodes": list(sorted(set(r_random["topN"]) & m_true_set, key=str)), "RANDOM_N": int(r_random["N_top"]),
+            }
+            per_edge.append(row)
+            global_task_idx += 1
+
+    def _get_micro(prefix):
+        h = sum(r[f"{prefix}_hits"] for r in per_edge)
+        s = sum(r[f"{prefix}_N"] for r in per_edge)
+        t = sum(r["m_true"] for r in per_edge)
+        p = h/s if s > 0 else 0.0
+        r = h/t if t > 0 else 0.0
+        return p, r, _f1(p, r)
+
+    m_h_l  = (_safe_mean([r["H_L_prec"] for r in per_edge]), _safe_mean([r["H_L_rec"] for r in per_edge]), _safe_mean([r["H_L_f1"] for r in per_edge]), *_get_micro("H_L"))
+    m_c    = (_safe_mean([r["C_prec"] for r in per_edge]), _safe_mean([r["C_rec"] for r in per_edge]), _safe_mean([r["C_f1"] for r in per_edge]), *_get_micro("C"))
+    m_rand = (_safe_mean([r["RANDOM_prec"] for r in per_edge]), _safe_mean([r["RANDOM_rec"] for r in per_edge]), _safe_mean([r["RANDOM_f1"] for r in per_edge]), *_get_micro("RANDOM"))
+    
+    m_h_l_margin = _safe_mean([r["H_L_margin"] for r in per_edge])
+    m_c_margin = _safe_mean([r["C_margin"] for r in per_edge])
+    m_rand_margin = _safe_mean([r["RANDOM_margin"] for r in per_edge])
+    m_h_l_auc = _safe_mean([r["H_L_auc"] for r in per_edge])
+    m_c_auc = _safe_mean([r["C_auc"] for r in per_edge])
+    m_rand_auc = _safe_mean([r["RANDOM_auc"] for r in per_edge])
+
+    print(f"--- Hyperwalk Lazy --- \n True Mean AUC={m_h_l_auc:.6f} | Old Margin={m_h_l_margin:.6f}")
+    print(f"--- Clique --- \n True Mean AUC={m_c_auc:.6f} | Old Margin={m_c_margin:.6f}")
+    print(f"--- Random --- \n True Mean AUC={m_rand_auc:.6f} | Old Margin={m_rand_margin:.6f}")
+
+    print(f"\n--- EXPRESSIVITY BOUNDS (ORACLE VS PROXY) ---")
+    print(f"--- Hyperwalk Lazy --- \n Mean AUC={m_h_l[2]:.6f} | Old Margin={m_h_l_margin:.6f}")
+    print(f"--- Clique ---         \n Mean AUC={m_c[2]:.6f} | Old Margin={m_c_margin:.6f}")
+    print(f"--- Random ---         \n Mean AUC={m_rand[2]:.6f} | Old Margin={m_rand_margin:.6f}")
+    
+    if print_summary:
+        print(f"\n================ SUMMARY: Best K-combo (Preserved Hits -> AUC) ================\nEdges evaluated: {len(per_edge)}")
+        for label, m in [("Hyperwalk Lazy", m_h_l),("Clique", m_c), ("Random", m_rand)]:
+            print(f"--- {label} ---\nMacro AUC={m[2]:.6f}")
+
+    plot_k_combo_heatmap(per_edge, model_prefix="H_L")
+
+    # =====================================================================
+    # ---> TRIGGER THE DIAGNOSTIC PLOT FOR THE FIRST EDGE <---
+    # =====================================================================
+    if len(model_results["H_L"]) > 0:
+        plot_3_model_distributions(
+            model_results["H_L"][0],
+            model_results["C"][0],
+            model_results["RANDOM"][0],
+            edge_id=str(per_edge[0]["edge"][:2])
+        )
+
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": len(per_edge),
+            "Hyperwalk_L": {"macro": {"precision": m_h_l[0], "recall": m_h_l[1], "f1": m_h_l[2], "margin": m_h_l_margin}, "micro": {"precision": m_h_l[3], "recall": m_h_l[4], "f1": m_h_l[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "H_L_Ks"), "best_K_hist": _k_usage_hist(per_edge, "H_L_Ks")},
+            "Clique": {"macro": {"precision": m_c[0], "recall": m_c[1], "f1": m_c[2], "margin": m_c_margin}, "micro": {"precision": m_c[3], "recall": m_c[4], "f1": m_c[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "C_Ks"), "best_K_hist": _k_usage_hist(per_edge, "C_Ks")},
+            "Random": {"macro": {"precision": m_rand[0], "recall": m_rand[1], "f1": m_rand[2], "margin": m_rand_margin}, "micro": {"precision": m_rand[3], "recall": m_rand[4], "f1": m_rand[5]}, "winning_combo_sizes": _combo_size_hist(per_edge, "RANDOM"), "best_K_hist": _k_usage_hist(per_edge, "RANDOM")},
+        }
+    }
+    
+    # Note: Assuming compute_statistical_dominance is defined in your environment
+    try:
+        out["statistical_significance"] = compute_statistical_dominance(per_edge)
+    except NameError:
+        print("\n[Note] compute_statistical_dominance not defined in this scope, skipping stats.")
+
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    gc.collect()
+    
+    return out
+
+
+def entropy_fn_batched(x, device):
+    mask = x > 1e-38 
+    x_safe = torch.where(mask, x, torch.tensor(1.0, device=device))
+    return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+def run_category_early_fusion_auc_search_category(
+    batch_data: dict,
+    S_tensor_stack: torch.Tensor,
+    K_candidates: list,
+    combo_sizes: tuple,
+    beam_width: int,
+    chunk_size: int = 64,
+    strict_snr_threshold: float = 2.0
+):
+    device = S_tensor_stack.device
+    num_edges = len(batch_data['keys'])
+    
+    # ==========================================
+    # 1. PRE-PROCESS ALL EDGES IN THE CATEGORY
+    # ==========================================
+    edges_info = []
+    for j in range(num_edges):
+        c_idx = batch_data['cand_ints'][j]
+        p_idx = batch_data['pres_ints'][j]
+        missing_true = batch_data['missing'][j]
+        preserved_strs = set(batch_data['preserved_orig'][j])
+        candidate_strs = batch_data['cand_strs'][j]
+        
+        c_tensor_idx = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+        dist_c_all = S_tensor_stack[:, c_tensor_idx, :]
+        
+        lp = len(p_idx)
+        lc = len(c_idx)
+        
+        if lp > 0:
+            p_tensor_idx = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+            dist_p_all = S_tensor_stack[:, p_tensor_idx, :]
+        else:
+            dist_p_all = None
+
+        t_val = lp + 1.0
+        log_t = math.log2(t_val)
+        
+        missing_idx = [i for i, c in enumerate(candidate_strs) if c in missing_true]
+        preserved_idx = [i for i, c in enumerate(candidate_strs) if c in preserved_strs]
+        fake_idx = [i for i, c in enumerate(candidate_strs) if i not in missing_idx and i not in preserved_idx]
+        
+        N_target = max(len(missing_idx), 1)
+        N_fake = max(len(fake_idx), 1)
+        
+        is_missing_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+        if missing_idx: is_missing_tensor[missing_idx] = True
+            
+        is_pres_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+        if preserved_idx: is_pres_tensor[preserved_idx] = True
+            
+        edges_info.append({
+            'dist_c_all': dist_c_all, 'dist_p_all': dist_p_all,
+            'is_missing': is_missing_tensor, 'is_pres': is_pres_tensor,
+            'N_target': N_target, 'N_fake': N_fake,
+            't_val': t_val, 'log_t': log_t,
+            'candidate_strs': candidate_strs,
+            'missing_true': missing_true, 'preserved_strs': preserved_strs
+        })
+
+    # ==========================================
+    # 2. BEAM SEARCH OVER THE CATEGORY
+    # ==========================================
+    N_nodes = S_tensor_stack.shape[-1]
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    best_category_Ks = ()
+    best_category_score = -1.0
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for _ in actual_sizes:
+        candidates_beam = list(set(tuple(sorted(base + (k,))) for base in beams for k in K_candidates if k not in base))
+        if not candidates_beam: break
+        
+        B = len(candidates_beam)
+        beam_idx_matrix = torch.tensor([[k_map[k] for k in ks] for ks in candidates_beam], dtype=torch.long, device=device)
+        scores_for_pruning = torch.zeros(B, device=device)
+        
+        for chunk_start in range(0, B, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, B)
+            chunk_idx = beam_idx_matrix[chunk_start:chunk_end] 
+            
+            # Accumulators for the whole category
+            category_chunk_hits = torch.zeros(chunk_end - chunk_start, device=device)
+            category_chunk_margin = torch.zeros(chunk_end - chunk_start, device=device)
+            
+            # Evaluate this chunk of combos across ALL edges in the category
+            for edge in edges_info:
+                P_c_batch = edge['dist_c_all'][chunk_idx].mean(dim=1) 
+                
+                if edge['dist_p_all'] is not None:
+                    P_p_batch = edge['dist_p_all'][chunk_idx].mean(dim=1) 
+                    sum_dist_p_batch = P_p_batch.sum(dim=1, keepdim=True) 
+                    sum_h_p_batch = entropy_fn_batched(P_p_batch, device).sum(dim=1, keepdim=True) 
+                else:
+                    sum_dist_p_batch = torch.zeros((chunk_end - chunk_start, 1, N_nodes), device=device)
+                    sum_h_p_batch = torch.zeros((chunk_end - chunk_start, 1), device=device)
+
+                h_c_batch = entropy_fn_batched(P_c_batch, device) 
+                term2_batch = (sum_h_p_batch + h_c_batch) / edge['t_val']
+                M_batch = (sum_dist_p_batch + P_c_batch) / edge['t_val']
+                term1_batch = entropy_fn_batched(M_batch, device) 
+                
+                combo_scores_batch = 1.0 - ((term1_batch - term2_batch) / edge['log_t']) 
+                
+                combo_scores_masked = combo_scores_batch.clone()
+                if edge['is_pres'].any():
+                    combo_scores_masked[:, edge['is_pres']] = -float('inf')
+                    
+                _, top_indices_batch = torch.topk(combo_scores_masked, k=edge['N_target'], dim=1)
+                hits_batch = edge['is_missing'][top_indices_batch].sum(dim=1).float() 
+                
+                missing_scores_batch = combo_scores_batch[:, edge['is_missing']]
+                noise_scores_batch = combo_scores_batch[:, ~edge['is_missing'] & ~edge['is_pres']]
+                
+                mu_target_batch = missing_scores_batch.sum(dim=1) / edge['N_target']
+                mu_noise_batch = noise_scores_batch.sum(dim=1) / edge['N_fake']
+                oracle_margin_batch = mu_target_batch - mu_noise_batch
+                
+                sigma_noise_batch = noise_scores_batch.std(dim=1) + 1e-9
+                oracle_snr_batch = oracle_margin_batch / sigma_noise_batch
+                
+                # THE KILL SWITCH (Per-Edge)
+                # If an edge's signal is pure noise, it contributes 0 hits to the category total.
+                failed_snr_mask = oracle_snr_batch < strict_snr_threshold
+                hits_batch[failed_snr_mask] = 0.0 
+                
+                safe_margin_batch = torch.clamp(oracle_margin_batch, min=0.0)
+                safe_margin_batch[failed_snr_mask] = 0.0
+                
+                # Accumulate valid hits and margins for the category
+                category_chunk_hits += hits_batch
+                category_chunk_margin += safe_margin_batch
+                
+            # Category Objective Score for this chunk
+            chunk_category_scores = category_chunk_hits + (category_chunk_margin * 1e-4)
+            scores_for_pruning[chunk_start:chunk_end] = chunk_category_scores
+            
+            max_chunk_idx = torch.argmax(chunk_category_scores).item()
+            if chunk_category_scores[max_chunk_idx] > best_category_score:
+                best_category_score = chunk_category_scores[max_chunk_idx].item()
+                best_category_Ks = candidates_beam[chunk_start + max_chunk_idx]
+
+        if B > beam_width:
+            top_beam_idx = torch.topk(scores_for_pruning, k=beam_width).indices.cpu().numpy()
+        else:
+            top_beam_idx = torch.argsort(scores_for_pruning, descending=True).cpu().numpy()
+            
+        beams = [candidates_beam[i] for i in top_beam_idx]
+
+    # ==========================================
+    # 3. EVALUATE ALL EDGES USING THE WINNING K
+    # ==========================================
+    # If no K passed the kill switch anywhere, fallback to a default K (e.g., K=1)
+    if not best_category_Ks:
+        best_category_Ks = (K_candidates[0],)
+        
+    final_results = []
+    best_k_idx = torch.tensor([k_map[k] for k in best_category_Ks], dtype=torch.long, device=device).unsqueeze(0)
+    
+    for edge in edges_info:
+        P_c_batch = edge['dist_c_all'][best_k_idx].mean(dim=1)
+        
+        if edge['dist_p_all'] is not None:
+            P_p_batch = edge['dist_p_all'][best_k_idx].mean(dim=1) 
+            sum_dist_p_batch = P_p_batch.sum(dim=1, keepdim=True) 
+            sum_h_p_batch = entropy_fn_batched(P_p_batch, device).sum(dim=1, keepdim=True) 
+        else:
+            sum_dist_p_batch = torch.zeros((1, 1, N_nodes), device=device)
+            sum_h_p_batch = torch.zeros((1, 1), device=device)
+
+        h_c_batch = entropy_fn_batched(P_c_batch, device) 
+        term2_batch = (sum_h_p_batch + h_c_batch) / edge['t_val']
+        M_batch = (sum_dist_p_batch + P_c_batch) / edge['t_val']
+        term1_batch = entropy_fn_batched(M_batch, device) 
+        
+        final_scores = 1.0 - ((term1_batch - term2_batch) / edge['log_t'])
+        final_scores = final_scores.squeeze(0) # [lc]
+        
+        combo_scores_masked = final_scores.clone()
+        if edge['is_pres'].any():
+            combo_scores_masked[edge['is_pres']] = -float('inf')
+            
+        _, top_indices = torch.topk(combo_scores_masked, k=edge['N_target'])
+        hits_val = edge['is_missing'][top_indices].sum().item()
+        prec_val = hits_val / edge['N_target']
+        
+        pos_scores = final_scores[edge['is_missing']].unsqueeze(1) 
+        neg_scores = final_scores[~edge['is_missing'] & ~edge['is_pres']].unsqueeze(0) 
+        
+        comparisons = (pos_scores > neg_scores).float()
+        ties = (pos_scores == neg_scores).float() * 0.5
+        true_auc_val = (comparisons + ties).mean().item()
+        
+        mu_t = pos_scores.mean().item() if pos_scores.numel() > 0 else 0.0
+        mu_n = neg_scores.mean().item() if neg_scores.numel() > 0 else 0.0
+        margin_val = mu_t - mu_n
+        
+        sigma_n = neg_scores.std().item() + 1e-9 if neg_scores.numel() > 1 else 1e-9
+        snr_val = margin_val / sigma_n
+        
+        final_results.append({
+            "Ks": best_category_Ks,
+            "hits": int(hits_val), 
+            "f1": float(prec_val),    
+            "precision": float(prec_val),
+            "recall": float(prec_val),
+            "true_auc": float(true_auc_val), 
+            "topN": [edge['candidate_strs'][idx] for idx in top_indices.cpu().numpy()],
+            "N_top": edge['N_target'],
+            "margin": float(margin_val),
+            "snr_z": float(snr_val),
+            "raw_targets": pos_scores.flatten().cpu().numpy(),
+            "raw_noise": neg_scores.flatten().cpu().numpy()
+        })
+
+    return final_results
+
+
+def entropy_fn_batched(x, device):
+    """Fast entropy calculation that supports parallel batched dimensions."""
+    mask = x > 1e-38 
+    x_safe = torch.where(mask, x, torch.tensor(1.0, device=device))
+    return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+def entropy_fn(x, device):
+    """Pragmatic fast entropy to avoid boolean mask instantiations in VRAM."""
+    mask = x > 1e-38 
+    x_safe = torch.where(mask, x, torch.tensor(1.0, device=device))
+    return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+def run_early_fusion_auc_search_scalar(
+    S_tensor_stack: torch.Tensor,
+    c_idx: list[int],
+    p_idx: list[int],
+    missing_true: set,
+    preserved_strs: list,
+    candidate_strs: list,
+    K_candidates: list,
+    combo_sizes: tuple,
+    beam_width: int,
+    strict_snr_threshold: float = 2.0
+):
+    device = S_tensor_stack.device
+    
+    # --- 1. SLICE DISTRIBUTIONS TO SAVE VRAM ---
+    c_tensor_idx = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+    dist_c_all = S_tensor_stack[:, c_tensor_idx, :] # Shape: [num_Ks, lc, N]
+    
+    lp = len(p_idx)
+    lc = len(c_idx)
+    
+    if lp > 0:
+        p_tensor_idx = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+        dist_p_all = S_tensor_stack[:, p_tensor_idx, :] # Shape: [num_Ks, lp, N]
+    else:
+        dist_p_all = None
+
+    t_val = lp + 1.0
+    log_t = math.log2(t_val)
+    
+    # --- 2. INDEX MAPPING ---
+    missing_set = set(missing_true)
+    preserved_set = set(preserved_strs)
+    
+    missing_idx = [i for i, c in enumerate(candidate_strs) if c in missing_set]
+    preserved_idx = [i for i, c in enumerate(candidate_strs) if c in preserved_set]
+    fake_idx = [i for i, c in enumerate(candidate_strs) if c not in missing_set and c not in preserved_set]
+    
+    N_pres = max(len(preserved_idx), 1)
+    N_target = max(len(missing_idx), 1)
+    N_fake = max(len(fake_idx), 1)
+    
+    is_missing_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if missing_idx: is_missing_tensor[missing_idx] = True
+        
+    is_pres_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if preserved_idx: is_pres_tensor[preserved_idx] = True
+
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    
+    best_meta = {
+        "score": -1.0, "Ks": (), "hits": 0, "f1": 0.0, "precision": 0.0, 
+        "recall": 0.0, "true_auc": 0.50, "topN": [], "N_top": N_target, 
+        "margin": 0.0, "snr_z": 0.0, "raw_targets": None, "raw_noise": None
+    }
+    
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for _ in actual_sizes:
+        candidates_beam = list(set(tuple(sorted(base + (k,))) for base in beams for k in K_candidates if k not in base))
+        if not candidates_beam: break
+        
+        beam_scores_list = []
+        
+        # --- 3. SEQUENTIAL EARLY FUSION EVALUATION LOOP ---
+        for ks in candidates_beam:
+            beam_idx = torch.tensor([k_map[k] for k in ks], dtype=torch.long, device=device)
+            
+            # EARLY FUSION: Aggregate the distributions BEFORE entropy
+            P_c_combo = dist_c_all[beam_idx].mean(dim=0) # [lc, N]
+            
+            if dist_p_all is not None:
+                P_p_combo = dist_p_all[beam_idx].mean(dim=0) # [lp, N]
+                sum_dist_p_combo = P_p_combo.sum(dim=0, keepdim=True) # [1, N]
+                sum_h_p_combo = entropy_fn(P_p_combo, device).sum(dim=0, keepdim=True) # [1]
+            else:
+                sum_dist_p_combo = torch.zeros((1, dist_c_all.shape[-1]), device=device)
+                sum_h_p_combo = torch.zeros((1,), device=device)
+
+            # COMPUTE GJS ON AGGREGATED DISTRIBUTIONS
+            h_c_combo = entropy_fn(P_c_combo, device) # [lc]
+            term2 = (sum_h_p_combo + h_c_combo) / t_val
+            M = (sum_dist_p_combo + P_c_combo) / t_val
+            term1 = entropy_fn(M, device) # [lc]
+            
+            gjs = term1 - term2
+            combo_scores = 1.0 - (gjs / log_t) # Shape: [lc]
+            
+            # Masking
+            combo_scores_masked = combo_scores.clone()
+            if preserved_idx:
+                combo_scores_masked[is_pres_tensor] = -float('inf')
+                
+            # Hits Evaluation
+            _, top_indices = torch.topk(combo_scores_masked, k=N_target)
+            hits = is_missing_tensor[top_indices].sum().float()
+            
+            # SNR Evaluation
+            missing_sum = combo_scores[is_missing_tensor].sum()
+            noise_scores = combo_scores[~is_missing_tensor & ~is_pres_tensor]
+            noise_sum = noise_scores.sum()
+            
+            mu_target = missing_sum / N_target
+            mu_noise = noise_sum / N_fake
+            oracle_margin = mu_target - mu_noise
+            
+            sigma_noise = noise_scores.std() + 1e-9
+            oracle_snr = oracle_margin / sigma_noise
+            
+            # ==========================================================
+            # THE KILL SWITCH
+            # ==========================================================
+            if oracle_snr < strict_snr_threshold:
+                hits = torch.tensor(-1.0, device=device)
+                
+            safe_margin = torch.clamp(oracle_margin, min=0.0)
+            score_val = (hits + (safe_margin * 1e-4)).item()
+            
+            beam_scores_list.append((score_val, ks, combo_scores, hits.item(), oracle_margin.item(), oracle_snr.item(), top_indices))
+
+        # --- 4. PRUNE AND UPDATE ---
+        beam_scores_list.sort(key=lambda x: x[0], reverse=True)
+        beams = [x[1] for x in beam_scores_list[:beam_width]]
+        
+        best_step = beam_scores_list[0]
+        
+        if best_step[0] >= 0 and best_step[0] > best_meta["score"]:
+            combo_scores = best_step[2]
+            hits_val = best_step[3]
+            prec_val = hits_val / N_target
+            
+            pos_scores = combo_scores[is_missing_tensor].unsqueeze(1) 
+            neg_scores = combo_scores[~is_missing_tensor & ~is_pres_tensor].unsqueeze(0) 
+            
+            comparisons = (pos_scores > neg_scores).float()
+            ties = (pos_scores == neg_scores).float() * 0.5
+            true_auc_val = (comparisons + ties).mean().item()
+            
+            best_meta = {
+                "score": float(best_step[0]),
+                "Ks": best_step[1],
+                "hits": int(hits_val), 
+                "f1": float(prec_val),    
+                "precision": float(prec_val),
+                "recall": float(prec_val),
+                "true_auc": float(true_auc_val), 
+                "topN": [candidate_strs[idx] for idx in best_step[6].cpu().numpy()],
+                "N_top": N_target,
+                "margin": float(best_step[4]),
+                "snr_z": float(best_step[5]),
+                "raw_targets": pos_scores.flatten().cpu().numpy(),
+                "raw_noise": neg_scores.flatten().cpu().numpy()
+            }
+
+    return best_meta
+
+def entropy_fn_batched(x, device):
+    """Fast entropy calculation that supports parallel batched dimensions."""
+    mask = x > 1e-38 
+    x_safe = torch.where(mask, x, torch.tensor(1.0, device=device))
+    return -torch.sum(x * torch.log2(x_safe), dim=-1)
+
+def run_early_fusion_auc_search(
+    S_tensor_stack: torch.Tensor,
+    c_idx: list[int],
+    p_idx: list[int],
+    missing_true: set,
+    preserved_strs: list,
+    candidate_strs: list,
+    K_candidates: list,
+    combo_sizes: tuple,
+    beam_width: int,
+    chunk_size: int = 64,
+    margin_threshold: float = 0.05  # <-- ADDED: EVT-derived structural threshold
+):
+    device = S_tensor_stack.device
+    
+    # --- 1. SLICE DISTRIBUTIONS TO SAVE VRAM ---
+    c_tensor_idx = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+    dist_c_all = S_tensor_stack[:, c_tensor_idx, :] # Shape: [num_Ks, lc, N]
+    
+    lp = len(p_idx)
+    lc = len(c_idx)
+    N_nodes = S_tensor_stack.shape[-1]
+    
+    if lp > 0:
+        p_tensor_idx = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+        dist_p_all = S_tensor_stack[:, p_tensor_idx, :] # Shape: [num_Ks, lp, N]
+    else:
+        dist_p_all = None
+
+    t_val = lp + 1.0
+    log_t = math.log2(t_val)
+    
+    # --- 2. INDEX MAPPING ---
+    missing_set = set(missing_true)
+    preserved_set = set(preserved_strs)
+    
+    missing_idx = [i for i, c in enumerate(candidate_strs) if c in missing_set]
+    preserved_idx = [i for i, c in enumerate(candidate_strs) if c in preserved_set]
+    fake_idx = [i for i, c in enumerate(candidate_strs) if i not in missing_idx and i not in preserved_idx]
+    
+    N_pres = max(len(preserved_idx), 1)
+    N_target = max(len(missing_idx), 1)
+    N_fake = max(len(fake_idx), 1)
+    
+    is_missing_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if missing_idx: is_missing_tensor[missing_idx] = True
+        
+    is_pres_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if preserved_idx: is_pres_tensor[preserved_idx] = True
+
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    
+    best_meta = {
+        "score": -1.0, "Ks": (), "hits": 0, "f1": 0.0, "precision": 0.0, 
+        "recall": 0.0, "true_auc": 0.50, "topN": [], "N_top": N_target, 
+        "margin": 0.0, "snr_z": 0.0, "raw_targets": None, "raw_noise": None
+    }
+    
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for _ in actual_sizes:
+        candidates_beam = list(set(tuple(sorted(base + (k,))) for base in beams for k in K_candidates if k not in base))
+        if not candidates_beam: break
+        
+        B = len(candidates_beam)
+        beam_idx_matrix = torch.tensor([[k_map[k] for k in ks] for ks in candidates_beam], dtype=torch.long, device=device)
+        
+        scores_for_pruning = torch.zeros(B, device=device)
+        
+        best_round_score = -1.0
+        best_round_idx = -1
+        best_round_scores_tensor = None
+        best_round_hits = 0
+        best_round_margin = 0.0
+        best_round_snr = 0.0
+        best_round_top_indices = None
+        
+        # --- 3. CHUNKED VECTORIZED EVALUATION LOOP ---
+        for chunk_start in range(0, B, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, B)
+            chunk_idx = beam_idx_matrix[chunk_start:chunk_end] 
+            
+            # EARLY FUSION: Aggregate the distributions BEFORE entropy (Batched)
+            P_c_batch = dist_c_all[chunk_idx].mean(dim=1) 
+            
+            if dist_p_all is not None:
+                P_p_batch = dist_p_all[chunk_idx].mean(dim=1) 
+                sum_dist_p_batch = P_p_batch.sum(dim=1, keepdim=True) 
+                sum_h_p_batch = entropy_fn_batched(P_p_batch, device).sum(dim=1, keepdim=True) 
+                del P_p_batch
+            else:
+                sum_dist_p_batch = torch.zeros((chunk_end - chunk_start, 1, N_nodes), device=device)
+                sum_h_p_batch = torch.zeros((chunk_end - chunk_start, 1), device=device)
+
+            # COMPUTE GJS ON AGGREGATED DISTRIBUTIONS (Batched)
+            h_c_batch = entropy_fn_batched(P_c_batch, device) 
+            term2_batch = (sum_h_p_batch + h_c_batch) / t_val
+            M_batch = (sum_dist_p_batch + P_c_batch) / t_val
+            term1_batch = entropy_fn_batched(M_batch, device) 
+            
+            gjs_batch = term1_batch - term2_batch
+            combo_scores_batch = 1.0 - (gjs_batch / log_t) 
+            
+            del P_c_batch, M_batch, term1_batch, term2_batch, h_c_batch, gjs_batch
+            
+            # Masking
+            combo_scores_masked = combo_scores_batch.clone()
+            if preserved_idx:
+                combo_scores_masked[:, is_pres_tensor] = -float('inf')
+                
+            # Hits Evaluation (Batched)
+            _, top_indices_batch = torch.topk(combo_scores_masked, k=N_target, dim=1)
+            hits_batch = is_missing_tensor[top_indices_batch].sum(dim=1).float() 
+            
+            # Margin Evaluation (Batched)
+            missing_scores_batch = combo_scores_batch[:, is_missing_tensor]
+            noise_scores_batch = combo_scores_batch[:, ~is_missing_tensor & ~is_pres_tensor]
+            
+            mu_target_batch = missing_scores_batch.sum(dim=1) / N_target
+            mu_noise_batch = noise_scores_batch.sum(dim=1) / N_fake
+            oracle_margin_batch = mu_target_batch - mu_noise_batch
+            
+            # SNR tracking purely for logging
+            sigma_noise_batch = noise_scores_batch.std(dim=1) + 1e-9
+            oracle_snr_batch = oracle_margin_batch / sigma_noise_batch
+            
+            # ==========================================================
+            # STRICT SIGNIFICANCE GATE (LEXICOGRAPHIC OBJECTIVE)
+            # ==========================================================
+            # 1. Mask hits that fail the EVT structural threshold
+            valid_margin_mask = oracle_margin_batch >= margin_threshold
+            gated_hits_batch = torch.where(valid_margin_mask, hits_batch, torch.zeros_like(hits_batch))
+            
+            # 2. Score Objective: Validated Hits + microscopic margin gradient
+            # The margin addition ensures the beam search has a gradient to follow 
+            # even when all combinations have 0 valid hits.
+            safe_margin_batch = torch.clamp(oracle_margin_batch, min=0.0)
+            score_val_batch = gated_hits_batch + (safe_margin_batch * 1e-4)
+            
+            scores_for_pruning[chunk_start:chunk_end] = score_val_batch
+            
+            max_in_chunk_idx = torch.argmax(score_val_batch).item()
+            max_in_chunk_score = score_val_batch[max_in_chunk_idx].item()
+            
+            if max_in_chunk_score >= 0 and max_in_chunk_score > best_round_score:
+                best_round_score = max_in_chunk_score
+                best_round_idx = chunk_start + max_in_chunk_idx
+                best_round_scores_tensor = combo_scores_batch[max_in_chunk_idx].clone()
+                # We log the ACTUAL hits here for the final output dictionary, 
+                # but the search was driven by the gated score.
+                best_round_hits = gated_hits_batch[max_in_chunk_idx].item()
+                best_round_margin = oracle_margin_batch[max_in_chunk_idx].item()
+                best_round_snr = oracle_snr_batch[max_in_chunk_idx].item()
+                best_round_top_indices = top_indices_batch[max_in_chunk_idx].clone()
+
+        # --- 4. PRUNE BEAM AND UPDATE OVERALL BEST ---
+        if best_round_score >= 0 and best_round_score > best_meta["score"]:
+            prec_val = best_round_hits / N_target
+            
+            pos_scores = best_round_scores_tensor[is_missing_tensor].unsqueeze(1) 
+            neg_scores = best_round_scores_tensor[~is_missing_tensor & ~is_pres_tensor].unsqueeze(0) 
+            
+            comparisons = (pos_scores > neg_scores).float()
+            ties = (pos_scores == neg_scores).float() * 0.5
+            true_auc_val = (comparisons + ties).mean().item()
+            
+            best_meta = {
+                "score": float(best_round_score),
+                "Ks": candidates_beam[best_round_idx],
+                "hits": int(best_round_hits), 
+                "f1": float(prec_val),    
+                "precision": float(prec_val),
+                "recall": float(prec_val),
+                "true_auc": float(true_auc_val), 
+                "topN": [candidate_strs[idx] for idx in best_round_top_indices.cpu().numpy()],
+                "N_top": N_target,
+                "margin": float(best_round_margin),
+                "snr_z": float(best_round_snr),
+                "raw_targets": pos_scores.flatten().cpu().numpy(),
+                "raw_noise": neg_scores.flatten().cpu().numpy()
+            }
+
+        if B > beam_width:
+            top_beam_idx = torch.topk(scores_for_pruning, k=beam_width).indices.cpu().numpy()
+        else:
+            top_beam_idx = torch.argsort(scores_for_pruning, descending=True).cpu().numpy()
+            
+        beams = [candidates_beam[i] for i in top_beam_idx]
+
+    return best_meta
+
+
+def run_early_fusion_auc_search_contrastive(
+    S_tensor_stack: torch.Tensor,
+    c_idx: list[int],
+    p_idx: list[int],
+    missing_true: set,
+    preserved_strs: list,
+    candidate_strs: list,
+    K_candidates: list,
+    combo_sizes: tuple,
+    beam_width: int,
+    chunk_size: int = 64,
+    margin_threshold: float = 0.0  # Reset to 0.0 or a small epsilon for raw probability margins
+):
+    """
+    Hyperparameter beam search utilizing direct Contrastive Proximity.
+    Optimizes for combinations of K that maximize raw probability mass on target nodes
+    relative to background graph noise.
+    """
+    device = S_tensor_stack.device
+    
+    # --- 1. SLICE DISTRIBUTIONS TO SAVE VRAM ---
+    c_tensor_idx = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+    dist_c_all = S_tensor_stack[:, c_tensor_idx, :] # Shape: [num_Ks, lc, N]
+    
+    lp = len(p_idx)
+    lc = len(c_idx)
+    
+    if lp > 0:
+        p_tensor_idx = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+        dist_p_all = S_tensor_stack[:, p_tensor_idx, :] 
+    else:
+        dist_p_all = None
+    
+    # --- 2. INDEX MAPPING ---
+    missing_set = set(missing_true)
+    preserved_set = set(preserved_strs)
+    
+    missing_idx = [i for i, c in enumerate(candidate_strs) if c in missing_set]
+    preserved_idx = [i for i, c in enumerate(candidate_strs) if c in preserved_set]
+    fake_idx = [i for i, c in enumerate(candidate_strs) if i not in missing_idx and i not in preserved_idx]
+    
+    N_target = max(len(missing_idx), 1)
+    N_fake = max(len(fake_idx), 1)
+    
+    is_missing_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if missing_idx: is_missing_tensor[missing_idx] = True
+        
+    is_pres_tensor = torch.zeros(lc, dtype=torch.bool, device=device)
+    if preserved_idx: is_pres_tensor[preserved_idx] = True
+
+    k_map = {k: i for i, k in enumerate(K_candidates)}
+    beams = [()] 
+    
+    best_meta = {
+        "score": -1.0, "Ks": (), "hits": 0, "f1": 0.0, "precision": 0.0, 
+        "recall": 0.0, "true_auc": 0.50, "topN": [], "N_top": N_target, 
+        "margin": 0.0, "snr_z": 0.0, "raw_targets": None, "raw_noise": None
+    }
+    
+    actual_sizes = range(1, combo_sizes + 1) if isinstance(combo_sizes, int) else combo_sizes
+
+    for _ in actual_sizes:
+        candidates_beam = list(set(tuple(sorted(base + (k,))) for base in beams for k in K_candidates if k not in base))
+        if not candidates_beam: break
+        
+        B = len(candidates_beam)
+        beam_idx_matrix = torch.tensor([[k_map[k] for k in ks] for ks in candidates_beam], dtype=torch.long, device=device)
+        
+        scores_for_pruning = torch.zeros(B, device=device)
+        
+        best_round_score = -1.0
+        best_round_idx = -1
+        best_round_scores_tensor = None
+        best_round_hits = 0
+        best_round_margin = 0.0
+        best_round_snr = 0.0
+        best_round_top_indices = None
+        
+        # --- 3. CHUNKED VECTORIZED EVALUATION LOOP ---
+        for chunk_start in range(0, B, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, B)
+            chunk_idx = beam_idx_matrix[chunk_start:chunk_end] 
+            
+            if dist_p_all is not None:
+                # 1. Aggregate over K combinations for the PRESERVED nodes: [B, combo_size, lp, V] -> [B, lp, V]
+                P_p_batch = dist_p_all[chunk_idx].mean(dim=1)
+                
+                # 2. Aggregate across the source set (the 2 preserved nodes): [B, lp, V] -> [B, V]
+                # This is the average probability mass sent from the preserved set to any node in the graph.
+                joint_prob_batch = P_p_batch.mean(dim=1) 
+                
+                # 3. Filter down to ONLY the candidate nodes we are ranking: [B, V] -> [B, lc]
+                combo_scores_batch = joint_prob_batch[:, c_tensor_idx]
+            else:
+                # Fallback if no context nodes are provided (Fallback to self-transition)
+                P_c_batch = dist_c_all[chunk_idx].mean(dim=1)
+                combo_scores_batch = P_c_batch[:, torch.arange(lc, device=device), c_tensor_idx]
+
+            # Masking the preserved source nodes to prevent trivial self-prediction
+            combo_scores_masked = combo_scores_batch.clone()
+            if preserved_idx:
+                combo_scores_masked[:, is_pres_tensor] = -float('inf')
+                
+            # Hits Evaluation (Batched)
+            _, top_indices_batch = torch.topk(combo_scores_masked, k=N_target, dim=1)
+            hits_batch = is_missing_tensor[top_indices_batch].sum(dim=1).float() 
+            
+            # Margin Evaluation (Batched) based on RAW PROBABILITY
+            missing_scores_batch = combo_scores_batch[:, is_missing_tensor]
+            noise_scores_batch = combo_scores_batch[:, ~is_missing_tensor & ~is_pres_tensor]
+            
+            mu_target_batch = missing_scores_batch.sum(dim=1) / N_target
+            mu_noise_batch = noise_scores_batch.sum(dim=1) / N_fake
+            
+            # The Contrastive Signal: How much higher is the probability mass on targets vs background?
+            oracle_margin_batch = mu_target_batch - mu_noise_batch
+            
+            sigma_noise_batch = noise_scores_batch.std(dim=1) + 1e-12
+            oracle_snr_batch = oracle_margin_batch / sigma_noise_batch
+            
+            # ==========================================================
+            # STRICT SIGNIFICANCE GATE
+            # ==========================================================
+            valid_margin_mask = oracle_margin_batch >= margin_threshold
+            gated_hits_batch = torch.where(valid_margin_mask, hits_batch, torch.zeros_like(hits_batch))
+            
+            # Score Objective: Validated Hits + microscopic margin gradient
+            safe_margin_batch = torch.clamp(oracle_margin_batch, min=0.0)
+            score_val_batch = gated_hits_batch + safe_margin_batch
+            
+            scores_for_pruning[chunk_start:chunk_end] = score_val_batch
+            
+            max_in_chunk_idx = torch.argmax(score_val_batch).item()
+            max_in_chunk_score = score_val_batch[max_in_chunk_idx].item()
+            
+            if max_in_chunk_score >= 0 and max_in_chunk_score > best_round_score:
+                best_round_score = max_in_chunk_score
+                best_round_idx = chunk_start + max_in_chunk_idx
+                best_round_scores_tensor = combo_scores_batch[max_in_chunk_idx].clone()
+                best_round_hits = gated_hits_batch[max_in_chunk_idx].item()
+                best_round_margin = oracle_margin_batch[max_in_chunk_idx].item()
+                best_round_snr = oracle_snr_batch[max_in_chunk_idx].item()
+                best_round_top_indices = top_indices_batch[max_in_chunk_idx].clone()
+
+        # --- 4. PRUNE BEAM AND UPDATE OVERALL BEST ---
+        if best_round_score >= 0 and best_round_score > best_meta["score"]:
+            prec_val = best_round_hits / N_target
+            
+            pos_scores = best_round_scores_tensor[is_missing_tensor].unsqueeze(1) 
+            neg_scores = best_round_scores_tensor[~is_missing_tensor & ~is_pres_tensor].unsqueeze(0) 
+            
+            comparisons = (pos_scores > neg_scores).float()
+            ties = (pos_scores == neg_scores).float() * 0.5
+            true_auc_val = (comparisons + ties).mean().item()
+            
+            best_meta = {
+                "score": float(best_round_score),
+                "Ks": candidates_beam[best_round_idx],
+                "hits": int(best_round_hits), 
+                "f1": float(prec_val),    
+                "precision": float(prec_val),
+                "recall": float(prec_val),
+                "true_auc": float(true_auc_val), 
+                "topN": [candidate_strs[idx] for idx in best_round_top_indices.cpu().numpy()],
+                "N_top": N_target,
+                "margin": float(best_round_margin),
+                "snr_z": float(best_round_snr),
+                "raw_targets": pos_scores.flatten().cpu().numpy(),
+                "raw_noise": neg_scores.flatten().cpu().numpy()
+            }
+
+        if B > beam_width:
+            top_beam_idx = torch.topk(scores_for_pruning, k=beam_width).indices.cpu().numpy()
+        else:
+            top_beam_idx = torch.argsort(scores_for_pruning, descending=True).cpu().numpy()
+            
+        beams = [candidates_beam[i] for i in top_beam_idx]
+
+    return best_meta
 
 
 ##### GLOBAL K SEARCH #### 
@@ -38925,3 +40333,676 @@ def run_prediction_models(
     gc.collect()
     
     return out
+
+
+
+
+
+
+
+
+
+####################### FINAL PIPELINE ##########################
+
+
+import torch
+import math
+import numpy as np
+import pandas as pd
+import random
+import gc
+from collections import Counter
+from typing import Any, Sequence, Iterable, Mapping, Tuple, Dict, Optional
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import numpy as np
+import matplotlib.pyplot as plt
+
+def compare_raw_joint_probability_per_K(
+    P_hyper_steps, 
+    P_clique_steps, 
+    preserved_idx: list[int], 
+    missing_idx: list[int]
+) -> dict:
+    """
+    Computes joint probability trajectories safely across K steps.
+    Forced type-casting to prevent PyTorch/NumPy silent crashes.
+    """
+    # 1. Force NumPy conversion (rips the tensors out of GPU memory safely)
+    if hasattr(P_hyper_steps, 'cpu'): P_hyper_steps = P_hyper_steps.cpu().numpy()
+    if hasattr(P_clique_steps, 'cpu'): P_clique_steps = P_clique_steps.cpu().numpy()
+    
+    # 2. Extract sub-matrices: Shape (K, |S|, |T|)
+    sub_H = P_hyper_steps[:, preserved_idx, :][:, :, missing_idx]
+    sub_C = P_clique_steps[:, preserved_idx, :][:, :, missing_idx]
+    
+    # 3. Clamp to prevent log(0) explosions
+    sub_H = np.clip(sub_H, 1e-15, 1.0)
+    sub_C = np.clip(sub_C, 1e-15, 1.0)
+    
+    # 4. Compute Joint Log-Probability across the source set (axis 1)
+    log_joint_H = np.sum(np.log(sub_H), axis=1)
+    log_joint_C = np.sum(np.log(sub_C), axis=1)
+    
+    # 5. Return strictly as a dictionary to feed the accumulator
+    return {
+        "Hyperwalk_Log_Joint": log_joint_H,
+        "Clique_Log_Joint": log_joint_C
+    }
+
+def compute_dataset_rank_metrics(
+    all_batches, 
+    S_steps_hyperwalk_L, 
+    S_steps_clique
+):
+    """
+    Computes the Mean Rank (MR) and Mean Reciprocal Rank (MRR) 
+    per step K for both models.
+    """
+    # Accumulators for ranks: shape (Num_Instances, K)
+    hyper_ranks_acc = []
+    clique_ranks_acc = []
+    valid_instances = 0
+
+    for batch in tqdm(all_batches, desc="Computing Step-wise Ranks", leave=True):
+        for j in range(len(batch['keys'])):
+            missing_true = batch['missing'][j]
+            c_str = batch['cand_strs'][j]
+            p_idx = batch['pres_ints'][j]
+            
+            # Identify indices in the candidate list
+            missing_idx_in_cand = [i for i, c in enumerate(c_str) if c in missing_true]
+            
+            if not missing_idx_in_cand or not p_idx:
+                continue
+
+            # 1. Get probability distributions for the preserved context
+            # Shape: (K, |S|, V) -> Average over source nodes -> (K, V)
+            dist_H = S_steps_hyperwalk_L[:, p_idx, :].mean(axis=1)
+            dist_C = S_steps_clique[:, p_idx, :].mean(axis=1)
+            
+            # 2. Extract only the scores for the candidate set
+            # (Assuming c_idx contains the matrix indices for cand_strs)
+            c_idx = batch['cand_ints'][j]
+            scores_H = dist_H[:, c_idx] # Shape: (K, Num_Candidates)
+            scores_C = dist_C[:, c_idx]
+            
+            # Mask the preserved nodes (already in the hyperedge) so they don't count in ranking
+            pres_in_cand = [i for i, c in enumerate(c_str) if c in batch['preserved_orig'][j]]
+            for p_c in pres_in_cand:
+                scores_H[:, p_c] = -1e15
+                scores_C[:, p_c] = -1e15
+
+            K = scores_H.shape[0]
+            instance_hyper_ranks = []
+            instance_clique_ranks = []
+
+            # 3. Compute Rank for each step K
+            for k in range(K):
+                # We evaluate each target node independently if there are multiple
+                for target_pos in missing_idx_in_cand:
+                    val_h = scores_H[k, target_pos]
+                    val_c = scores_C[k, target_pos]
+                    
+                    # Rank = (Number of candidates with score > our target) + 1
+                    rank_h = np.sum(scores_H[k] > val_h) + 1
+                    rank_c = np.sum(scores_C[k] > val_c) + 1
+                    
+                    instance_hyper_ranks.append(rank_h)
+                    instance_clique_ranks.append(rank_c)
+            
+            # Reshape to (K, Num_Targets) then average targets to get (K,)
+            num_t = len(missing_idx_in_cand)
+            hyper_ranks_acc.append(np.array(instance_hyper_ranks).reshape(K, num_t).mean(axis=1))
+            clique_ranks_acc.append(np.array(instance_clique_ranks).reshape(K, num_t).mean(axis=1))
+            valid_instances += 1
+
+    # --- AGGREGATION ---
+    hyper_ranks_mat = np.array(hyper_ranks_acc) # (N, K)
+    clique_ranks_mat = np.array(clique_ranks_acc)
+    
+    # Mean Rank (MR)
+    mr_h = np.mean(hyper_ranks_mat, axis=0)
+    mr_c = np.mean(clique_ranks_mat, axis=0)
+    
+    # Mean Reciprocal Rank (MRR)
+    mrr_h = np.mean(1.0 / hyper_ranks_mat, axis=0)
+    mrr_c = np.mean(1.0 / clique_ranks_mat, axis=0)
+
+    print("\n--- FINAL RANKING COMPARISON ---")
+    print("Step | MR Hyper (low=best) | MR Clique | MRR Hyper (high=best) | MRR Clique")
+    print("-" * 75)
+    for k in range(K):
+        print(f"K={k+1:02d} | {mr_h[k]:.2f} | {mr_c[k]:.2f} | {mrr_h[k]:.4f} | {mrr_c[k]:.4f}")
+
+    return mr_h, mr_c, mrr_h, mrr_c
+
+def evaluate_discovery_potential(all_batches, S_steps_hyperwalk_L, S_steps_clique):
+    """
+    Categorizes hyperedges into 'Local' (1-step) and 'Global' (Hidden)
+    and computes the SNR advantage for each group.
+    """
+    groups = {"Local": [], "Global": []}
+    
+    for batch in tqdm(all_batches, desc="Filtering Discovery Potential"):
+        for j in range(len(batch['keys'])):
+            # 1. Identify if target is in the 1-step neighborhood (Local)
+            # We check the Clique Step 1 for non-zero probability
+            p_idx = batch['pres_ints'][j]
+            c_idx = batch['cand_ints'][j]
+            missing_true = batch['missing'][j]
+            c_str = batch['cand_strs'][j]
+            missing_idx_in_cand = [i for i, c in enumerate(c_str) if c in missing_true]
+            
+            if not missing_idx_in_cand or not p_idx:
+                continue
+                
+            # Check mass at K=1 (Step 0 in 0-indexing)
+            # If the Clique (the most diffuse model) sees 0 mass at K=1, it's a 'Global' target
+            mass_at_k1 = S_steps_clique[0, p_idx, :][:, c_idx][:, missing_idx_in_cand].mean()
+            
+            category = "Local" if mass_at_k1 > 1e-10 else "Global"
+            
+            # 2. Re-run the SNR logic for this specific instance
+            # (Re-using our previous logic here)
+            res_true = compare_raw_joint_probability_per_K(S_steps_hyperwalk_L, S_steps_clique, p_idx, missing_idx_in_cand)
+            
+            # Identify fake indices for SNR
+            fake_idx = [i for i, c in enumerate(c_str) if (i not in missing_idx_in_cand) and (i not in p_idx)]
+            res_fake = compare_raw_joint_probability_per_K(S_steps_hyperwalk_L, S_steps_clique, p_idx, fake_idx)
+            
+            log_adv_true = res_true["Hyperwalk_Log_Joint"] - res_true["Clique_Log_Joint"]
+            log_adv_fake = res_fake["Hyperwalk_Log_Joint"] - res_fake["Clique_Log_Joint"]
+            
+            snr_curve = np.exp(np.mean(log_adv_true, axis=1)) / np.exp(np.mean(log_adv_fake, axis=1))
+            groups[category].append(snr_curve)
+
+    # --- RESULTS ---
+    print("\n--- DISCOVERY POTENTIAL BREAKDOWN ---")
+    for cat, curves in groups.items():
+        if not curves: continue
+        avg_snr_curve = np.mean(np.array(curves), axis=0)
+        peak_k = np.argmax(avg_snr_curve) + 1
+        print(f"Group: {cat} ({len(curves)} edges)")
+        print(f"  Peak SNR Advantage: {avg_snr_curve[peak_k-1]:.4f} at K={peak_k}")
+        print(f"  SNR at K=1: {avg_snr_curve[0]:.4f}")
+        print(f"  SNR at K=20: {avg_snr_curve[19]:.4f}")
+        
+    return groups
+
+def compute_dataset_topological_advantage(
+    all_batches: list, 
+    S_steps_hyperwalk_L: np.ndarray, 
+    S_steps_clique: np.ndarray
+):
+    """
+    Sweeps the entire dataset to compute the geometric mean of the joint probability 
+    advantage for both the True missing nodes and the Fake background noise.
+    
+    Returns:
+    --------
+    true_global_ratio : np.ndarray (K,)
+    fake_global_ratio : np.ndarray (K,)
+    """
+    global_true_log_adv_acc = []
+    global_fake_log_adv_acc = []
+    valid_instances = 0
+
+    for batch in tqdm(all_batches, desc="Computing Dataset Joint Probabilities", leave=True):
+        for j in range(len(batch['keys'])):
+            missing_true = batch['missing'][j]
+            c_str = batch['cand_strs'][j]
+            
+            # 1. Extract exact matrix indices
+            p_idx = batch['pres_ints'][j]
+            
+            missing_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            # Fake index: Everything in the candidate list that is neither preserved nor missing
+            fake_idx = [i for i, c in enumerate(c_str) if (i not in missing_idx) and (i not in p_idx)]
+
+            # Fail-fast skip for malformed hyperedges (need at least one of each to compute SNR)
+            if not missing_idx or not p_idx or not fake_idx:
+                continue
+
+            # --- 2. Compute True Target Advantage ---
+            res_true = compare_raw_joint_probability_per_K(
+                S_steps_hyperwalk_L, 
+                S_steps_clique, 
+                p_idx, 
+                missing_idx
+            )
+            log_adv_true = res_true["Hyperwalk_Log_Joint"] - res_true["Clique_Log_Joint"]
+            mean_log_adv_true = np.mean(log_adv_true, axis=1) # Shape: (K,)
+            
+            # --- 3. Compute Fake Background Advantage (The Noise Baseline) ---
+            res_fake = compare_raw_joint_probability_per_K(
+                S_steps_hyperwalk_L, 
+                S_steps_clique, 
+                p_idx, 
+                fake_idx
+            )
+            log_adv_fake = res_fake["Hyperwalk_Log_Joint"] - res_fake["Clique_Log_Joint"]
+            mean_log_adv_fake = np.mean(log_adv_fake, axis=1) # Shape: (K,)
+            
+            # Store in global tracking
+            global_true_log_adv_acc.append(mean_log_adv_true)
+            global_fake_log_adv_acc.append(mean_log_adv_fake)
+            valid_instances += 1
+
+    # --- 4. AGGREGATION AND OUTPUT ---
+    if valid_instances == 0:
+        raise RuntimeError("Zero valid hyperedges were processed. Check your indexing arrays.")
+
+    # Convert to matrices: Shape (Num_Valid_Hyperedges, K)
+    true_log_adv_matrix = np.array(global_true_log_adv_acc)
+    fake_log_adv_matrix = np.array(global_fake_log_adv_acc)
+
+    # Compute global mean of log-advantages (Geometric Mean logic)
+    mean_global_true_log_adv = np.mean(true_log_adv_matrix, axis=0)
+    mean_global_fake_log_adv = np.mean(fake_log_adv_matrix, axis=0)
+
+    # Exponentiate to return to raw Advantage Ratio space
+    final_true_ratio = np.exp(mean_global_true_log_adv)
+    final_fake_ratio = np.exp(mean_global_fake_log_adv)
+
+    print("\n--- GLOBAL TOPOLOGICAL ADVANTAGE METRICS ---")
+    print(f"Processed {valid_instances} valid hyperedges.")
+    print("Step | True Ratio | Fake Ratio | SNR (True/Fake)")
+    print("-" * 50)
+    for step_k, (t_ratio, f_ratio) in enumerate(zip(final_true_ratio, final_fake_ratio), start=1):
+        snr = t_ratio / f_ratio if f_ratio > 0 else 0.0
+        print(f"K={step_k:02d} |    {t_ratio:.4f}  |    {f_ratio:.4f}   |   {snr:.4f}")
+
+    return final_true_ratio, final_fake_ratio
+    
+def summarize_best_K_combo_over_edges_batch_early_fusion_working(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        stacked_numpy = np.stack(s_steps)
+        return torch.from_numpy(stacked_numpy).float().to(device)
+
+    # Note: Assuming select_balanced_tasks_by_jaccard is defined elsewhere
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed, Vpool
+    )
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+
+    max_node_idx = max(node_map.values())
+    all_node_names = [None] * (max_node_idx + 1)
+    for name, idx in node_map.items():
+        all_node_names[idx] = name
+    all_node_names = np.array(all_node_names, dtype=object) 
+
+    valid_cand_array = np.array(list(valid_cand_ints))
+
+    all_batches = []
+    global_task_idx = 0 
+    
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            
+            cand_ints_array = valid_cand_array.copy()
+            rng_task = np.random.default_rng(seed + global_task_idx)
+            rng_task.shuffle(cand_ints_array)
+            global_task_idx += 1
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints_array.tolist())
+            b_cand_strs.append(all_node_names[cand_ints_array].tolist())
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+    # =========================================================================
+    # DYNAMIC MODEL LIST
+    # =========================================================================
+    model_tasks = [
+        ("H_L", S_steps_hyperwalk_L),
+        ("C", S_steps_clique),
+        ("RANDOM", S_steps_random),
+        #("H_NL", S_steps_hyperwalk_NL),
+        #("EDVW_H", S_steps_edvw_hypergraph),
+        #("NL_alpha_2_pairwise", S_steps_NL_alpha2_pairwise),
+        #("NL_alpha_0_5_pairwise", S_steps_NL_alpha0_5_pairwise),
+        #("NL_alpha_2_hypergraph", S_steps_NL_alpha2_hypergraph),
+        #("NL_alpha_0_5_hypergraph", S_steps_NL_alpha0_5_hypergraph)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}     
+
+
+    compute_dataset_topological_advantage(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    compute_dataset_rank_metrics(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    evaluate_discovery_potential(all_batches, S_steps_hyperwalk_L, S_steps_clique)
+    breakpoint()
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        
+        for batch in tqdm(all_batches, desc=f"Computing {label} (Early Fusion)", leave=False):
+            
+            for j in range(len(batch['keys'])):
+                missing_true = batch['missing'][j]
+                cand_strs = batch['cand_strs'][j]
+                preserved_nodes = batch['preserved_orig'][j]
+                c_idx = batch['cand_ints'][j]
+                p_idx = batch['pres_ints'][j]
+                c_str = batch['cand_strs'][j]
+                missing_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+
+                compare_K_results = compare_raw_joint_probability_per_K(S_steps_hyperwalk_L,S_steps_clique,p_idx,missing_idx)
+                print(compare_K_results)
+                # Execute the heavy search with the strict 0.05 margin threshold
+                res = run_early_fusion_auc_search_contrastive(
+                    S_tensor_stack=current_stack,
+                    c_idx=c_idx,
+                    p_idx=p_idx,
+                    missing_true=missing_true,
+                    preserved_strs=preserved_nodes,
+                    candidate_strs=cand_strs,
+                    K_candidates=K_candidates,
+                    combo_sizes=combo_sizes,
+                    beam_width=beam_width,
+                    margin_threshold=0.01 # Strict EVT Bound
+                )
+                model_results[label].append(res)
+
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    # =========================================================================
+    # DYNAMIC ROW EXTRACTION
+    # =========================================================================
+    per_edge = []
+    global_task_idx = 0
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            m_true_set = batch['missing'][j]
+            
+            row = {
+                "edge": batch['keys'][j],
+                "em_nodes": batch['em'][j],
+                "missing": list(sorted(m_true_set, key=str)),
+                "preserved": batch['preserved_orig'][j],
+                "m_true": len(m_true_set),
+            }
+            
+            # Loop over all models and extract their results cleanly
+            for label, _ in model_tasks:
+                r_data = model_results[label][global_task_idx]
+                
+                row[f"{label}_auc"] = float(r_data["true_auc"])
+                row[f"{label}_margin"] = float(r_data["margin"])
+                row[f"{label}_Ks"] = tuple(r_data["Ks"])
+                row[f"{label}_hits"] = int(r_data["hits"])
+                row[f"{label}_prec"] = float(r_data["precision"])
+                row[f"{label}_rec"] = float(r_data["recall"])
+                row[f"{label}_f1"] = float(r_data["f1"])
+                row[f"{label}_TOP_N"] = list(r_data["topN"])
+                row[f"{label}_corrects_nodes"] = list(sorted(set(r_data["topN"]) & m_true_set, key=str))
+                row[f"{label}_N"] = int(r_data["N_top"])
+                row[f"{label}_raw_targets"] = r_data["raw_targets"]
+                row[f"{label}_raw_noise"] = r_data["raw_noise"]
+                
+            per_edge.append(row)
+            global_task_idx += 1
+
+    # =========================================================================
+    # SUMMARY CALCULATION
+    # =========================================================================
+    def _get_micro(prefix):
+        h = sum(r[f"{prefix}_hits"] for r in per_edge)
+        s = sum(r[f"{prefix}_N"] for r in per_edge)
+        t = sum(r["m_true"] for r in per_edge)
+        p = h/s if s > 0 else 0.0
+        r = h/t if t > 0 else 0.0
+        return p, r, _f1(p, r)
+
+    metrics_summary = {}
+    for label, _ in model_tasks:
+        m_prec = _safe_mean([r[f"{label}_prec"] for r in per_edge])
+        m_rec = _safe_mean([r[f"{label}_rec"] for r in per_edge])
+        m_f1 = _safe_mean([r[f"{label}_f1"] for r in per_edge])
+        m_auc = _safe_mean([r[f"{label}_auc"] for r in per_edge])
+        m_margin = _safe_mean([r[f"{label}_margin"] for r in per_edge])
+        micro_p, micro_r, micro_f1 = _get_micro(label)
+        
+        metrics_summary[label] = {
+            "macro": {"precision": m_prec, "recall": m_rec, "f1": m_f1, "auc": m_auc, "margin": m_margin},
+            "micro": {"precision": micro_p, "recall": micro_r, "f1": micro_f1},
+            "winning_combo_sizes": _combo_size_hist(per_edge, f"{label}_Ks"),
+            "best_K_hist": _k_usage_hist(per_edge, f"{label}_Ks")
+        }
+
+    # =========================================================================
+    # SCIENTIFIC REPORTING PRINT BLOCK
+    # =========================================================================
+    if print_summary:
+        print(f"\n================ STRICT EXPRESSIVITY BOUNDS ================")
+        print(f"{'MODEL':<25} | {'MEAN AUC':<10} | {'MEAN F1':<10} | {'MEAN MARGIN':<10}")
+        print("-" * 65)
+        for label, _ in model_tasks:
+            m_auc = metrics_summary[label]['macro']['auc']
+            m_f1 = metrics_summary[label]['macro']['f1']
+            m_margin = metrics_summary[label]['macro']['margin']
+            print(f"{label:<25} | {m_auc:<10.6f} | {m_f1:<10.6f} | {m_margin:<10.6f}")
+
+    # =========================================================================
+    # DIAGNOSTICS & PLOTTING
+    # =========================================================================
+    def compute_structural_diagnostics(row, model_prefix):
+        targets = np.array(row[f'{model_prefix}_raw_targets'], dtype=float)
+        noise = np.array(row[f'{model_prefix}_raw_noise'], dtype=float)
+        
+        if len(targets) == 0 or len(noise) < 2:
+            return {"margin": 0.0, "cohens_d": 0.0, "z_score": 0.0}
+
+        mu_t, mu_n = np.mean(targets), np.mean(noise)
+        std_t, std_n = np.std(targets, ddof=1), np.std(noise, ddof=1)
+        
+        margin = mu_t - mu_n
+        n_t, n_n = len(targets), len(noise)
+        pooled_std = np.sqrt(((n_t - 1) * std_t**2 + (n_n - 1) * std_n**2) / (n_t + n_n - 2))
+        
+        cohens_d = margin / (pooled_std + 1e-9)
+        z_score = margin / (std_n + 1e-9)
+        
+        return {"margin": float(margin), "cohens_d": float(cohens_d), "z_score": float(z_score)}
+        
+    for r in per_edge:
+        for label, _ in model_tasks:
+            diag = compute_structural_diagnostics(r, label)
+            r[f'{label}_d'] = diag['cohens_d']
+            r[f'{label}_z'] = diag['z_score']
+        
+    
+    def plot_rigorous_performance_summary_dynamic(per_edge, model_list, margin_threshold=0.05):
+        data = []
+        for r in per_edge:
+            for label in model_list:
+                data.append({'Model': label, 'F1': r[f'{label}_f1'], 'Margin': r[f'{label}_margin']})
+        
+        df = pd.DataFrame(data)
+        df['Rigorous_F1'] = np.where(df['Margin'] > margin_threshold, df['F1'], 0)
+        
+        summary = df.groupby('Model').agg({
+            'F1': 'mean',
+            'Rigorous_F1': 'mean',
+            'Margin': 'mean'
+        }).reset_index()
+
+        # Sort summary to place Random at the end, and the rest by Rigorous F1
+        random_row = summary[summary['Model'] == 'RANDOM']
+        other_rows = summary[summary['Model'] != 'RANDOM'].sort_values(by='Rigorous_F1', ascending=False)
+        summary = pd.concat([other_rows, random_row])
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 8))
+        
+        # Generate dynamic colormap
+        cmap = plt.colormaps['tab10']
+        colors = {model: cmap(i % 10) for i, model in enumerate(model_list)}
+        colors['RANDOM'] = 'gray' # Keep Random baseline distinct
+
+        # Scatter Plot
+        for model in summary['Model']:
+            sub = df[df['Model'] == model]
+            ax1.scatter(sub['Margin'], sub['F1'], color=colors[model], alpha=0.3, label=model, s=12)
+
+        ax1.axvline(x=margin_threshold, color='red', linestyle='--', label=f'Rigor Threshold (M={margin_threshold})')
+        ax1.set_xlabel('Structural Margin ($\mu_T - \mu_F$)')
+        ax1.set_ylabel('F1 Score')
+        ax1.set_title('Structural Margin vs. Ranking Accuracy')
+        ax1.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize='small')
+
+        # Bar Plot
+        x = np.arange(len(summary['Model']))
+        width = 0.35
+        ax2.bar(x - width/2, summary['F1'], width, label='Raw F1 (Artifacts included)', color='lightgray')
+        ax2.bar(x + width/2, summary['Rigorous_F1'], width, label=f'Rigorous F1 (M > {margin_threshold})', color='darkblue')
+
+        ax2.set_ylabel('Mean Score')
+        ax2.set_title('Impact of Structural Filtering on Performance')
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(summary['Model'], rotation=45, ha="right")
+        ax2.legend()
+        
+        plt.tight_layout()
+        plt.savefig('/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/final_rigorous_expressivity_report.png')
+        plt.show()
+
+    # Run Dynamic Plotting
+    model_labels = [m[0] for m in model_tasks]
+    #plot_rigorous_performance_summary_dynamic(per_edge, model_labels)
+
+    # Note: Heatmap and Diagnostics functions kept to top 3 logic to avoid visual mess
+    plot_k_combo_heatmap(per_edge, model_prefix="H_L")
+    """
+    if len(model_results["H_L"]) > 0:
+        plot_3_model_distributions(
+            model_results["H_L"][0],
+            model_results["C"][0],
+            #model_results["RANDOM"][0],
+            edge_id=str(per_edge[0]["edge"][:2])
+        )
+    """
+    # =========================================================================
+    # PACK THE OUT DICTIONARY DYNAMICALLY
+    # =========================================================================
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": len(per_edge)
+        }
+    }
+    
+    for label, _ in model_tasks:
+        out["summary"][label] = metrics_summary[label]
+    """
+    try:
+        out["statistical_significance"] = compute_statistical_dominance(per_edge)
+    except NameError:
+        print("\n[Note] compute_statistical_dominance not defined in this scope, skipping stats.")
+    """
+    # Memory Cleanup
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    gc.collect()
+    
+    return out
+

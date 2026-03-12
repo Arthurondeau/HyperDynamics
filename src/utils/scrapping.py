@@ -293,10 +293,10 @@ def mapping_variations_2_csv():
 def mapping_variations_clean():
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-    acr1_path_from = "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/datasets/US_Cables_Clean/Mapping/Cleaned/acr1_mapping_fr_clean.csv"
-    acr1_path_to = "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/datasets/US_Cables_Clean/Mapping/Cleaned/acr1_mapping_to_clean.csv"
-    acr2_path_from = "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/datasets/US_Cables_Clean/Mapping/Cleaned/acr2_mapping_fr_clean.csv"
-    acr2_path_to = "/Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/datasets/US_Cables_Clean/Mapping/Cleaned/acr2_mapping_to_clean.csv"
+    acr1_path_from = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/US_Cables_Clean_City/Mapping/Cleaned/acr1_mapping_fr_clean.csv"
+    acr1_path_to = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/US_Cables_Clean_City/Mapping/Cleaned/acr1_mapping_to_clean.csv"
+    acr2_path_from = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/US_Cables_Clean_City/Mapping/Cleaned/acr2_mapping_fr_clean.csv"
+    acr2_path_to = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/US_Cables_Clean_City/Mapping/Cleaned/acr2_mapping_to_clean.csv"
 
     # Initialize mappings
     variation_to_country_from = {}

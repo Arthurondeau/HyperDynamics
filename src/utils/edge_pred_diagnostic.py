@@ -12524,12 +12524,12 @@ def analyze_model_TASK2(summary_folder: str, size_range, output_csv: str = "adap
         ("EDVW", "EDVW_H", "Clique", "C"),
         
         # Non-Linear Hypergraph Models vs. Clique
-        ("NL_alpha_0_5_hypergraph", "NL_alpha_0_5_hypergraph", "Clique", "C"),
-        ("NL_alpha_2_hypergraph", "NL_alpha_2_hypergraph", "Clique", "C"),
+        ("NL_alpha_0.5_hyper", "NL_alpha_0_5_hypergraph", "Clique", "C"),
+        ("NL_alpha_2.0_hyper", "NL_alpha_2_hypergraph", "Clique", "C"),
         
         # Non-Linear Pairwise Models vs. Clique
-        ("NL_alpha_0_5_pairwise", "NL_alpha_0_5_pairwise", "Clique", "C"),
-        ("NL_alpha_2_pairwise", "NL_alpha_2_pairwise", "Clique", "C")
+        ("NL_alpha_0.5_pair", "NL_alpha_0_5_pairwise", "Clique", "C"),
+        ("NL_alpha_2.0_pair", "NL_alpha_2_pairwise", "Clique", "C")
     ]
     
     sorted_splits = sorted(split_map.keys())
@@ -12607,12 +12607,20 @@ def _load_split_data(split_id, folds, file_map, size_range):
                     
                     # Mapping of internal keys to their metrics
                     model_keys = {
-                        'H_NL': 'H_NL', 'H_L': 'H_L', 'C': 'C', 
+                        # Topological Models
+                        'H_NL': 'H_NL', 
+                        'H_L': 'H_L', 
+                        'C': 'C', 
                         'EDVW_H': 'EDVW_H', 
+                        
+                        # Non-Linear Variants
                         'NL_alpha_0_5_hypergraph': 'NL_alpha_0_5_hypergraph',
                         'NL_alpha_2_hypergraph': 'NL_alpha_2_hypergraph',
                         'NL_alpha_0_5_pairwise': 'NL_alpha_0_5_pairwise',
-                        'NL_alpha_2_pairwise': 'NL_alpha_2_pairwise'
+                        'NL_alpha_2_pairwise': 'NL_alpha_2_pairwise',
+                        
+                        # The Noise Floor
+                        'RANDOM': 'RANDOM'
                     }
 
                     for m_name, prefix in model_keys.items():

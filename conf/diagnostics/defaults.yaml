@@ -1,7 +1,7 @@
 diagnostics_type: TASK_2
 TASK_2:
   datasets: # Names of datasets to run diagnostics on
-    - synthetic_heterogeneous_watts_strogatz_hypergraph_config34_Kmax150
+    - synthetic_heterogeneous_watts_strogatz_hypergraph_config24_NWalk10000
 
   non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/ #Path of the NMC RW to load (need to insert the dataset name)
   size_range: [2,10]

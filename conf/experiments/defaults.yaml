@@ -12,7 +12,7 @@ MC_convergence:
 MC_cut_off:
   loading_NMC_RW: False
   params:
-    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    ratio_split: 0.5 # Ratio of the hyperedges to split for Eo and Em 
     num_folds: 2 # Number of trials for the experiment]
     folds_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
     tol: 1e-8 # Tolerance for the convergence to stationary distribution
@@ -41,13 +41,13 @@ Transition_Matrix_Generation:
   walk_type: non_markov_L # Type of random walk to use for the MC convergence experiment [markov, non_markov_NL, non_markov_L]
   params:
     ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
-    num_folds: 2 # Number of folds for the experiment
-    folds_seeds: [42,43] #[42,43,44,45,46,47,48,49,50,51] #[42,43,44,45,46,47,48,49,50,51] # List of seeds for the folds, len should be equal to num_trials
+    num_folds: 1 # Number of folds for the experiment
+    folds_seeds: [42] #[42,43,44,45,46,47,48,49,50,51] #[42,43,44,45,46,47,48,49,50,51] # List of seeds for the folds, len should be equal to num_trials
     EDVW_uniform_seed: 12345 # Seed for the EDVW uniform weights
     tol: 1e-10
     detailed_balance_tol: 1e-6 # Tolerance for detailed balance to be broken
-    N_walks: 1000 # Number of random walks to sample for each k              length
-    walk_length: 150 # length random walk
+    N_walks: 100000 # Number of random walks to sample for each k              length
+    walk_length: 50 # length random walk
     base_seed: 42 # Base seed for the random walks
   output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.architecture}/${networks.dataset_name} #Output directory for the generated hypergraph
 
@@ -155,7 +155,7 @@ Non_MC_RW_edge_prediction_intervals:
     alpha: 0.5 # Value of alpha for the alpha method
     K_max_range: 50 # Longuest walk length to consider
     k_step: 1 # Step size for the k length walk to consider
-    N_walks: 10000 # Number of random walks to sample for each k length
+    N_walks: 100000 # Number of random walks to sample for each k length
     ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em
     hyperedges_intervals:
       #- [2, 2]
@@ -203,7 +203,7 @@ prediction_interactions_intervals:
       #- [3,14]
       #- [5,14]
       #- [5,14]
-      - [2,inf]
+      - [5,inf]
       #- [22,22]
       #- [33,33]
       #- [33,inf]
@@ -212,16 +212,16 @@ prediction_interactions_intervals:
     lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
     jaccard_range: [0.0, 0.25] # Range of jaccard similarity to consider for the missing hyperedges
     jaccard_bins: 10 # Number of jaccard similarity bins
-    MAX_NUMBER_EDGES_TO_GUESS: 3000
+    MAX_NUMBER_EDGES_TO_GUESS: 2000
     BATCH_SIZE: 16
 
     Combo_K_search:
-      combo_sizes: 10 # Max combo sizes to consider for the best combination K walks
+      combo_sizes: 7 # Max combo sizes to consider for the best combination K walks
       K_candidates: [1,50]
       normalize: "no_normalization"     # {"minmax","rank",'no_normalization'}
-      agg: "min"
+      agg: "mean"
       search: "beam"          # or "exhaustive" if K small
-      beam_width: 15
+      beam_width: 5
       N_top_mode: "missing"   # Top-|missing| per edge
       seed: 42
       MAX_COMBOS_PER_EM: 2
@@ -238,7 +238,7 @@ prediction_interactions_intervals:
 
 
   loading_NMC_RW: False #If True, loads transitions matrixes otherwise recomputed the NMC random walks
-  non_markov_P_Path: ${hydra:runtime.cwd}/experiments/Transition_Matrix_Generation/hypergraph/synthetic_heterogeneous_watts_strogatz_hypergraph_config34_Kmax150_gate/ #Path of the NMC RW to load
+  non_markov_P_Path: ${hydra:runtime.cwd}/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean_City/ #Path of the NMC RW to load
   negative_sampling_method: alpha_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
   alpha_method:
     param: 0.5 # Value of alpha for the alpha method

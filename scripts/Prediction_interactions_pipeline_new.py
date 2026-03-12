@@ -27,11 +27,13 @@ from src.utils.utils import (
     summarize_best_K_combo_over_edges_batch_noleak,
     summarize_best_K_combo_over_edges_batch_supervised,
     summarize_best_K_combo_over_edges_batch_globalK,
+    summarize_best_K_combo_over_edges_batch_early_fusion,
+    summarize_best_K_combo_over_edges_batch_early_fusion_working,
 )
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from generate_transition_matrix_pipeline import single_trial_check, generate_P_steps
 
-from src.utils.NMC_utils import (score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow, simulate_nonlinear_simultaneous_broadcast, convert_to_clique_expansion_matrices, fast_clique_expansion_sparse, simulate_nonlinear_simultaneous_broadcast_gpu, simulate_nonlinear_simultaneous_broadcast_extreme)
+from src.utils.NMC_utils import (score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow, simulate_nonlinear_simultaneous_broadcast, convert_to_clique_expansion_matrices, fast_clique_expansion_sparse, simulate_nonlinear_simultaneous_broadcast_gpu, simulate_nonlinear_simultaneous_broadcast_extreme, evaluate_clique_convergence, determine_optimal_N, generate_P_steps_fast, generate_P_Clique_fast)
 from src.utils.edge_pred_diagnostic import save_summary_as_json
 from collections import defaultdict
 import os
@@ -487,7 +489,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
 
     # Iterate over the list of splits
     for split_idx, split in enumerate(split_list):
-        if split_idx == 45:
+        if split_idx == 16:
             print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
             
             Eo, Em = split
@@ -542,6 +544,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             
             # Note: Recalculating R, W on the fly for the clique projection if needed
             _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
+            #determine_optimal_N(W,R,node_map,cfg,'NL',K=10)
 
             ##
 
@@ -581,11 +584,13 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             else: 
                 print('Generating Non-Markovian transition matrix for Hyperwalk')
                 #P_NL = generate_P_steps(W,R,node_map,cfg,walk_type='NL')
-                P_L = generate_P_steps(W,R,node_map,cfg,walk_type='L')
+                P_L = generate_P_steps_fast(W,R,node_map,cfg,walk_type='L')
                 P_steps_hyper_NL = None
                 P_steps_hyper_L = P_L
 
-                
+
+
+
             print('Computing EDVW transition matrices')
             ### EDVW HYPERGRAPH ### 
             P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
@@ -597,6 +602,12 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             P_EDVW_clique = sp.csr_matrix(P_clique)
 
 
+            """
+            metrics = evaluate_clique_convergence(P_clique, P_steps_hyper_L)
+            for t in range(len(metrics["Mean_TVD"])):
+                print(f"Step {t+1} | Mean TVD: {metrics['Mean_TVD'][t]:.4f} | Frob: {metrics['Frobenius'][t]:.4f}")
+            breakpoint()
+            """
             ### Non Linear Markovian EDVW Hypergraph ###
             ### PAIRWISE ### 
             Wclique, Rclique  = fast_clique_expansion_sparse(W, R)
@@ -637,7 +648,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
                 S_steps_random.append(random_mat)
 
             
-            summary = summarize_best_K_combo_over_edges_batch_noleak(
+            summary = summarize_best_K_combo_over_edges_batch_early_fusion_working(
                 Em_list=Em,
                 W=W,
                 Vpool=Vpool_full,
