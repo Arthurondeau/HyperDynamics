@@ -10,7 +10,7 @@ from src.utils.utils import (
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from src.utils.MC_utils import compute_stationary_distribution, check_detailed_balance, analyze_detailed_balance, analyze_detailed_balance_results_set, check_irreducible, has_self_loop, is_row_stochastic
-from src.utils.NMC_utils import simulate_random_walks_hyperwalk,simulate_random_walks_hyperwalk_NL, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
+from src.utils.NMC_utils import simulate_random_walks_hyperwalk_fast,simulate_random_walks_hyperwalk_NL_fast, step_distributions_from_paths, plot_zero_evolution, aggregate_P_steps_no_start_with_progress
 from collections import defaultdict
 import xgi 
 from omegaconf import DictConfig
@@ -324,9 +324,9 @@ def generate_P_steps(W, R, node_map, cfg, walk_type: str):
     R_tensor = torch.from_numpy(R).share_memory_() if not torch.is_tensor(R) else R.share_memory_()
 
     if walk_type == 'NL':
-        target_func = simulate_random_walks_hyperwalk_NL
+        target_func = simulate_random_walks_hyperwalk_NL_fast
     elif walk_type == 'L':
-        target_func = simulate_random_walks_hyperwalk
+        target_func = simulate_random_walks_hyperwalk_fast
     else:
         raise ValueError(f"Invalid walk_type '{walk_type}'. Must be 'NL' or 'L'.")
 

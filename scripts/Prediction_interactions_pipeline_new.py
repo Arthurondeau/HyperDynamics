@@ -14,6 +14,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
 from src.utils.utils import (
     generate_connected_Em_Eo_split_from_H_list,
+    generate_connected_Em_Eo_split_from_H_list_strict,
+    generate_adversarial_Em_Eo_split,
+    generate_strict_Em_Eo_split_fixed,
     random_walk_P_from_hyperedges,
     compute_hyperedge_scores_steps,
     compute_EDVW_Hyper_P,
@@ -29,19 +32,15 @@ from src.utils.utils import (
     summarize_best_K_combo_over_edges_batch_globalK,
     summarize_best_K_combo_over_edges_batch_early_fusion,
     summarize_best_K_combo_over_edges_batch_early_fusion_working,
+    prediction_missing_nodes,
+    clique_killer,
+    clique_killer_task,
 )
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from generate_transition_matrix_pipeline import single_trial_check, generate_P_steps
 
-from src.utils.NMC_utils import (score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow, simulate_nonlinear_simultaneous_broadcast, convert_to_clique_expansion_matrices, fast_clique_expansion_sparse, simulate_nonlinear_simultaneous_broadcast_gpu, simulate_nonlinear_simultaneous_broadcast_extreme, evaluate_clique_convergence, determine_optimal_N, generate_P_steps_fast, generate_P_Clique_fast)
-from src.utils.edge_pred_diagnostic import save_summary_as_json
-from collections import defaultdict
-import os
-import matplotlib.pyplot as plt
-from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import scipy.sparse as sp
-import seaborn as sns
+from src.utils.NMC_utils import (score_steps_matrixes_NMC_RW,score_steps_matrixes_NMC_RW_propflow, simulate_nonlinear_simultaneous_broadcast, convert_to_clique_expansion_matrices, fast_clique_expansion_sparse, simulate_nonlinear_simultaneous_broadcast_gpu, simulate_nonlinear_simultaneous_broadcast_extreme, evaluate_clique_convergence, determine_optimal_N, generate_P_steps_fast, generate_P_Clique_fast, plot_raw_matrix_convergence, generate_P_steps_fast_pyemma)
+from src.utils.edge_pred_diagnostic import save_summary_as_json, plot_shortest_path_distributions
 
 def generate_connected_Em_Eo_split_old(hyperedges, num_trials=10, ratio=0.1, seed=42):
     """
@@ -489,7 +488,7 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
 
     # Iterate over the list of splits
     for split_idx, split in enumerate(split_list):
-        if split_idx == 16:
+        if split_idx == 20:
             print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
             
             Eo, Em = split
@@ -583,8 +582,9 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
                 P_steps_hyper_L = np.load(dir_RW + 'trial_00' + str(trial) + '/' + 'matrix_non_markov_L.npy')
             else: 
                 print('Generating Non-Markovian transition matrix for Hyperwalk')
-                #P_NL = generate_P_steps(W,R,node_map,cfg,walk_type='NL')
-                P_L = generate_P_steps_fast(W,R,node_map,cfg,walk_type='L')
+                #P_NL = generate_P_steps_fast(W,R,node_map,cfg,walk_type='NL')
+                P_L = generate_P_steps_fast(W,R,node_map,cfg,walk_type='NB_sticky')
+                #P_L = generate_P_steps_fast_pyemma(W,R,node_map,cfg,walk_type='L')
                 P_steps_hyper_NL = None
                 P_steps_hyper_L = P_L
 
@@ -602,12 +602,8 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
             P_EDVW_clique = sp.csr_matrix(P_clique)
 
 
-            """
-            metrics = evaluate_clique_convergence(P_clique, P_steps_hyper_L)
-            for t in range(len(metrics["Mean_TVD"])):
-                print(f"Step {t+1} | Mean TVD: {metrics['Mean_TVD'][t]:.4f} | Frob: {metrics['Frobenius'][t]:.4f}")
-            breakpoint()
-            """
+            
+            
             ### Non Linear Markovian EDVW Hypergraph ###
             ### PAIRWISE ### 
             Wclique, Rclique  = fast_clique_expansion_sparse(W, R)
@@ -635,8 +631,11 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
 
 
             # Figure out the shape from one of your existing models
-            K_steps = len(S_steps_EDVW_clique)
+            K_steps = len(S_steps_hyperwalk_L)
             N_nodes = S_steps_EDVW_clique[0].shape[0]
+
+            plot_raw_matrix_convergence(S_steps_EDVW_clique[:K_steps,:,:],S_steps_hyperwalk_L,save_name="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/convergence_tensors.png")
+
 
             # Generate K random transition matrices
             S_steps_random = []
@@ -648,8 +647,14 @@ def single_trial_pred_splits(split_list, edge_role_mapping, cfg, K, size_range, 
                 S_steps_random.append(random_mat)
 
             
-            summary = summarize_best_K_combo_over_edges_batch_early_fusion_working(
+
+            ###
+            print('SHORTEST PATH DIAGNOSTIC')
+
+            plot_shortest_path_distributions(S_steps_hyperwalk_L[0],S_steps_EDVW_clique[0])
+            summary = clique_killer(
                 Em_list=Em,
+                Eo_list = Eo,
                 W=W,
                 Vpool=Vpool_full,
                 node_map=node_map,
@@ -9023,8 +9028,7 @@ def run_hyperedge_prediction(
     ):
 
     ### Generate Eo and Em splits for each trial ###
-    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
-
+    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds)
     results_by_bin = defaultdict(list)
     all_results = []
     experiment_type = cfg['experiments']['experiment_type']

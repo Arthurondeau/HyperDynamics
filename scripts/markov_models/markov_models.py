@@ -27,13 +27,13 @@ def main(cfg: DictConfig):
     # 2. Run random walk hyperedge prediction evaluation
     # Sets parameters
     experiment_type = cfg.experiments.experiment_type
-    walk_type = cfg.experiments[experiment_type]['params']['walk_type']
     if experiment_type == 'markov_models':
         run_MSM(
         Hlist, edge_role_mapping, cfg,
         num_folds=cfg['experiments'][experiment_type]['params']['num_folds'], ratio_split=cfg['experiments'][experiment_type]['params']['ratio_split'],
-        walk_type=walk_type,
-        seeds=cfg['experiments'][experiment_type]['params']['folds_seeds']
+        walk_type=cfg.experiments[experiment_type]['params']['walk_type'],
+        experiment_type = experiment_type,
+        seeds=cfg['experiments'][experiment_type]['params']['folds_seeds'],
     )
     else:
         raise ValueError(f"Experiment type '{experiment_type}' is not recognized or not implemented.")

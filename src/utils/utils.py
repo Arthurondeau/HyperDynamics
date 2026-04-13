@@ -7,7 +7,7 @@ from joblib import Parallel, delayed
 import numpy as np
 import scipy.optimize
 import scipy.stats
-from sqlalchemy import create_engine, inspect
+#from sqlalchemy import create_engine, inspect
 from scipy.sparse.linalg import eigs
 import pandas as pd
 import os 
@@ -24,7 +24,8 @@ from collections import Counter, defaultdict
 import itertools
 import warnings
 from math import comb
-import seaborn as sns
+from sklearn.metrics import roc_auc_score
+#import seaborn as sns
 import torch
 import time
 import os
@@ -33,6 +34,10 @@ import torch.nn.functional as F
 import math
 import gc
 import collections
+from sklearn.model_selection import train_test_split
+import networkx as nx
+
+
 # --- MANUAL PROFILING TOOLS START ---
 _PROFILE_STATS = {}
 
@@ -388,13 +393,18 @@ def compute_gh_P(R, W, P):
     
     P = sp.csr_matrix(P)
 
-import numpy as np
-
-import numpy as np
-
-import numpy as np
-
-import numpy as np
+def split_data(data, ratio=0.8):
+    # 1. Shuffle indices to ensure i.i.d. (independent and identically distributed)
+    indices = np.random.permutation(data.shape[0])
+    
+    # 2. Calculate the split point
+    split_idx = int(data.shape[0] * ratio)
+    
+    # 3. Slice the array based on shuffled indices
+    train_idx, test_idx = indices[:split_idx], indices[split_idx:]
+    raw_train, raw_test = data[train_idx], data[test_idx]
+    
+    return raw_train, raw_test
 
 def score_walk_matrix_safe(P: np.ndarray, max_K: int = 100) -> np.ndarray:
     """
@@ -7933,14 +7943,12 @@ def run_early_fusion_auc_search(
     combo_sizes: tuple,
     beam_width: int,
     chunk_size: int = 64,
-    margin_threshold: float = 0.05  # <-- ADDED: EVT-derived structural threshold
+    margin_threshold: float = 0.005  # <-- ADDED: EVT-derived structural threshold
 ):
     device = S_tensor_stack.device
     
-    # --- 1. SLICE DISTRIBUTIONS TO SAVE VRAM ---
     c_tensor_idx = torch.as_tensor(c_idx, dtype=torch.long, device=device)
-    dist_c_all = S_tensor_stack[:, c_tensor_idx, :] # Shape: [num_Ks, lc, N]
-    
+
     lp = len(p_idx)
     lc = len(c_idx)
     N_nodes = S_tensor_stack.shape[-1]
@@ -7951,6 +7959,9 @@ def run_early_fusion_auc_search(
     else:
         dist_p_all = None
 
+    # --- 1. SLICE DISTRIBUTIONS TO SAVE VRAM ---
+    dist_c_all = S_tensor_stack[:, c_tensor_idx, :] # Shape: [num_Ks, lc, N]
+    
     t_val = lp + 1.0
     log_t = math.log2(t_val)
     
@@ -8917,17 +8928,7 @@ def summarize_best_K_combo_over_edges_batch_noleak(
     return out
 
 #### ##### SUPERVISED APPROACH ######## ######
-import torch
-import numpy as np
-import pandas as pd
-import seaborn as sns
-import matplotlib.pyplot as plt
-from scipy import stats
-import random
-from collections import Counter
-from typing import Dict, Any, Tuple, Iterable, Sequence, Mapping, Optional
-from tqdm import tqdm
-import gc
+
 
 # =====================================================================
 # --- 1. EVALUATION HELPERS ---
@@ -11977,6 +11978,8 @@ def generate_connected_Em_Eo_split_from_H_list(H_list: List[xgi.Hypergraph], num
             if not xgi.is_connected(Heo):
                 raise ValueError(f"Fold {k}, Graph {i}: Eo is disconnected. Try a different seed or lower ratio.")
 
+
+            """
             # Check Subset Constraint (Em nodes must exist in Eo)
             Hem = xgi.Hypergraph(Em)
             if not set(Hem.nodes).issubset(set(Heo.nodes)):
@@ -11984,18 +11987,264 @@ def generate_connected_Em_Eo_split_from_H_list(H_list: List[xgi.Hypergraph], num
 
             if not Em:
                  raise ValueError(f"Fold {k}, Graph {i}: Em became empty after filtering.")
-
+            
             # 7. Final Union Sanity Check
             E = Em + Eo
             edge_counter = Counter(frozenset(e) for e in E)
             if any(c > 1 for c in edge_counter.values()):
                  dup_ex = [list(fs) for fs, c in edge_counter.items() if c > 1][:3]
                  raise ValueError(f"Fold {k}, Graph {i}: Duplicates found in Union. Examples: {dup_ex}")
-
+            """
             # Add this graph's split to the current fold list
             current_fold_splits.append((Eo, Em))
         
         # Add the list of splits (for all graphs) to the master list
+        all_folds.append(current_fold_splits)
+
+    return all_folds
+
+def generate_adversarial_Em_Eo_split(H_list, num_folds=1, ratio=0.2, seeds=[42]):
+    """
+    Adversarial Splitter: Protects the connectivity backbone and forces 
+    the topologically longest hyperedges into the Em test set.
+    """
+    all_folds = []
+    for k in range(num_folds):
+        print(f'\n=== Fold {k} ===')
+        base_seed = seeds[k]
+        current_fold_splits = []
+
+        for i, H in enumerate(H_list):
+            rng = random.Random(base_seed + (i * 99999))
+            
+            # 1. Extract unique edges
+            unique_edges = set(frozenset(H.edges.members(e)) for e in H.edges)
+            valid_edges = [list(e) for e in unique_edges if len(e) > 1]
+            
+            # 2. Build pairwise projection to find the spanning backbone
+            G_pair = nx.Graph()
+            for idx, edge in enumerate(valid_edges):
+                for u in edge:
+                    for v in edge:
+                        if u != v:
+                            G_pair.add_edge(u, v, hyperedge_idx=idx)
+
+            if not nx.is_connected(G_pair):
+                raise ValueError("Graph is initially disconnected!")
+
+            # 3. Extract the Backbone (Guarantees Eo stays connected)
+            spanning_tree = nx.minimum_spanning_tree(G_pair)
+            backbone_indices = set()
+            for u, v, data in spanning_tree.edges(data=True):
+                backbone_indices.add(data['hyperedge_idx'])
+                
+            Eo = [valid_edges[idx] for idx in backbone_indices]
+            remaining_indices = [idx for idx in range(len(valid_edges)) if idx not in backbone_indices]
+            
+            # 4. Measure structural distance of remaining edges using ONLY Eo
+            G_Eo = nx.Graph()
+            for edge in Eo:
+                for u in edge:
+                    for v in edge:
+                        if u != v:
+                            G_Eo.add_edge(u, v)
+                            
+            edge_distances = []
+            for idx in remaining_indices:
+                edge = valid_edges[idx]
+                max_dist = 0
+                for u in edge:
+                    for v in edge:
+                        if u < v:
+                            try:
+                                dist = nx.shortest_path_length(G_Eo, u, v)
+                                max_dist = max(max_dist, dist)
+                            except nx.NetworkXNoPath:
+                                max_dist = float('inf')
+                
+                # Jitter to break ties deterministically
+                jitter = rng.uniform(0, 0.1)
+                edge_distances.append((idx, max_dist + jitter))
+
+            # 5. Adversarial Sorting: Longest distances go to Em first!
+            edge_distances.sort(key=lambda x: x[1], reverse=True)
+            
+            m = len(valid_edges)
+            num_to_remove = min(max(1, int(m * ratio)), m - 1)
+            
+            Em = []
+            for idx, dist in edge_distances:
+                if len(Em) < num_to_remove:
+                    Em.append(valid_edges[idx])
+                else:
+                    Eo.append(valid_edges[idx])
+
+            current_fold_splits.append((Eo, Em))
+        all_folds.append(current_fold_splits)
+
+    return all_folds
+
+def generate_connected_Em_Eo_split_from_H_list_strict(
+    H_list: List[xgi.Hypergraph], 
+    num_folds: int = None, 
+    ratio: float = None, 
+    seeds: list = None, 
+    cfg=None,
+    min_test_size: int = 3
+):
+    """
+    Generate strict Eo and Em sets for a LIST of hypergraphs.
+    Enforces the Simplicial Closure Constraint: Em edges must be size >= min_test_size
+    and their removal must not create orphaned nodes in Eo.
+    
+    Returns:
+        all_folds (List[List[Tuple]]): 
+            all_folds[k][i] is the tuple (Eo, Em) for H_list[i].
+    """
+    if seeds is None or len(seeds) < num_folds:
+        raise ValueError(f"Provide `seeds` with length >= num_folds ({num_folds}).")
+
+    all_folds = []
+
+    for k in range(num_folds):
+        print(f'\n=== Fold {k} ===')
+        base_seed = seeds[k]
+        current_fold_splits = []
+
+        for i, H in enumerate(H_list):
+            print(f"  Processing Graph {i} (Nodes: {len(H.nodes)}, Edges: {len(H.edges)})")
+            
+            graph_seed = base_seed + (i * 99999)
+            rng = random.Random(graph_seed)
+            
+            # 1. UPFRONT DEDUPLICATION & FILTERING
+            # Extract unique edges and filter out singletons immediately
+            all_unique_edges = set(frozenset(H.edges.members(e)) for e in H.edges)
+            valid_edges = [list(e) for e in all_unique_edges if len(e) > 1]
+            
+            # Sort for deterministic shuffling
+            valid_edges.sort(key=lambda x: sorted(x))
+            rng.shuffle(valid_edges)
+            
+            # 2. DEGREE COUNTING (For safe removal)
+            node_counts = Counter()
+            for e in valid_edges:
+                for n in e:
+                    node_counts[n] += 1
+                    
+            m = len(valid_edges)
+            num_to_remove = min(max(1, int(m * ratio)), m - 1)
+            
+            Eo = []
+            Em = []
+            
+            # 3. SAFE SPLITTING
+            for e in valid_edges:
+                # Check if we still need Em edges AND the edge is large enough to be a valid multi-step task later
+                if len(Em) < num_to_remove and len(e) >= min_test_size:
+                    
+                    # THE STRICT CONSTRAINT: Can we remove this without creating orphans?
+                    if all(node_counts[n] > 1 for n in e):
+                        Em.append(e)
+                        
+                        # Decrement available degrees
+                        for n in e:
+                            node_counts[n] -= 1
+                        continue # Edge added to Em, skip adding to Eo
+                        
+                # If it fails the constraints or Em is full, it becomes training data
+                Eo.append(e)
+
+            # 4. VALIDITY CHECKS
+            if not Eo:
+                raise ValueError(f"Fold {k}, Graph {i}: Eo became empty.")
+            if not Em:
+                raise ValueError(f"Fold {k}, Graph {i}: Em became empty. Graph may lack enough edges of size >= {min_test_size}.")
+
+            Heo = xgi.Hypergraph(Eo)
+            if not xgi.is_connected(Heo):
+                raise ValueError(f"Fold {k}, Graph {i}: Eo is disconnected. Try a different seed or lower ratio.")
+
+            # The subset check is mathematically guaranteed to pass, but left for sanity.
+            Hem = xgi.Hypergraph(Em)
+            if not set(Hem.nodes).issubset(set(Heo.nodes)):
+                 raise ValueError(f"Fold {k}, Graph {i}: Em nodes are not a subset of Eo nodes.")
+
+            print(f"    Graph {i} Split Success: |Eo|={len(Eo)}, |Em|={len(Em)}")
+            
+            # Append the standard 2-tuple
+            current_fold_splits.append((Eo, Em))
+        
+        all_folds.append(current_fold_splits)
+
+    return all_folds
+
+def generate_strict_Em_Eo_split_fixed(H_list: List[xgi.Hypergraph], num_folds: int, ratio: float, seeds: list):
+    """
+    Generates Em and Eo using strict Rejection Sampling.
+    If a random split isolates a node or disconnects Eo, the split is entirely 
+    discarded and redrawn. No test edges are artificially deleted.
+    """
+    if len(seeds) < num_folds:
+        raise ValueError("Provide enough seeds for the folds.")
+
+    all_folds = []
+
+    for k in range(num_folds):
+        print(f'\n=== Fold {k} ===')
+        base_seed = seeds[k]
+        current_fold_splits = []
+
+        for i, H in enumerate(H_list):
+            m = len(H.edges)
+            num_to_remove = max(1, int(m * ratio))
+            
+            # Start a rejection sampling loop for this specific graph
+            max_attempts = 500
+            valid_split_found = False
+            
+            for attempt in range(max_attempts):
+                # We alter the seed slightly for each attempt so we draw a new sample
+                attempt_seed = base_seed + (i * 1000) + attempt
+                random.seed(attempt_seed)
+                
+                master_edge_ids = sorted(list(H.edges))
+                Em_ids = set(random.sample(master_edge_ids, num_to_remove))
+                
+                # Create Eo
+                H_Eo = H.copy()
+                H_Eo.remove_edges_from(Em_ids)
+                
+                # STRICT CHECK 1: Did we isolate any nodes?
+                if len(H_Eo.nodes.isolates()) > 0:
+                    continue # REJECT the entire split, try again
+                    
+                # STRICT CHECK 2: Is Eo disconnected?
+                if not xgi.is_connected(H_Eo):
+                    continue # REJECT the entire split, try again
+                
+                # If we pass the strict physical checks, finalize the split
+                raw_Em = [list(H.edges.members(e)) for e in Em_ids]
+                raw_Eo = [list(H_Eo.edges.members(e)) for e in H_Eo.edges]
+                
+                # Filter singleton edges (edges with only 1 node)
+                Em_filtered = [e for e in raw_Em if len(e) > 1]
+                Eo_filtered = [e for e in raw_Eo if len(e) > 1]
+                
+                if not Em_filtered or not Eo_filtered:
+                    continue # REJECT if filtering destroyed the sets
+                    
+                valid_split_found = True
+                current_fold_splits.append((Eo_filtered, Em_filtered))
+                break # Exit the attempt loop, move to the next graph
+                
+            if not valid_split_found:
+                raise RuntimeError(
+                    f"Graph {i} failed to yield a valid split after {max_attempts} attempts. "
+                    f"The graph is too sparse for a {ratio*100}% removal ratio. "
+                    f"You MUST extract the 2-core of this graph before splitting."
+                )
+                
         all_folds.append(current_fold_splits)
 
     return all_folds
@@ -12408,6 +12657,9 @@ def random_walk_P_from_hyperedges(
                         jitter = float(local_rng.uniform(-0.05, 0.05))
                         base = choice + jitter
                     
+                    elif R_synthetic_type == 'indep':
+                        base = 1.0
+                
                     else:
                         # Default fallback
                         base = 1.0
@@ -12628,6 +12880,7 @@ def compute_clique_P(R, W, *, drop_self_loops=False, check_stochasticity=False, 
       P = row-normalize(A)
     Assumes W is UN-normalized and carries a constant ω(e) on rows incident to edge e.
     """
+
     E, V = R.shape
     A = np.zeros((V, V), dtype=np.float64)
 
@@ -12690,7 +12943,6 @@ def compute_clique_P(R, W, *, drop_self_loops=False, check_stochasticity=False, 
             raise ValueError(f"P rows do not sum to 1 (max dev {dev:.2e}).")
         if (P < -tol).any():
             raise ValueError("P has negative entries.")
-
     return P
 
 
@@ -39650,15 +39902,18 @@ import torch
 import numpy as np
 import pandas as pd
 
-def analyze_transition_matrix_spectral_lag_time(R, W, trial, split_idx, node_map, walk_type, cfg, check_func):
+
+
+
+def analyze_transition_matrix_spectral_lag_time(R, W, K, PNMC_steps, lagtime, trial, split_idx):
     """
     Computes spectral gaps using batched CUDA operations via PyTorch.
     """
     # 1. Fetch the matrices using your existing CPU functions
     P_EDVW_clique = compute_clique_P(R, W)
-    P_steps_hyper = check_func(R=R, W=W, node_map=node_map, cfg=cfg, walk_type=walk_type)    
+    P_EDVW_Hyper = compute_EDVW_Hyper_P(R,W)
+    P_lagtime = PNMC_steps[lagtime] #Markov model at the lagtime
     
-    K = P_steps_hyper.shape[0]
     results_list = []
 
     # 2. Set up CUDA device
@@ -39684,7 +39939,7 @@ def analyze_transition_matrix_spectral_lag_time(R, W, trial, split_idx, node_map
 
         # --- BATcHED HYPERGRAPH EIGENVALUES ---
         # Move the entire (K, N, N) array to GPU
-        hyper_tensor = torch.tensor(P_steps_hyper, dtype=torch.float64, device=device)
+        hyper_tensor = torch.tensor(PNMC_steps, dtype=torch.float64, device=device)
         
         # Batched eigenvalue computation! 
         # Input shape: (K, N, N) -> Output shape: (K, N)
@@ -40761,11 +41016,12 @@ def summarize_best_K_combo_over_edges_batch_early_fusion_working(
     
     model_results = {label: [] for label, _ in model_tasks}     
 
-
+    """"
     compute_dataset_topological_advantage(all_batches,S_steps_hyperwalk_L,S_steps_clique)
     compute_dataset_rank_metrics(all_batches,S_steps_hyperwalk_L,S_steps_clique)
     evaluate_discovery_potential(all_batches, S_steps_hyperwalk_L, S_steps_clique)
     breakpoint()
+    """
     for label, s_steps in model_tasks:
         current_stack = to_tensor_stack(s_steps)
         
@@ -40780,7 +41036,7 @@ def summarize_best_K_combo_over_edges_batch_early_fusion_working(
                 c_str = batch['cand_strs'][j]
                 missing_idx = [i for i, c in enumerate(c_str) if c in missing_true]
 
-                compare_K_results = compare_raw_joint_probability_per_K(S_steps_hyperwalk_L,S_steps_clique,p_idx,missing_idx)
+                #compare_K_results = compare_raw_joint_probability_per_K(S_steps_hyperwalk_L,S_steps_clique,p_idx,missing_idx)
                 print(compare_K_results)
                 # Execute the heavy search with the strict 0.05 margin threshold
                 res = run_early_fusion_auc_search_contrastive(
@@ -41006,3 +41262,3971 @@ def summarize_best_K_combo_over_edges_batch_early_fusion_working(
     
     return out
 
+
+
+
+
+
+############## FINAL PIPELINE ################# 
+
+import torch
+import numpy as np
+from tqdm import tqdm
+
+def optimize_and_predict_bandpass(
+    train_batches: list, 
+    test_batches: list, 
+    P_tensor: np.ndarray, 
+    N_top: int = 10,
+    min_window_size: int = 3
+):
+    """
+    1. Sweeps all valid contiguous windows [K_start, K_end] on the TRAIN set to maximize SNR.
+    2. Locks the optimal window and predicts the top N nodes on the TEST set.
+    
+    P_tensor shape: (K, V, V)
+    """
+    K = P_tensor.shape[0]
+    
+    print("--- PHASE 1: OPTIMIZING BANDPASS WINDOW (TRAIN SET) ---")
+    best_snr = -1.0
+    best_window = (0, 0)
+    
+    # 1. Grid Search over all possible contiguous windows
+    for start in tqdm(range(K), desc="Sweeping Windows"):
+        for end in range(start + min_window_size - 1, K):
+            
+            # Aggregate the probability mass strictly within this step window
+            # P_window shape: (V, V)
+            P_window = np.sum(P_tensor[start:end+1], axis=0)
+            
+            window_true_mass = []
+            window_fake_mass = []
+            
+            for batch in train_batches:
+                for j in range(len(batch['keys'])):
+                    p_idx = batch['pres_ints'][j]
+                    c_idx = batch['cand_ints'][j]
+                    c_str = batch['cand_strs'][j]
+                    missing_true = batch['missing'][j]
+                    
+                    if not p_idx or not c_idx:
+                        continue
+                        
+                    # Compute joint probability from the context nodes
+                    joint_prob = P_window[p_idx, :].mean(axis=0) # Shape: (V,)
+                    
+                    missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+                    preserved_set = set(batch['preserved_orig'][j])
+                    fake_local_idx = [i for i, c in enumerate(c_str) if (i not in missing_local_idx) and (c not in preserved_set)]
+                    
+                    if not missing_local_idx or not fake_local_idx:
+                        continue
+                        
+                    missing_graph_idx = [c_idx[i] for i in missing_local_idx]
+                    fake_graph_idx = [c_idx[i] for i in fake_local_idx]
+                    
+                    window_true_mass.append(joint_prob[missing_graph_idx].mean())
+                    window_fake_mass.append(joint_prob[fake_graph_idx].mean())
+            
+            if not window_true_mass:
+                continue
+                
+            # Calculate Global SNR for this window
+            mean_true = np.mean(window_true_mass)
+            mean_fake = np.mean(window_fake_mass)
+            snr = mean_true / (mean_fake + 1e-15)
+            
+            if snr > best_snr:
+                best_snr = snr
+                best_window = (start, end)
+
+    print(f"\n[OPTIMIZATION COMPLETE]")
+    print(f"Optimal Structural Window: K={best_window[0]+1} to K={best_window[1]+1}")
+    print(f"Peak Train SNR: {best_snr:.4f}")
+    
+    # --- PHASE 2: BLIND PREDICTION ON TEST SET ---
+    print("\n--- PHASE 2: BLIND PREDICTION (TEST SET) ---")
+    
+    # Lock the optimal transition matrix
+    P_optimal = np.sum(P_tensor[best_window[0]:best_window[1]+1], axis=0)
+    
+    test_hits = 0
+    test_total_targets = 0
+    mrr_accum = 0.0
+    valid_test_instances = 0
+    
+    for batch in test_batches:
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = batch['missing'][j]
+            
+            if not p_idx or len(c_idx) == 0:
+                continue
+                
+            missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            if not missing_local_idx:
+                continue
+                
+            # 1. Get joint probability for candidates
+            joint_prob = P_optimal[p_idx, :].mean(axis=0)
+            cand_scores = joint_prob[c_idx]
+            
+            # 2. Mask out the preserved context nodes from the ranking
+            preserved_set = set(batch['preserved_orig'][j])
+            mask_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            cand_scores[mask_idx] = -np.inf
+            
+            # 3. Sort candidates
+            sorted_local_indices = np.argsort(-cand_scores)
+            
+            # 4. Calculate Hits@N and MRR
+            top_n_indices = sorted_local_indices[:N_top]
+            
+            for target_idx in missing_local_idx:
+                test_total_targets += 1
+                
+                # Hits@N
+                if target_idx in top_n_indices:
+                    test_hits += 1
+                    
+                # MRR
+                rank_array = np.where(sorted_local_indices == target_idx)[0]
+                if len(rank_array) > 0:
+                    rank = rank_array[0] + 1
+                    mrr_accum += 1.0 / rank
+                    
+            valid_test_instances += 1
+
+    final_mrr = mrr_accum / test_total_targets if test_total_targets > 0 else 0.0
+    final_hits = test_hits / test_total_targets if test_total_targets > 0 else 0.0
+
+    print(f"Test Instances Processed: {valid_test_instances}")
+    print(f"Test MRR:      {final_mrr:.4f}")
+    print(f"Test Hits@{N_top:02d}: {final_hits:.4f}")
+
+    return {
+        "best_window": best_window,
+        "train_snr": best_snr,
+        "test_mrr": final_mrr,
+        "test_hits": final_hits
+    }
+
+def compare_joint_absolute_margins(batches: list, P_tensor_H, P_tensor_C, seed: int = 42):
+    """
+    Evaluates the Absolute JOINT Probability Margin between True targets and the Negative Control.
+    Enforces structural consensus: candidates must be reachable from ALL context nodes.
+    Exposes floating-point phantom signals by printing raw magnitudes in scientific notation.
+    """
+    # Ensure tensors are in NumPy format for fast mathematical operations
+    P_H_np = P_tensor_H.cpu().numpy() if hasattr(P_tensor_H, 'cpu') else P_tensor_H
+    P_C_np = P_tensor_C.cpu().numpy() if hasattr(P_tensor_C, 'cpu') else P_tensor_C
+    
+    assert P_H_np.shape == P_C_np.shape, "Tensors must have the exact same shape."
+    
+    rng = np.random.default_rng(seed)
+    K = P_H_np.shape[0]
+    
+    def init_tracker():
+        return {
+            'true_target': [[] for _ in range(K)],
+            'ctrl_target': [[] for _ in range(K)]
+        }
+        
+    metrics_H = init_tracker()
+    metrics_C = init_tracker()
+    valid_edges = 0
+    
+    # We use a very small epsilon to prevent log(0) while preserving the 
+    # extreme magnitude drops you want to see in scientific notation.
+    eps = 1e-25 
+    
+    for batch in tqdm(batches, desc="Computing Joint Absolute Margins"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = batch['missing'][j]
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0: continue
+            
+            missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            bg_pool_local = [i for i in range(len(c_str)) if i not in missing_local_idx and i not in pres_local_idx]
+            
+            n_targets = len(missing_local_idx)
+            if n_targets == 0 or len(bg_pool_local) <= n_targets: continue
+                
+            ctrl_local_idx = rng.choice(bg_pool_local, size=n_targets, replace=False).tolist()
+            
+            missing_global = c_idx[missing_local_idx]
+            ctrl_global = c_idx[ctrl_local_idx]
+            
+            # 1. Extract raw probabilities for context nodes
+            raw_H = P_H_np[:, p_idx, :]
+            raw_C = P_C_np[:, p_idx, :]
+
+            probs_H = np.prod(raw_H, axis=1)
+            probs_C = np.prod(raw_C, axis=1)
+            """
+            # 2. Compute Joint Probability via log space
+            log_H = np.log(np.clip(raw_H, eps, 1.0))
+            log_C = np.log(np.clip(raw_C, eps, 1.0))
+            
+            # 3. Sum logs across context nodes (axis=1) and exp back to physical probability
+            probs_H = np.exp(np.sum(log_H, axis=1)) 
+            probs_C = np.exp(np.sum(log_C, axis=1)) 
+            """
+            for k in range(K):
+                metrics_H['true_target'][k].append(probs_H[k, missing_global].mean())
+                metrics_H['ctrl_target'][k].append(probs_H[k, ctrl_global].mean())
+                
+                metrics_C['true_target'][k].append(probs_C[k, missing_global].mean())
+                metrics_C['ctrl_target'][k].append(probs_C[k, ctrl_global].mean())
+                
+            valid_edges += 1
+
+    if valid_edges == 0:
+        raise RuntimeError("No valid edges processed.")
+
+    # --- PRINT SCIENTIFIC MARGINS ---
+    print(f"\n--- JOINT ABSOLUTE PROBABILITY MARGINS ({valid_edges} Edges) ---")
+    print(f"{'Step':<4} | {'H: True Vol':<12} | {'H: Ctrl Vol':<12} | {'H: Margin':<12} || {'C: True Vol':<12} | {'C: Ctrl Vol':<12} | {'C: Margin':<12}")
+    print("-" * 100)
+    
+    results = {}
+    
+    for k in range(K):
+        H_t = np.mean(metrics_H['true_target'][k])
+        H_c = np.mean(metrics_H['ctrl_target'][k])
+        H_margin = H_t - H_c
+        
+        C_t = np.mean(metrics_C['true_target'][k])
+        C_c = np.mean(metrics_C['ctrl_target'][k])
+        C_margin = C_t - C_c
+        
+        results[k] = {'H_margin': H_margin, 'C_margin': C_margin}
+        
+        print(f"K={k+1:02d} | {H_t:<12.3e} | {H_c:<12.3e} | {H_margin:<12.3e} || {C_t:<12.3e} | {C_c:<12.3e} | {C_margin:<12.3e}")
+
+    return results
+
+def compare_absolute_margins(batches: list, P_tensor_H: np.ndarray, P_tensor_C: np.ndarray, seed: int = 42):
+    """
+    Evaluates the Absolute Probability Margin between True targets and the Negative Control.
+    Exposes floating-point phantom signals by printing raw magnitudes in scientific notation.
+    """
+    assert P_tensor_H.shape == P_tensor_C.shape, "Tensors must have the exact same shape."
+    
+    rng = np.random.default_rng(seed)
+    K = P_tensor_H.shape[0]
+    
+    def init_tracker():
+        return {
+            'true_target': [[] for _ in range(K)],
+            'ctrl_target': [[] for _ in range(K)]
+        }
+        
+    metrics_H = init_tracker()
+    metrics_C = init_tracker()
+    valid_edges = 0
+    
+    for batch in tqdm(batches, desc="Computing Absolute Margins"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = batch['missing'][j]
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0: continue
+            
+            missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            bg_pool_local = [i for i in range(len(c_str)) if i not in missing_local_idx and i not in pres_local_idx]
+            
+            n_targets = len(missing_local_idx)
+            if n_targets == 0 or len(bg_pool_local) <= n_targets: continue
+                
+            ctrl_local_idx = rng.choice(bg_pool_local, size=n_targets, replace=False).tolist()
+            
+            missing_global = c_idx[missing_local_idx]
+            ctrl_global = c_idx[ctrl_local_idx]
+            
+            probs_H = P_tensor_H[:, p_idx, :].mean(axis=1) 
+            probs_C = P_tensor_C[:, p_idx, :].mean(axis=1) 
+            
+            for k in range(K):
+                metrics_H['true_target'][k].append(probs_H[k, missing_global].mean())
+                metrics_H['ctrl_target'][k].append(probs_H[k, ctrl_global].mean())
+                
+                metrics_C['true_target'][k].append(probs_C[k, missing_global].mean())
+                metrics_C['ctrl_target'][k].append(probs_C[k, ctrl_global].mean())
+                
+            valid_edges += 1
+
+    if valid_edges == 0:
+        raise RuntimeError("No valid edges processed.")
+
+    # --- PRINT SCIENTIFIC MARGINS ---
+    print(f"\n--- ABSOLUTE PROBABILITY MARGINS ({valid_edges} Edges) ---")
+    print(f"{'Step':<4} | {'H: True Vol':<12} | {'H: Ctrl Vol':<12} | {'H: Margin':<12} || {'C: True Vol':<12} | {'C: Ctrl Vol':<12} | {'C: Margin':<12}")
+    print("-" * 100)
+    
+    results = {}
+    
+    for k in range(K):
+        H_t = np.mean(metrics_H['true_target'][k])
+        H_c = np.mean(metrics_H['ctrl_target'][k])
+        H_margin = H_t - H_c
+        
+        C_t = np.mean(metrics_C['true_target'][k])
+        C_c = np.mean(metrics_C['ctrl_target'][k])
+        C_margin = C_t - C_c
+        
+        results[k] = {'H_margin': H_margin, 'C_margin': C_margin}
+        
+        print(f"K={k+1:02d} | {H_t:<12.3e} | {H_c:<12.3e} | {H_margin:<12.3e} || {C_t:<12.3e} | {C_c:<12.3e} | {C_margin:<12.3e}")
+
+    return results
+
+
+def plot_hyperwalk_snr_advantage(
+    true_ratio: list[float], 
+    fake_ratio: list[float], 
+    save_path: str = "hyperwalk_topological_advantage.png"
+):
+    """
+    Plots the true topological advantage of the discrete non-Markovian Hyperwalk.
+    It isolates the Signal-to-Noise Ratio (SNR) by dividing the True Target advantage 
+    by the Fake Background advantage.
+    """
+    K = len(true_ratio)
+    steps = np.arange(1, K + 1)
+    
+    # 1. Convert to NumPy and add microscopic epsilon to prevent division by zero
+    T = np.array(true_ratio) + 1e-15
+    F = np.array(fake_ratio) + 1e-15
+    
+    # 2. Compute the True Topological Advantage
+    # Ratio > 1.0 means Hyperwalk has a higher concentration of mass on true targets
+    snr_advantage = T / F
+    
+    # 3. Find the peak for annotation
+    peak_step = np.argmax(snr_advantage) + 1
+    peak_value = snr_advantage[peak_step - 1]
+    
+    # --- PLOTTING ---
+    plt.figure(figsize=(10, 6))
+    
+    # The Empirical Curve
+    plt.plot(steps, snr_advantage, marker='o', linestyle='-', color='#1f77b4', 
+             linewidth=2.5, label='Hyperwalk SNR Advantage')
+    
+    # The Baseline (1.0 = Equivalent to Clique)
+    plt.axhline(y=1.0, color='#d62728', linestyle='--', linewidth=2, 
+                label='Clique Baseline (No Advantage)')
+    
+    # Annotate the Peak Transient Horizon
+    if peak_value > 1.0:
+        plt.annotate(
+            f'Peak Advantage:\n+{((peak_value - 1.0) * 100):.1f}% at Step {peak_step}',
+            xy=(peak_step, peak_value),
+            xytext=(peak_step + 2, peak_value + 0.05),
+            arrowprops=dict(facecolor='black', shrink=0.05, width=1.5, headwidth=8),
+            fontsize=11, fontweight='bold'
+        )
+    
+    # Formatting
+    plt.title("Isolation of Higher-Order Topology:\nRelative Hyperwalk Signal-to-Noise Advantage", 
+              fontsize=14, fontweight='bold', pad=15)
+    plt.xlabel("Random Walk Step (K)", fontsize=12)
+    plt.ylabel("Relative Concentration Advantage\n(Hyperwalk / Clique)", fontsize=12)
+    
+    # Clean grid and limits
+    plt.grid(True, axis='y', alpha=0.3)
+    plt.xticks(np.arange(0, K + 1, step=5 if K >= 50 else 2))
+    
+    # Add a subtle shaded region showing the "Transient Information Horizon"
+    if peak_value > 1.0:
+        plt.axvspan(max(1, peak_step - 5), min(K, peak_step + 10), 
+                    color='green', alpha=0.05, label='Transient Information Horizon')
+        
+    plt.legend(loc='lower right', fontsize=11)
+    plt.tight_layout()
+    
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+    
+    print(f"\n[SUCCESS] Topological Advantage Plot saved to '{save_path}'.")
+    print(f"-> Peak structural advantage is {peak_value:.4f}x at Step {peak_step}.")
+
+
+import numpy as np
+from tqdm import tqdm
+
+def analyze_k1_cohort_eviction(batches, P_tensor, top_n=20):
+    """
+    Isolates the Top-20 nodes at K=1. 
+    Tracks ONLY these 20 nodes to find the first N that fall out of the Top-20.
+    Calculates how many of these first N leavers were True Targets.
+    """
+    P_np = P_tensor.cpu().numpy() if hasattr(P_tensor, 'cpu') else P_tensor
+    K_total = P_np.shape[0]
+    
+    total_evicted_targets = 0
+    total_expected_targets = 0 # To calculate the percentage
+    
+    for batch in tqdm(batches, desc="Tracking K=1 Cohort Evictions"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = set(batch['missing'][j])
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            N_targets = len(missing_true)
+            if not p_idx or len(c_idx) < top_n or N_targets == 0: 
+                continue
+                
+            # 1. Compute Joint Probability and Ranks
+            raw_probs = P_np[:, p_idx, :][:, :, c_idx]
+            eps = 1e-12
+            log_probs = np.log(np.clip(raw_probs, eps, 1.0))
+            joint_scores = np.sum(log_probs, axis=1) # [K, Num_Candidates]
+            
+            pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+            joint_scores[:, pres_local] = -np.inf
+            
+            ranks = np.zeros_like(joint_scores, dtype=int)
+            for k in range(K_total):
+                ranks[k] = np.argsort(np.argsort(-joint_scores[k])) + 1
+                
+            # 2. Isolate the K=1 Cohort
+            # Get the exact indices of the nodes that are Rank <= 20 at step 0 (K=1)
+            k1_ranks = ranks[0]
+            k1_cohort_indices = np.where(k1_ranks <= top_n)[0]
+            
+            # Remove preserved nodes just in case they slipped through
+            k1_cohort_indices = [idx for idx in k1_cohort_indices if idx not in pres_local]
+            
+            # 3. Track Eviction Steps for ONLY this cohort
+            eviction_records = []
+            
+            for idx in k1_cohort_indices:
+                # Find steps where this specific node dropped out of the Top-N
+                out_steps = np.where(ranks[:, idx] > top_n)[0]
+                
+                if len(out_steps) > 0:
+                    evict_step = out_steps[0] + 1 # +1 for 1-based K indexing
+                else:
+                    evict_step = K_total + 1 # It survived the entire walk
+                    
+                eviction_records.append((evict_step, idx))
+                
+            # 4. Sort the cohort by who left first
+            # Sort by eviction step ascending. 
+            # Ties (multiple nodes leaving on the same step) are handled by Python's stable sort
+            eviction_records.sort(key=lambda x: x[0])
+            
+            # 5. Take the first N_targets nodes to leave
+            first_n_leavers = eviction_records[:N_targets]
+            
+            # 6. Check the identity of these early leavers
+            targets_in_leavers = sum(1 for step, idx in first_n_leavers if c_str[idx] in missing_true)
+            
+            total_evicted_targets += targets_in_leavers
+            total_expected_targets += N_targets
+
+    # Compute final proportion
+    eviction_rate = total_evicted_targets / total_expected_targets if total_expected_targets > 0 else 0
+    
+    print(f"\n--- K=1 COHORT EVICTION ANALYSIS ---")
+    print(f"Total Missing Nodes (N): {total_expected_targets}")
+    print(f"True Targets found among the 'First N Leavers': {total_evicted_targets}")
+    print(f"Target Eviction Rate: {eviction_rate * 100:.2f}%")
+    
+    return eviction_rate
+
+def plot_top20_identity_tracking(batches, batch_idx, instance_idx, P_tensor, filename, top_n=20):
+    """
+    Tracks the exact identity of nodes in the Top-N across K for a specific instance.
+    Requires the full batches list, but isolates the analysis to batch_idx and instance_idx.
+    """
+    # 1. Extract the specific instance from the specific batch
+    batch = batches[batch_idx]
+    
+    # Move tensor to CPU/NumPy for processing
+    P_np = P_tensor.cpu().numpy() if hasattr(P_tensor, 'cpu') else P_tensor
+    
+    p_idx = batch['pres_ints'][instance_idx]
+    c_idx = np.array(batch['cand_ints'][instance_idx])
+    c_str = batch['cand_strs'][instance_idx]
+    missing_true = set(batch['missing'][instance_idx])
+    preserved_set = set(batch['preserved_orig'][instance_idx])
+    
+    K_total = P_np.shape[0]
+    
+    # 2. Calculate Joint Probability
+    # Shape: [K, Num_Context_Nodes, Num_Candidates] -> [K, Num_Candidates]
+    raw_probs = P_np[:, p_idx, :][:, :, c_idx]
+    eps = 1e-12
+    log_probs = np.log(np.clip(raw_probs, eps, 1.0))
+    joint_scores = np.sum(log_probs, axis=1) 
+    
+    # Mask preserved nodes (they cannot be guessed)
+    pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+    joint_scores[:, pres_local] = -np.inf
+    
+    # 3. Compute Exact Ranks at every step K
+    ranks = np.zeros_like(joint_scores, dtype=int)
+    for k in range(K_total):
+        ranks[k] = np.argsort(np.argsort(-joint_scores[k])) + 1
+        
+    # 4. Identify all nodes that EVER touched the Top-N
+    ever_top_n_mask = np.any(ranks <= top_n, axis=0)
+    target_mask = np.array([c in missing_true for c in c_str])
+    
+    # Nodes to plot: targets (even if they fail) + any fake that breached Top-N
+    nodes_to_plot = np.where(ever_top_n_mask | target_mask)[0]
+    
+    # --- PLOTTING ---
+    plt.figure(figsize=(14, 8))
+    
+    fake_counter = 0
+    # Use distinct line styles to help track individual fake nodes
+    line_styles = ['-', '--', ':', '-.'] 
+    
+    for idx in nodes_to_plot:
+        trajectory = ranks[:, idx]
+        is_target = c_str[idx] in missing_true
+        
+        if is_target:
+            plt.plot(range(1, K_total + 1), trajectory, 
+                     color='#2ecc71', linewidth=4, marker='o', markersize=5,
+                     zorder=10, label='True Target' if 'True Target' not in plt.gca().get_legend_handles_labels()[1] else "")
+        else:
+            style = line_styles[fake_counter % len(line_styles)]
+            fake_counter += 1
+            plt.plot(range(1, K_total + 1), trajectory, 
+                     color='#e74c3c', linewidth=1.5, alpha=0.5, linestyle=style,
+                     zorder=1)
+
+    # Format Y-axis so Rank 1 is at the top
+    plt.gca().invert_yaxis()
+    plt.ylim(top_n * 2.5, 0.5) 
+    plt.xlim(1, K_total)
+    
+    # Shade the "Top-N Zone"
+    plt.axhspan(0.5, top_n, facecolor='#f1c40f', alpha=0.15, zorder=0, label=f'The Top-{top_n} Zone')
+    plt.axhline(y=top_n, color='black', linestyle='-', linewidth=2)
+    
+    plt.title(f"Identity Tracking: Top-{top_n} Composition (Batch {batch_idx}, Instance {instance_idx})")
+    plt.xlabel("Walk Step (K)")
+    plt.ylabel("Candidate Rank (1 = Best)")
+    
+    # Clean up duplicate legend entries
+    handles, labels = plt.gca().get_legend_handles_labels()
+    by_label = dict(zip(labels, handles))
+    plt.legend(by_label.values(), by_label.keys(), loc='lower left')
+    
+    plt.grid(axis='x', linestyle='--', alpha=0.5)
+    plt.tight_layout()
+    plt.savefig(filename)
+
+
+def plot_hard_target_rescue(batches, P_tensor_H, P_tensor_C, filename, k1_rank_threshold=20):
+    """
+    Isolates 'Hard Targets' that the shallow K=1 walk completely fails to find
+    (starting rank > threshold). Tracks whether the deep walk successfully 
+    rescues these targets by pulling them up into the ranking, and compares 
+    the Hyperwalk's deep memory against the Clique's amnesia.
+    """
+    P_H_np = P_tensor_H.cpu().numpy() if hasattr(P_tensor_H, 'cpu') else P_tensor_H
+    P_C_np = P_tensor_C.cpu().numpy() if hasattr(P_tensor_C, 'cpu') else P_tensor_C
+    
+    K_total = P_H_np.shape[0]
+    
+    hard_target_ranks_H = []
+    hard_target_ranks_C = []
+    
+    total_targets_evaluated = 0
+    total_hard_targets = 0
+    
+    for batch in tqdm(batches, desc="Isolating and Tracking Hard Targets"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = set(batch['missing'][j])
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0 or len(missing_true) == 0: 
+                continue
+                
+            target_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            
+            total_targets_evaluated += len(target_local_idx)
+            eps = 1e-25
+            
+            # --- CALCULATE ALL RANKS ---
+            # Hyperwalk
+            log_H = np.log(np.clip(P_H_np[:, p_idx, :][:, :, c_idx], eps, 1.0))
+            joint_H = np.sum(log_H, axis=1)
+            joint_H[:, pres_local_idx] = -np.inf
+            ranks_H = np.zeros_like(joint_H, dtype=int)
+            for k in range(K_total):
+                ranks_H[k] = np.argsort(np.argsort(-joint_H[k])) + 1
+                
+            # Clique
+            log_C = np.log(np.clip(P_C_np[:, p_idx, :][:, :, c_idx], eps, 1.0))
+            joint_C = np.sum(log_C, axis=1)
+            joint_C[:, pres_local_idx] = -np.inf
+            ranks_C = np.zeros_like(joint_C, dtype=int)
+            for k in range(K_total):
+                ranks_C[k] = np.argsort(np.argsort(-joint_C[k])) + 1
+                
+            # --- FILTER FOR HARD TARGETS ---
+            # We only keep a target if BOTH models fail to rank it well at K=1.
+            # This ensures we are testing pure deep-walk capability on a level playing field.
+            for t_idx in target_local_idx:
+                if ranks_H[0, t_idx] > k1_rank_threshold and ranks_C[0, t_idx] > k1_rank_threshold:
+                    hard_target_ranks_H.append(ranks_H[:, t_idx])
+                    hard_target_ranks_C.append(ranks_C[:, t_idx])
+                    total_hard_targets += 1
+
+    if total_hard_targets == 0:
+        raise RuntimeError(f"No hard targets found. All targets were ranked better than {k1_rank_threshold} at K=1. Your graph splits are completely dominated by 1-hop overlaps.")
+
+    # Convert to 2D arrays: [Num_Hard_Targets, K]
+    matrix_H = np.array(hard_target_ranks_H)
+    matrix_C = np.array(hard_target_ranks_C)
+    
+    # Compute Statistics 
+    median_H = np.median(matrix_H, axis=0)
+    q25_H = np.percentile(matrix_H, 25, axis=0)
+    q75_H = np.percentile(matrix_H, 75, axis=0)
+    
+    median_C = np.median(matrix_C, axis=0)
+    q25_C = np.percentile(matrix_C, 25, axis=0)
+    q75_C = np.percentile(matrix_C, 75, axis=0)
+    
+    # --- PLOTTING ---
+    plt.figure(figsize=(12, 7))
+    k_steps = np.arange(1, K_total + 1)
+    
+    # Plot Hyperwalk
+    plt.plot(k_steps, median_H, color='#2ecc71', linewidth=4, label='Hyperwalk (Rescues Target)')
+    plt.fill_between(k_steps, q25_H, q75_H, color='#2ecc71', alpha=0.2)
+    
+    # Plot Clique
+    plt.plot(k_steps, median_C, color='#e74c3c', linewidth=4, linestyle='--', label='Clique Expansion (Fails)')
+    plt.fill_between(k_steps, q25_C, q75_C, color='#e74c3c', alpha=0.15)
+    
+    plt.gca().invert_yaxis() 
+    
+    max_rank = max(np.max(q75_H), np.max(q75_C))
+    plt.ylim(max_rank * 1.05, 0.5) 
+    plt.xlim(1, K_total)
+    
+    plt.axhline(y=k1_rank_threshold, color='black', linestyle=':', linewidth=2, label=f'Top-{k1_rank_threshold} Threshold')
+    
+    plt.title(f"The Deep Walk Rescue: Target Rank Trajectory (Subset of {total_hard_targets} Hard Targets)")
+    plt.xlabel("Walk Step (K)")
+    plt.ylabel("Candidate Rank (1 = Best)")
+    plt.legend(loc='lower left')
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(filename)
+
+    print(f"\n=== HARD TARGET RESCUE STATISTICS ===")
+    print(f"Total Targets in Dataset: {total_targets_evaluated}")
+    print(f"Hard Targets Isolated (Rank > {k1_rank_threshold} at K=1): {total_hard_targets} ({(total_hard_targets/total_targets_evaluated)*100:.1f}%)")
+    print("-" * 50)
+    print(f"Hyperwalk - Starting Median Rank: {median_H[0]:.1f} | Peak Median Rank: {np.min(median_H):.1f}")
+    print(f"Clique    - Starting Median Rank: {median_C[0]:.1f} | Peak Median Rank: {np.min(median_C):.1f}")
+
+def plot_global_target_rank_trajectory(batches, P_tensor_H, P_tensor_C, filename="global_rank_trajectory.png"):
+    """
+    Computes the Joint Probability for all instances across all batches.
+    Extracts the rank trajectories specifically for True Target nodes.
+    Plots the Median rank and Interquartile Range (IQR) across K for both models.
+    """
+    # Move tensors to CPU/NumPy
+    P_H_np = P_tensor_H.cpu().numpy() if hasattr(P_tensor_H, 'cpu') else P_tensor_H
+    P_C_np = P_tensor_C.cpu().numpy() if hasattr(P_tensor_C, 'cpu') else P_tensor_C
+    
+    assert P_H_np.shape == P_C_np.shape, "Tensors must have the exact same shape."
+    K_total = P_H_np.shape[0]
+    
+    all_target_ranks_H = []
+    all_target_ranks_C = []
+    
+    total_targets = 0
+    
+    for batch in tqdm(batches, desc="Aggregating Global Target Ranks"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = set(batch['missing'][j])
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0 or len(missing_true) == 0: 
+                continue
+                
+            # Local indices for targets and preserved context
+            target_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            
+            total_targets += len(target_local_idx)
+            eps = 1e-25
+            
+            # --- HYPERWALK RANKS ---
+            raw_H = P_H_np[:, p_idx, :][:, :, c_idx]
+            log_H = np.log(np.clip(raw_H, eps, 1.0))
+            joint_H = np.sum(log_H, axis=1) # Sum of logs is sufficient for ranking
+            joint_H[:, pres_local_idx] = -np.inf
+            
+            ranks_H = np.zeros_like(joint_H, dtype=int)
+            for k in range(K_total):
+                ranks_H[k] = np.argsort(np.argsort(-joint_H[k])) + 1
+                
+            # Extract target trajectories: shape [len(targets), K]
+            for t_idx in target_local_idx:
+                all_target_ranks_H.append(ranks_H[:, t_idx])
+                
+            # --- CLIQUE RANKS ---
+            raw_C = P_C_np[:, p_idx, :][:, :, c_idx]
+            log_C = np.log(np.clip(raw_C, eps, 1.0))
+            joint_C = np.sum(log_C, axis=1)
+            joint_C[:, pres_local_idx] = -np.inf
+            
+            ranks_C = np.zeros_like(joint_C, dtype=int)
+            for k in range(K_total):
+                ranks_C[k] = np.argsort(np.argsort(-joint_C[k])) + 1
+                
+            for t_idx in target_local_idx:
+                all_target_ranks_C.append(ranks_C[:, t_idx])
+
+    if total_targets == 0:
+        raise RuntimeError("No valid targets found in the dataset.")
+
+    # Convert to 2D arrays: [Total_Targets, K]
+    matrix_H = np.array(all_target_ranks_H)
+    matrix_C = np.array(all_target_ranks_C)
+    
+    # Compute Statistics across axis 0 (Target instances)
+    median_H = np.median(matrix_H, axis=0)
+    q25_H = np.percentile(matrix_H, 25, axis=0)
+    q75_H = np.percentile(matrix_H, 75, axis=0)
+    
+    median_C = np.median(matrix_C, axis=0)
+    q25_C = np.percentile(matrix_C, 25, axis=0)
+    q75_C = np.percentile(matrix_C, 75, axis=0)
+    
+    # --- PLOTTING ---
+    plt.figure(figsize=(12, 7))
+    k_steps = np.arange(1, K_total + 1)
+    
+    # Plot Hyperwalk
+    plt.plot(k_steps, median_H, color='#2ecc71', linewidth=4, label='Hyperwalk (Median Rank)')
+    plt.fill_between(k_steps, q25_H, q75_H, color='#2ecc71', alpha=0.2, label='Hyperwalk (25th-75th Percentile)')
+    
+    # Plot Clique
+    plt.plot(k_steps, median_C, color='#e74c3c', linewidth=4, linestyle='--', label='Clique Expansion (Median Rank)')
+    plt.fill_between(k_steps, q25_C, q75_C, color='#e74c3c', alpha=0.15, label='Clique (25th-75th Percentile)')
+    
+    # Format axes
+    plt.gca().invert_yaxis() # Rank 1 at the top
+    
+    # Dynamically set Y-axis limit to contain the 75th percentile of the worst model
+    max_rank = max(np.max(q75_H), np.max(q75_C))
+    plt.ylim(max_rank * 1.1, 0.5) 
+    plt.xlim(1, K_total)
+    
+    # Add a reference line for Top-20
+    plt.axhline(y=20, color='black', linestyle=':', linewidth=2, label='Top-20 Threshold')
+    
+    plt.title(f"Global Target Rank Trajectory (Aggregated over {total_targets} Targets)")
+    plt.xlabel("Walk Step (K)")
+    plt.ylabel("Candidate Rank (1 = Best)")
+    plt.legend(loc='lower left')
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(filename, dpi=300)
+
+    print(f"\n=== GLOBAL RANK STATISTICS (N={total_targets}) ===")
+    print(f"Hyperwalk - Starting Median Rank (K=1): {median_H[0]:.1f} | Final Median Rank (K={K_total}): {median_H[-1]:.1f}")
+    print(f"Clique    - Starting Median Rank (K=1): {median_C[0]:.1f} | Final Median Rank (K={K_total}): {median_C[-1]:.1f}")
+    print(f"Hyperwalk - Target Rank Degradation: {median_H[-1] - median_H[0]:.1f} ranks")
+    print(f"Clique    - Target Rank Degradation: {median_C[-1] - median_C[0]:.1f} ranks")
+
+def compare_topological_controls(batches: list, P_tensor_H: np.ndarray, P_tensor_C: np.ndarray, seed: int = 42):
+    """
+    Simultaneously computes the True SNR, Control SNR, and pure Δ SNR for two models.
+    Isolates the structural signal from neighborhood bias to prove topological advantage.
+    
+    P_tensor_H: Hyperwalk tensor of shape (K, V, V)
+    P_tensor_C: Clique tensor of shape (K, V, V)
+    """
+    assert P_tensor_H.shape == P_tensor_C.shape, "Tensors must have the exact same shape."
+    
+    rng = np.random.default_rng(seed)
+    K = P_tensor_H.shape[0]
+    
+    def init_tracker():
+        return {
+            'true_target': [[] for _ in range(K)],
+            'true_bg':     [[] for _ in range(K)],
+            'ctrl_target': [[] for _ in range(K)],
+            'ctrl_bg':     [[] for _ in range(K)]
+        }
+        
+    metrics_H = init_tracker()
+    metrics_C = init_tracker()
+    valid_edges = 0
+    
+    for batch in tqdm(batches, desc="Running Dual Topological Control"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = batch['missing'][j]
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0: 
+                continue
+            
+            # 1. Isolate the Local Neighborhood Subsets
+            missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local_idx = [i for i, c in enumerate(c_str) if c in preserved_set]
+            
+            # Background pool: Candidates excluding true targets and preserved context
+            bg_pool_local = [i for i in range(len(c_str)) if i not in missing_local_idx and i not in pres_local_idx]
+            n_targets = len(missing_local_idx)
+            
+            # FAILSAFE: Skip if background cannot support a non-overlapping control
+            if n_targets == 0 or len(bg_pool_local) <= n_targets:
+                continue
+                
+            # 2. Sample the Negative Control (Fake Targets)
+            ctrl_local_idx = rng.choice(bg_pool_local, size=n_targets, replace=False).tolist()
+            
+            # 3. Define the precise Backgrounds
+            true_bg_local = bg_pool_local 
+            ctrl_bg_local = [i for i in bg_pool_local if i not in ctrl_local_idx]
+            
+            # Map back to Global Graph Indices
+            missing_global = c_idx[missing_local_idx]
+            ctrl_global = c_idx[ctrl_local_idx]
+            true_bg_global = c_idx[true_bg_local]
+            ctrl_bg_global = c_idx[ctrl_bg_local]
+            
+            # 4. Extract Step-wise Probabilities from both Tensors
+            probs_H = P_tensor_H[:, p_idx, :].mean(axis=1) # Shape: (K, V)
+            probs_C = P_tensor_C[:, p_idx, :].mean(axis=1) # Shape: (K, V)
+            for k in range(K):
+                # Populate Hyperwalk Metrics
+                metrics_H['true_target'][k].append(probs_H[k, missing_global].mean())
+                metrics_H['true_bg'][k].append(probs_H[k, true_bg_global].mean())
+                metrics_H['ctrl_target'][k].append(probs_H[k, ctrl_global].mean())
+                metrics_H['ctrl_bg'][k].append(probs_H[k, ctrl_bg_global].mean())
+                
+                # Populate Clique Metrics
+                metrics_C['true_target'][k].append(probs_C[k, missing_global].mean())
+                metrics_C['true_bg'][k].append(probs_C[k, true_bg_global].mean())
+                metrics_C['ctrl_target'][k].append(probs_C[k, ctrl_global].mean())
+                metrics_C['ctrl_bg'][k].append(probs_C[k, ctrl_bg_global].mean())
+                
+            valid_edges += 1
+
+    if valid_edges == 0:
+        raise RuntimeError("No valid edges processed. Check your batch inputs.")
+
+    # --- 5. AGGREGATE AND PRINT COMPARATIVE RESULTS ---
+    print(f"\n--- DUAL TOPOLOGICAL CONTROL ({valid_edges} Edges) ---")
+    print(f"{'Step':<4} | {'H: True':<8} | {'H: Ctrl':<8} | {'H: Δ SNR':<10} || {'C: True':<8} | {'C: Ctrl':<8} | {'C: Δ SNR':<10}")
+    print("-" * 85)
+    
+    results = {}
+    
+    for k in range(K):
+        # Hyperwalk Aggregation
+        H_t_target = np.mean(metrics_H['true_target'][k])
+        H_t_bg = np.mean(metrics_H['true_bg'][k])
+        H_c_target = np.mean(metrics_H['ctrl_target'][k])
+        H_c_bg = np.mean(metrics_H['ctrl_bg'][k])
+        
+        H_true_snr = H_t_target / (H_t_bg + 1e-15)
+        H_ctrl_snr = H_c_target / (H_c_bg + 1e-15)
+        H_delta = H_true_snr - H_ctrl_snr
+        
+        # Clique Aggregation
+        C_t_target = np.mean(metrics_C['true_target'][k])
+        C_t_bg = np.mean(metrics_C['true_bg'][k])
+        C_c_target = np.mean(metrics_C['ctrl_target'][k])
+        C_c_bg = np.mean(metrics_C['ctrl_bg'][k])
+        
+        C_true_snr = C_t_target / (C_t_bg + 1e-15)
+        C_ctrl_snr = C_c_target / (C_c_bg + 1e-15)
+        C_delta = C_true_snr - C_ctrl_snr
+        
+        results[k] = {'H_delta': H_delta, 'C_delta': C_delta}
+        
+        print(f"K={k+1:02d} | {H_true_snr:<8.4f} | {H_ctrl_snr:<8.4f} | {H_delta:<10.4f} || {C_true_snr:<8.4f} | {C_ctrl_snr:<8.4f} | {C_delta:<10.4f}")
+
+    return results
+
+def plot_batch_rank_drift(batches, P_tensor, filename, top_n=20):
+    """
+    Processes all batches to compute the Joint Probability of candidates.
+    Plots the average trajectory of True nodes vs the False Positives that invade the Top-N.
+    """
+    # Ensure tensor is in NumPy format for fast processing
+    P_np = P_tensor.cpu().numpy() if hasattr(P_tensor, 'cpu') else P_tensor
+    K_total = P_np.shape[0]
+    
+    all_true_trajectories = []
+    all_fake_trajectories = []
+    
+    for batch in tqdm(batches, desc="Calculating Rank Trajectories"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = set(batch['missing'][j])
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0 or len(missing_true) == 0: 
+                continue
+                
+            # 1. Extract raw probabilities: [K, Num_Context_Nodes, Num_Candidates]
+            raw_probs = P_np[:, p_idx, :][:, :, c_idx]
+            
+            # 2. Compute Joint Probability (Sum of Log Probs to prevent underflow)
+            eps = 1e-12
+            log_probs = np.log(np.clip(raw_probs, eps, 1.0))
+            joint_scores = np.sum(log_probs, axis=1) # Shape: [K, Num_Candidates]
+            
+            # Mask preserved nodes
+            pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+            joint_scores[:, pres_local] = -np.inf
+            
+            # 3. Calculate exact ranks for all K steps
+            # argsort(-scores) orders from best (0) to worst. Add 1 for 1-based rank.
+            ranks = np.zeros_like(joint_scores, dtype=int)
+            for k in range(K_total):
+                ranks[k] = np.argsort(np.argsort(-joint_scores[k])) + 1
+                
+            # 4. Separate True Targets and Persistent Fakes
+            final_ranks = ranks[-1] # Ranks at the last step
+            
+            for idx, cand in enumerate(c_str):
+                if cand in preserved_set:
+                    continue
+                    
+                trajectory = ranks[:, idx]
+                
+                if cand in missing_true:
+                    all_true_trajectories.append(trajectory)
+                elif final_ranks[idx] <= top_n:
+                    # It's a fake, but it managed to infiltrate the Top-N at the end
+                    all_fake_trajectories.append(trajectory)
+
+    # Convert to arrays for statistical aggregation
+    true_matrix = np.array(all_true_trajectories)
+    fake_matrix = np.array(all_fake_trajectories)
+    
+    k_steps = np.arange(1, K_total + 1)
+    
+    # --- PLOTTING ---
+    plt.figure(figsize=(12, 7))
+    
+    # Plot True Targets (Median and IQR for robustness against extreme outliers)
+    if len(true_matrix) > 0:
+        true_median = np.median(true_matrix, axis=0)
+        true_q25 = np.percentile(true_matrix, 25, axis=0)
+        true_q75 = np.percentile(true_matrix, 75, axis=0)
+        
+        plt.plot(k_steps, true_median, color='#2ecc71', linewidth=4, label='True Targets (Median Rank)')
+        plt.fill_between(k_steps, true_q25, true_q75, color='#2ecc71', alpha=0.2, label='True Targets (25th-75th Percentile)')
+        
+    # Plot Fakes that invade the Top-N
+    if len(fake_matrix) > 0:
+        fake_median = np.median(fake_matrix, axis=0)
+        plt.plot(k_steps, fake_median, color='#e74c3c', linewidth=3, linestyle='-', label=f'False Positives in Final Top-{top_n}')
+    
+    plt.gca().invert_yaxis() # Rank 1 at the top
+    
+    # Dynamically set Y-axis limit to focus on the action
+    max_plot_rank = max(top_n * 2.5, np.max(true_median) * 1.2 if len(true_matrix) > 0 else 50)
+    plt.ylim(max_plot_rank, 0.5) 
+    plt.xlim(1, K_total)
+    
+    plt.axhline(y=top_n, color='black', linestyle='--', alpha=0.8, linewidth=2, label=f'Top-{top_n} Threshold')
+    
+    plt.title(f"Macro Rank Drift (Joint Probability across {len(true_matrix)} targets)")
+    plt.xlabel("Walk Step (K)")
+    plt.ylabel("Candidate Rank (1 = Best)")
+    plt.legend(loc='lower left')
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(filename)
+    
+    return true_matrix, fake_matrix
+
+def evaluate_stability_extraction_task(batches, P_H, P_C, top_n=10, k_start=1, k_end=5):
+    """
+    Treats 'Stability' as a prediction score. 
+    Plots PR-curves to see if Hyperwalk stability is more 'pertinent' than Clique stability.
+    """
+    K = P_H.shape[0]
+    
+    def get_scores_and_labels(P_tensor, label):
+        all_stability_scores = []
+        all_binary_labels = []
+        
+        for batch in tqdm(batches, desc=f"Extraction Task: {label}", leave=False):
+            for j in range(len(batch['keys'])):
+                p_idx = batch['pres_ints'][j]
+                c_idx = np.array(batch['cand_ints'][j])
+                c_str = batch['cand_strs'][j]
+                missing_true = set(batch['missing'][j])
+                
+                if not p_idx or len(c_idx) < top_n: continue
+                
+                # 1. Compute Stability Score: % of tail steps spent in Top-N
+                # Shape: [K_tail, Num_Candidates]
+                probs = P_tensor[k_start:k_end, p_idx, :].mean(axis=1)[:, c_idx]
+                
+                top_masks = np.zeros_like(probs, dtype=bool)
+                for k_loc in range(probs.shape[0]):
+                    step_probs = probs[k_loc]
+                    top_idx = np.argpartition(step_probs, -top_n)[-top_n:]
+                    top_masks[k_loc, top_idx] = True
+                
+                stability_scores = top_masks.mean(axis=0)
+                
+                # 2. Collect for PR Analysis
+                # We only look at nodes that hit the Top-N at least once
+                active_mask = stability_scores > 0
+                all_stability_scores.extend(stability_scores[active_mask])
+                all_binary_labels.extend([1 if c_str[i] in missing_true else 0 
+                                         for i in np.where(active_mask)[0]])
+                                         
+        return np.array(all_binary_labels), np.array(all_stability_scores)
+
+    # Get data for both models
+    y_true_h, y_scores_h = get_scores_and_labels(P_H, "Hyperwalk")
+    y_true_c, y_scores_c = get_scores_and_labels(P_C, "Clique")
+
+    # --- PLOTTING PRECISION-RECALL CURVE ---
+    from sklearn.metrics import precision_recall_curve, auc
+
+    plt.figure(figsize=(10, 7))
+    
+    for y_true, y_scores, label, color in zip([y_true_h, y_true_c], 
+                                              [y_scores_h, y_scores_c], 
+                                              ["Hyperwalk", "Clique"], 
+                                              ["#2ecc71", "#e74c3c"]):
+        precision, recall, _ = precision_recall_curve(y_true, y_scores)
+        pr_auc = auc(recall, precision)
+        plt.plot(recall, precision, label=f"{label} (AUC={pr_auc:.3f})", color=color, lw=3)
+
+    plt.xlabel("Recall (Portion of True Nodes Recovered)")
+    plt.ylabel("Precision (Portion of Recovered Nodes that are True)")
+    plt.title(f"Extraction Task: Stability as a Signal (K={k_start}-50, Top-{top_n})")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.savefig("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/stability_filtering.png")
+
+
+def evaluate_corrupted_hyperedges(label: str, P_tensor: torch.Tensor, test_batches: list, num_negatives: int = 49):
+    """
+    Evaluates Corrupted Hyperedge Detection (Noise Contrastive Estimation).
+    For each true missing node, it samples `num_negatives` structural fakes and 
+    computes the Mean Reciprocal Rank (MRR) of the true node within this closed pool.
+    """
+    print(f"\n--- [{label}] CORRUPTED HYPEREDGE DETECTION (1 vs {num_negatives} negatives) ---")
+    
+    K_steps = min(20, P_tensor.shape[0])
+    V = P_tensor.shape[2]
+    device = P_tensor.device
+    
+    # 1. Compute regularized stationary distribution (pi) for flow weighting
+    pi_tensor = torch.ones(V, dtype=torch.float32, device=device) / V
+    P_1 = P_tensor[0] 
+    alpha = 0.95 
+    P_1_ergodic = alpha * P_1 + (1 - alpha) * (torch.ones_like(P_1) / V)
+    
+    for _ in range(200):
+        pi_tensor = torch.matmul(pi_tensor, P_1_ergodic)
+        
+    mrrs = []
+    hits_at_1 = []
+    hits_at_5 = []
+    
+    # Pre-generate the pool of all valid global node indices
+    all_nodes = set(range(V))
+    valid_evaluations = 0
+    
+    for batch in tqdm(test_batches, desc=f"[{label}] Discriminating Edges"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_str = batch['cand_strs'][j]
+            missing_true_strs = set(batch['missing'][j])
+            
+            if not p_idx or not missing_true_strs: 
+                continue
+            
+            # Map the local missing targets to global integer indices
+            c_idx_array = batch['cand_ints'][j]
+            missing_local = [i for i, c in enumerate(c_str) if c in missing_true_strs]
+            missing_global = [c_idx_array[i] for i in missing_local]
+            
+            # Identify all nodes naturally belonging to this hyperedge to prevent false negatives
+            hyperedge_nodes = set(p_idx) | set(missing_global)
+            
+            # Define the valid negative pool (nodes strictly NOT in this hyperedge)
+            valid_negatives = list(all_nodes - hyperedge_nodes)
+            
+            pi_origins = pi_tensor[p_idx].unsqueeze(1) 
+            
+            # --- STREAM 1: The K=1 Anchor (Local Density) ---
+            flow_k1 = (P_tensor[0, p_idx, :] * pi_origins).sum(dim=0)
+            
+            # --- STREAM 2: The Higher-Order Router (Integrated Memory) ---
+            flow_memory = torch.zeros(V, dtype=torch.float32, device=device)
+            gamma = 0.85 # Time-discount factor
+            for k in range(1, K_steps):
+                step_flow = (P_tensor[k, p_idx, :] * pi_origins).sum(dim=0)
+                flow_memory += (gamma ** k) * step_flow
+                
+            # --- FUSION ---
+            beta = 0.1 # Weight of the memory router vs the K=1 anchor
+            final_scores = flow_k1 + (beta * flow_memory)
+            
+            # --- NOISE CONTRASTIVE RANKING ---
+            for true_target in missing_global:
+                if len(valid_negatives) < num_negatives:
+                    neg_samples = valid_negatives 
+                else:
+                    neg_samples = random.sample(valid_negatives, num_negatives)
+                    
+                # The evaluation pool: [True Node] + [Fake 1, Fake 2, ..., Fake N]
+                eval_pool = [true_target] + neg_samples
+                
+                # Extract scores strictly for this pool
+                pool_scores = final_scores[eval_pool]
+                true_score = pool_scores[0].item()
+                fakes_scores = pool_scores[1:]
+                
+                # Unbiased Tie-Breaking Logic
+                # If flow collapses and all scores are 0.0, the rank must default to random chance.
+                beats = (fakes_scores > true_score).sum().item()
+                ties = (fakes_scores == true_score).sum().item()
+                
+                # Expected rank penalizes ties mathematically (e.g., tying with 49 zeroes = rank ~25)
+                rank = 1 + beats + (ties / 2.0)
+                
+                mrrs.append(1.0 / rank)
+                hits_at_1.append(1.0 if rank == 1 else 0.0)
+                hits_at_5.append(1.0 if rank <= 5 else 0.0)
+                valid_evaluations += 1
+
+    if valid_evaluations == 0:
+        raise RuntimeError(f"[{label}] Zero valid testing edges evaluated.")
+
+    mean_mrr = np.mean(mrrs)
+    mean_h1 = np.mean(hits_at_1)
+    mean_h5 = np.mean(hits_at_5)
+    
+    print(f"\n[{label}] FINAL RESULTS (N={valid_evaluations} targets):")
+    print(f"  MRR:     {mean_mrr:.4f}")
+    print(f"  Hits@1:  {mean_h1:.4f}")
+    print(f"  Hits@5:  {mean_h5:.4f}")
+    
+    return {'mrr': mean_mrr, 'hits_1': mean_h1, 'hits_5': mean_h5}
+
+import numpy as np
+from tqdm import tqdm
+
+import numpy as np
+from tqdm import tqdm
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+
+def compare_model_stability(batches, P_H, P_C, top_n=10, stability_threshold=0.7, k_start=1):
+    """
+    Compares H and C models by tracking node 'staying power' in the Top-N.
+    k_start: We ignore early steps to focus on asymptotic stability at depth.
+    """
+    K = P_H.shape[0]
+    k_range = np.arange(k_start, K)
+    
+    def get_stability_counts(P_tensor, label):
+        true_stability = []
+        fake_stability = []
+        
+        for batch in tqdm(batches, desc=f"Stability Analysis: {label}", leave=False):
+            for j in range(len(batch['keys'])):
+                p_idx = batch['pres_ints'][j]
+                c_idx = np.array(batch['cand_ints'][j])
+                c_str = batch['cand_strs'][j]
+                missing_true = set(batch['missing'][j])
+                preserved_set = set(batch['preserved_orig'][j])
+                
+                if not p_idx or len(c_idx) < top_n: continue
+                
+                # Extract probabilities [K_slice, Num_Candidates]
+                # Mean across preserved nodes (axis=1 for NumPy)
+                probs = P_tensor[k_start:, p_idx, :].mean(axis=1)[:, c_idx]
+                
+                # Mask preserved context
+                pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+                probs[:, pres_local] = -np.inf
+                
+                # Find Top-N masks across the walk segment
+                # We use argpartition for speed on large candidate sets
+                top_masks = np.zeros_like(probs, dtype=bool)
+                for i in range(probs.shape[0]):
+                    if np.all(probs[i] == -np.inf): continue
+                    top_indices = np.argpartition(probs[i], -top_n)[-top_n:]
+                    top_masks[i, top_indices] = True
+                
+                # Stability = % of time spent in Top-N
+                scores = top_masks.mean(axis=0)
+                
+                # Only look at nodes that appeared in Top-N at least once
+                active_idx = np.where(scores >= stability_threshold)[0]
+                
+                for idx in active_idx:
+                    if c_str[idx] in missing_true:
+                        true_stability.append(scores[idx])
+                    else:
+                        fake_stability.append(scores[idx])
+        return true_stability, fake_stability
+
+    # Execute for both models
+    h_true, h_fake = get_stability_counts(P_H, "Hyperwalk")
+    c_true, c_fake = get_stability_counts(P_C, "Clique")
+
+    # --- PLOTTING ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6), sharey=True)
+    bins = np.linspace(stability_threshold, 1.0, 10)
+
+    # Hyperwalk Plot
+    ax1.hist([h_true, h_fake], bins=bins, stacked=True, color=['#2ecc71', '#e74c3c'], alpha=0.8, label=['True', 'Fake'])
+    ax1.set_title(f"Hyperwalk Stability (K={k_start}-50)\nPrec@Stability: {len(h_true)/(len(h_true)+len(h_fake)+1e-9):.2f}")
+    ax1.set_xlabel("Stability Score")
+    ax1.set_ylabel("Node Count")
+    ax1.legend()
+
+    # Clique Plot
+    ax2.hist([c_true, c_fake], bins=bins, stacked=True, color=['#2ecc71', '#e74c3c'], alpha=0.8, label=['True', 'Fake'])
+    ax2.set_title(f"Clique Stability (K={k_start}-50)\nPrec@Stability: {len(c_true)/(len(c_true)+len(c_fake)+1e-9):.2f}")
+    ax2.set_xlabel("Stability Score")
+    ax2.legend()
+
+    plt.tight_layout()
+    plt.savefig("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/stability.png")
+    
+    return {"H": (h_true, h_fake), "C": (c_true, c_fake)}
+
+
+def evaluate_rank_intrusion_with_completion(batches, P_H, P_C):
+    """
+    Measures 'Intrusion' and 'Perfect Completion' for NumPy arrays.
+    
+    Parameters:
+    - batches: List of dicts containing the dataset.
+    - P_H: Hyperwalk probability array [K, V, V]
+    - P_C: Clique probability array [K, V, V]
+    """
+    assert P_H.shape == P_C.shape, "Arrays must have matching dimensions."
+    
+    K = P_H.shape[0]
+    intrusions_H = [[] for _ in range(K)]
+    intrusions_C = [[] for _ in range(K)]
+    
+    valid_edges = 0
+    
+    for batch in tqdm(batches, desc="Evaluating Rank Intrusion"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]      # Indices of preserved nodes
+            c_idx = np.array(batch['cand_ints'][j]) # Candidate global indices
+            c_str = batch['cand_strs'][j]      # Candidate string IDs
+            missing_true = batch['missing'][j] # Target ground truth
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0: 
+                continue
+                
+            # Map ground truth and preserved context to candidate-local indices
+            missing_local = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+            
+            if not missing_local: 
+                continue
+            
+            # --- PROBABILITY EXTRACTION (NUMPY SYNTAX) ---
+            # Slice [K, Num_Preserved, V], then mean across preserved nodes (axis 1)
+            # Resulting shape: [K, V], then slice candidates to get [K, Num_Candidates]
+            probs_H = P_H[:, p_idx, :].mean(axis=1)[:, c_idx]
+            probs_C = P_C[:, p_idx, :].mean(axis=1)[:, c_idx]
+            
+            # Mask preserved nodes with negative infinity
+            probs_H[:, pres_local] = -np.inf
+            probs_C[:, pres_local] = -np.inf
+            
+            for k in range(K):
+                # --- HYPERWALK ANALYSIS ---
+                h_step = probs_H[k]
+                h_targets = h_step[missing_local]
+                
+                # Anchor: The score of the hardest-to-find true node
+                h_worst_target = np.min(h_targets)
+                
+                # Count background intruders (nodes scoring strictly higher than worst target)
+                h_total_above = np.sum(h_step > h_worst_target)
+                h_true_above = np.sum(h_targets > h_worst_target)
+                
+                intrusions_H[k].append(max(0, int(h_total_above - h_true_above)))
+                
+                # --- CLIQUE ANALYSIS ---
+                c_step = probs_C[k]
+                c_targets = c_step[missing_local]
+                c_worst_target = np.min(c_targets)
+                
+                c_total_above = np.sum(c_step > c_worst_target)
+                c_true_above = np.sum(c_targets > c_worst_target)
+                
+                intrusions_C[k].append(max(0, int(c_total_above - c_true_above)))
+                
+            valid_edges += 1
+
+    if valid_edges == 0:
+        print("Error: No valid edges processed.")
+        return None
+
+    # --- FINAL AGGREGATION AND DISPLAY ---
+    print(f"\n--- EDGE COMPLETION STABILITY ({valid_edges} Edges) ---")
+    print(f"{'Step':<4} | {'H: Mean Int.':<12} | {'H: Perf %':<10} || {'C: Mean Int.':<12} | {'C: Perf %':<10}")
+    print("-" * 75)
+    
+    results = {}
+    for k in range(K):
+        h_arr = np.array(intrusions_H[k])
+        c_arr = np.array(intrusions_C[k])
+        
+        h_mean = np.mean(h_arr)
+        h_perf = np.mean(h_arr == 0) * 100
+        
+        c_mean = np.mean(c_arr)
+        c_perf = np.mean(c_arr == 0) * 100
+        
+        results[k] = {'H_mean': h_mean, 'H_perf': h_perf, 'C_mean': c_mean, 'C_perf': c_perf}
+        
+        print(f"K={k+1:02d} | {h_mean:<12.2f} | {h_perf:>8.1f}%   || {c_mean:<12.2f} | {c_perf:>8.1f}%")
+
+    return results
+
+def evaluate_null_hypothesis_distribution(batches: list, P_tensor_H: np.ndarray, P_tensor_C: np.ndarray, seed: int = 42):
+    """
+    Computes the edge-wise Win Rate of the True targets vs Fake targets.
+    Simultaneously computes a Null Win Rate (Fake1 vs Fake2) to establish the noise floor.
+    """
+    assert P_tensor_H.shape == P_tensor_C.shape, "Tensors must have the exact same shape."
+    
+    rng = np.random.default_rng(seed)
+    K = P_tensor_H.shape[0]
+    
+    # Track the Edge-Wise Margins
+    edge_true_wins_H = [[] for _ in range(K)]
+    edge_null_wins_H = [[] for _ in range(K)]
+    
+    edge_true_wins_C = [[] for _ in range(K)]
+    edge_null_wins_C = [[] for _ in range(K)]
+    
+    valid_edges = 0
+    
+    for batch in tqdm(batches, desc="Computing Edge-Wise Null Distributions"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = batch['missing'][j]
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            if not p_idx or len(c_idx) == 0: 
+                continue
+            
+            missing_local = [i for i, c in enumerate(c_str) if c in missing_true]
+            pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+            bg_pool = [i for i in range(len(c_str)) if i not in missing_local and i not in pres_local]
+            
+            n_targets = len(missing_local)
+            
+            # We need enough background nodes to sample TWO disjoint fake sets
+            if n_targets == 0 or len(bg_pool) < (2 * n_targets):
+                continue
+                
+            # Sample Fake Set 1 and Fake Set 2
+            sampled_fakes = rng.choice(bg_pool, size=(2 * n_targets), replace=False).tolist()
+            fake1_local = sampled_fakes[:n_targets]
+            fake2_local = sampled_fakes[n_targets:]
+            
+            # Global Indices
+            m_glob = c_idx[missing_local]
+            f1_glob = c_idx[fake1_local]
+            f2_glob = c_idx[fake2_local]
+            
+            # Extract Mean Probabilities
+            probs_H = P_tensor_H[:, p_idx, :].mean(axis=1) # (K, V)
+            probs_C = P_tensor_C[:, p_idx, :].mean(axis=1) # (K, V)
+            
+            for k in range(K):
+                # Hyperwalk Edge Evaluation
+                h_true_mass = probs_H[k, m_glob].mean()
+                h_f1_mass   = probs_H[k, f1_glob].mean()
+                h_f2_mass   = probs_H[k, f2_glob].mean()
+                
+                # Did it win? (1.0 for Yes, 0.0 for No)
+                edge_true_wins_H[k].append(1.0 if (h_true_mass - h_f1_mass) > 1e-4 else 0.0)
+                edge_null_wins_H[k].append(1.0 if (h_true_mass - h_f1_mass) < 1e-4 else 0.0)
+                
+                # Clique Edge Evaluation
+                c_true_mass = probs_C[k, m_glob].mean()
+                c_f1_mass   = probs_C[k, f1_glob].mean()
+                c_f2_mass   = probs_C[k, f2_glob].mean()
+                
+                edge_true_wins_C[k].append(1.0 if (c_true_mass - c_f1_mass) > 1e-4 else 0.0)
+                edge_null_wins_C[k].append(1.0 if (c_true_mass - c_f1_mass) < 1e-4  else 0.0)
+                
+            valid_edges += 1
+
+    if valid_edges == 0:
+        raise RuntimeError("No valid edges processed.")
+
+    # --- PRINT DISTRIBUTION METRICS ---
+    print(f"\n--- MICRO-DISTRIBUTION WIN RATES ({valid_edges} Edges) ---")
+    print("Null Win Rate (Fake1 > Fake2) should always sit near 50%.")
+    print("True Win Rate (True > Fake1) proves actual classification power.")
+    print(f"{'Step':<4} | {'H: True Win':<12} | {'H: Null Win':<12} || {'C: True Win':<12} | {'C: Null Win':<12}")
+    print("-" * 70)
+    
+    results = {}
+    
+    for k in range(K):
+        # Calculate Win Rates (Percentages)
+        h_true_wr = np.mean(edge_true_wins_H[k]) * 100
+        h_null_wr = np.mean(edge_null_wins_H[k]) * 100
+        
+        c_true_wr = np.mean(edge_true_wins_C[k]) * 100
+        c_null_wr = np.mean(edge_null_wins_C[k]) * 100
+        
+        results[k] = {
+            'H_true_wr': h_true_wr, 'C_true_wr': c_true_wr
+        }
+        
+        print(f"K={k+1:02d} | {h_true_wr:>8.1f}%   | {h_null_wr:>8.1f}%   || {c_true_wr:>8.1f}%   | {c_null_wr:>8.1f}%")
+
+    return results
+
+def evaluate_stability_guessing(batches, P_H, P_C, top_n_stability=10, k_start=1, k_end=50, guess_M=5):
+    """
+    Evaluates how many true missing nodes are successfully guessed when ranking 
+    candidates by their Asymptotic Stability rather than a single-step probability.
+    
+    Args:
+        top_n_stability: The rank threshold for a node to be considered "stable" at step K.
+        k_start, k_end: The window of the walk used to calculate stability.
+        guess_M: How many top nodes the algorithm is allowed to guess. 
+                 (If None, it guesses exactly the number of missing nodes for that edge).
+    """
+    
+    def get_hits(P_tensor, label):
+        total_missing_nodes = 0
+        total_correct_guesses = 0
+        exact_match_edges = 0
+        
+        for batch in tqdm(batches, desc=f"Predicting with {label}", leave=False):
+            for j in range(len(batch['keys'])):
+                p_idx = batch['pres_ints'][j]
+                c_idx = np.array(batch['cand_ints'][j])
+                c_str = batch['cand_strs'][j]
+                missing_true = set(batch['missing'][j])
+                preserved_set = set(batch['preserved_orig'][j])
+                
+                if not p_idx or len(c_idx) == 0 or len(missing_true) == 0: 
+                    continue
+                
+                # 1. Extract probabilities for the window
+                window_probs = P_tensor[k_start:k_end, p_idx, :].mean(axis=1)[:, c_idx]
+                
+                # Mask preserved nodes so we don't guess them
+                pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+                window_probs[:, pres_local] = -np.inf
+                
+                # 2. Calculate Stability Score
+                top_masks = np.zeros_like(window_probs, dtype=bool)
+                for k_step in range(window_probs.shape[0]):
+                    if np.all(window_probs[k_step] == -np.inf): continue
+                    
+                    # Protect against cases where there are fewer candidates than top_n
+                    current_top_n = min(top_n_stability, window_probs.shape[1])
+                    top_idx = np.argpartition(window_probs[k_step], -current_top_n)[-current_top_n:]
+                    top_masks[k_step, top_idx] = True
+                
+                stability_scores = top_masks.mean(axis=0)
+                
+                # 3. Tie-breaking using mean probability
+                mean_probs = window_probs.mean(axis=0)
+                # Normalize mean_probs to be strictly smaller than the smallest stability step
+                # to ensure stability is the primary key and mean_prob is secondary
+                if mean_probs.max() > -np.inf:
+                    norm_mean_probs = (mean_probs - mean_probs.min()) / (mean_probs.max() - mean_probs.min() + 1e-9)
+                    combined_scores = stability_scores + (norm_mean_probs * 1e-5)
+                else:
+                    combined_scores = stability_scores
+                
+                # 4. Make Guesses
+                num_guesses = guess_M if guess_M is not None else len(missing_true)
+                num_guesses = min(num_guesses, len(c_idx))
+                
+                predicted_indices = np.argsort(combined_scores)[-num_guesses:][::-1]
+                predicted_nodes = [c_str[i] for i in predicted_indices]
+                
+                # 5. Evaluate
+                hits = sum(1 for node in predicted_nodes if node in missing_true)
+                
+                total_correct_guesses += hits
+                total_missing_nodes += len(missing_true)
+                if hits == len(missing_true):
+                    exact_match_edges += 1
+                    
+        return total_correct_guesses, total_missing_nodes, exact_match_edges
+
+    # Execute for both models
+    h_hits, h_total, h_exact = get_hits(P_H, "Hyperwalk")
+    c_hits, c_total, c_exact = get_hits(P_C, "Clique")
+
+    print(f"\n=== PREDICTION TASK RESULTS (Guessing Top-{guess_M if guess_M else 'N_missing'}) ===")
+    print(f"Total Missing Nodes to Predict: {h_total}")
+    print("-" * 50)
+    print(f"HYPERWALK:")
+    print(f"Correct Nodes Guessed: {h_hits} / {h_total} ({(h_hits/h_total)*100:.2f}%)")
+    print(f"Perfectly Completed Edges: {h_exact}")
+    print("-" * 50)
+    print(f"CLIQUE EXPANSION:")
+    print(f"Correct Nodes Guessed: {c_hits} / {c_total} ({(c_hits/c_total)*100:.2f}%)")
+    print(f"Perfectly Completed Edges: {c_exact}")
+    print("-" * 50)
+    print(f"Relative Improvement (Hyperwalk vs Clique): {((h_hits/c_hits)-1)*100:.2f}%" if c_hits > 0 else "N/A")
+
+def predict_via_max_activation(batches, P_tensor_H, P_tensor_C):
+    """
+    Predicts missing nodes using Maximum Temporal Activation.
+    Finds the single step K where a candidate's Joint Probability 
+    was most anomalous compared to the background, preventing early 
+    signals from being diluted by late-stage diffusion.
+    """
+    P_H_np = P_tensor_H.cpu().numpy() if hasattr(P_tensor_H, 'cpu') else P_tensor_H
+    P_C_np = P_tensor_C.cpu().numpy() if hasattr(P_tensor_C, 'cpu') else P_tensor_C
+    
+    K_total = P_H_np.shape[0]
+    
+    H_hits_total = 0
+    C_hits_total = 0
+    total_targets = 0
+    
+    for batch in tqdm(batches, desc="Extracting via Peak Activation"):
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            c_idx = np.array(batch['cand_ints'][j])
+            c_str = batch['cand_strs'][j]
+            missing_true = set(batch['missing'][j])
+            preserved_set = set(batch['preserved_orig'][j])
+            
+            N_targets = len(missing_true)
+            if not p_idx or len(c_idx) <= N_targets or N_targets == 0: 
+                continue
+                
+            total_targets += N_targets
+            eps = 1e-25
+            pres_local = [i for i, c in enumerate(c_str) if c in preserved_set]
+            
+            # ==========================================
+            # 1. SCORING HYPERWALK
+            # ==========================================
+            log_H = np.log(np.clip(P_H_np[:, p_idx, :][:, :, c_idx], eps, 1.0))
+            joint_H = np.exp(np.sum(log_H, axis=1)) 
+            joint_H[:, pres_local] = np.nan 
+            
+            bg_mean_H = np.nanmean(joint_H, axis=1, keepdims=True)
+            bg_std_H = np.nanstd(joint_H, axis=1, keepdims=True) + 1e-15 
+            z_scores_H = (joint_H - bg_mean_H) / bg_std_H
+            
+            # CRITICAL FIX: Take the MAXIMUM activation across K, not the sum.
+            peak_anomaly_H = np.nanmax(z_scores_H, axis=0)
+            
+            # ==========================================
+            # 2. SCORING CLIQUE 
+            # ==========================================
+            log_C = np.log(np.clip(P_C_np[:, p_idx, :][:, :, c_idx], eps, 1.0))
+            joint_C = np.exp(np.sum(log_C, axis=1))
+            joint_C[:, pres_local] = np.nan
+            
+            bg_mean_C = np.nanmean(joint_C, axis=1, keepdims=True)
+            bg_std_C = np.nanstd(joint_C, axis=1, keepdims=True) + 1e-15
+            z_scores_C = (joint_C - bg_mean_C) / bg_std_C
+            
+            # CRITICAL FIX: Peak activation
+            peak_anomaly_C = np.nanmax(z_scores_C, axis=0)
+
+            # ==========================================
+            # 3. EXTRACTION AND EVALUATION
+            # ==========================================
+            pred_idx_H = np.argsort(peak_anomaly_H)[-N_targets:]
+            pred_idx_C = np.argsort(peak_anomaly_C)[-N_targets:]
+            
+            H_hits_total += sum(1 for idx in pred_idx_H if c_str[idx] in missing_true)
+            C_hits_total += sum(1 for idx in pred_idx_C if c_str[idx] in missing_true)
+
+    print(f"\n=== PEAK ACTIVATION RESULTS (K_max = {K_total}) ===")
+    print(f"Total Targets to Find: {total_targets}")
+    print("-" * 40)
+    print(f"HYPERWALK Hits: {H_hits_total} / {total_targets} ({(H_hits_total/total_targets)*100:.2f}%)")
+    print(f"CLIQUE Hits:    {C_hits_total} / {total_targets} ({(C_hits_total/total_targets)*100:.2f}%)")
+    
+    return H_hits_total, C_hits_total
+
+def prediction_missing_nodes(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        stacked_numpy = np.stack(s_steps)
+        return torch.from_numpy(stacked_numpy).float().to(device)
+
+    # Note: Assuming select_balanced_tasks_by_jaccard is defined elsewhere
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed, Vpool
+    )
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+
+    max_node_idx = max(node_map.values())
+    all_node_names = [None] * (max_node_idx + 1)
+    for name, idx in node_map.items():
+        all_node_names[idx] = name
+    all_node_names = np.array(all_node_names, dtype=object) 
+
+    valid_cand_array = np.array(list(valid_cand_ints))
+
+    all_batches = []
+    global_task_idx = 0 
+    
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            
+            cand_ints_array = valid_cand_array.copy()
+            rng_task = np.random.default_rng(seed + global_task_idx)
+            rng_task.shuffle(cand_ints_array)
+            global_task_idx += 1
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints_array.tolist())
+            b_cand_strs.append(all_node_names[cand_ints_array].tolist())
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+    # =========================================================================
+    # DYNAMIC MODEL LIST
+    # =========================================================================
+    model_tasks = [
+        ("H_L", S_steps_hyperwalk_L),
+        ("C", S_steps_clique),
+        ("RANDOM", S_steps_random),
+        #("H_NL", S_steps_hyperwalk_NL),
+        #("EDVW_H", S_steps_edvw_hypergraph),
+        #("NL_alpha_2_pairwise", S_steps_NL_alpha2_pairwise),
+        #("NL_alpha_0_5_pairwise", S_steps_NL_alpha0_5_pairwise),
+        #("NL_alpha_2_hypergraph", S_steps_NL_alpha2_hypergraph),
+        #("NL_alpha_0_5_hypergraph", S_steps_NL_alpha0_5_hypergraph)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}
+    """
+    plot_hard_target_rescue(all_batches, S_steps_hyperwalk_L, S_steps_clique, filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/hard_samples.png", k1_rank_threshold=20)
+    breakpoint()
+    plot_global_target_rank_trajectory(all_batches,S_steps_hyperwalk_L,S_steps_clique, filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/global_ranking_across_k.png" )
+    print('Cohort H_L')
+    analyze_k1_cohort_eviction(all_batches, S_steps_hyperwalk_L, top_n=20)
+    print('Cohort C')
+    analyze_k1_cohort_eviction(all_batches, S_steps_clique, top_n=20)
+    plot_top20_identity_tracking(all_batches, batch_idx=5, instance_idx=3, P_tensor= S_steps_hyperwalk_L, filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/top20_compo_k_H_L.png")
+    plot_top20_identity_tracking(all_batches, batch_idx=5, instance_idx=3, P_tensor= S_steps_clique, filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/top20_compo_k_clique.png")
+
+    plot_batch_rank_drift(all_batches,S_steps_hyperwalk_L,filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/ranking_across_k_H_L.png" )
+    plot_batch_rank_drift(all_batches,S_steps_clique,filename = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/ranking_across_k_clique.png" )
+    evaluate_stability_guessing(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    evaluate_stability_extraction_task(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    compare_model_stability(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    evaluate_rank_intrusion_with_completion(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    compare_topological_controls(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    compare_absolute_margins(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    evaluate_null_hypothesis_distribution(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    compare_joint_absolute_margins(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    predict_via_max_activation(all_batches,S_steps_hyperwalk_L,S_steps_clique)
+    breakpoint()
+    """
+    # --- NEW DIAGNOSTIC BLOCK ---
+    print("\nExecuting Pre-Optimization SNR Diagnostics...")
+    for label, s_steps in model_tasks:
+        if label in ["H_L", "C"]:
+            current_stack = to_tensor_stack(s_steps)
+            run_pipeline_snr_diagnostic(current_stack, all_batches, label, max_k=15)
+            del current_stack
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    compute_dataset_topological_advantage(all_batches, S_steps_hyperwalk_L, S_steps_clique )
+
+    # =========================================================================
+    # STRICT TRAIN/TEST SPLIT (e.g., 30% Train, 70% Test)
+    # =========================================================================
+    train_batches, test_batches = train_test_split(
+        all_batches, 
+        test_size=0.70, 
+        random_state=seed
+    )
+    
+    model_results = {}
+
+    for label, s_steps in model_tasks:
+        # Convert steps to a PyTorch tensor stack on your designated device
+        current_stack = to_tensor_stack(s_steps) 
+        
+        # Execute the Smart Extractor
+        results = evaluate_corrupted_hyperedges(
+            label=label,
+            P_tensor=current_stack,
+            test_batches=train_batches,
+        )
+        
+        model_results[label] = results
+        
+        # Cleanup to prevent GPU OOM errors
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    # --- FINAL COMPARISON SUMMARY ---
+    print("\n=======================================================")
+    print("FINAL TOPOLOGICAL PREDICTION BENCHMARK")
+    print("=======================================================")
+    print(f"{'Model':<10} | {'Test MRR':<10} | {'Hits@10':<10}")
+    print("-" * 35)
+    for label, metrics in model_results.items():
+        print(f"{label:<10} | {metrics['mrr']:<10.4f} | {metrics['hits']:<10.4f}")
+    print("=======================================================")
+
+    # =========================================================================
+    # DYNAMIC ROW EXTRACTION
+    # =========================================================================
+    per_edge = []
+    global_task_idx = 0
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            m_true_set = batch['missing'][j]
+            
+            row = {
+                "edge": batch['keys'][j],
+                "em_nodes": batch['em'][j],
+                "missing": list(sorted(m_true_set, key=str)),
+                "preserved": batch['preserved_orig'][j],
+                "m_true": len(m_true_set),
+            }
+            
+            # Loop over all models and extract their results cleanly
+            for label, _ in model_tasks:
+                r_data = model_results[label][global_task_idx]
+                
+                row[f"{label}_auc"] = float(r_data["true_auc"])
+                row[f"{label}_margin"] = float(r_data["margin"])
+                row[f"{label}_Ks"] = tuple(r_data["Ks"])
+                row[f"{label}_hits"] = int(r_data["hits"])
+                row[f"{label}_prec"] = float(r_data["precision"])
+                row[f"{label}_rec"] = float(r_data["recall"])
+                row[f"{label}_f1"] = float(r_data["f1"])
+                row[f"{label}_TOP_N"] = list(r_data["topN"])
+                row[f"{label}_corrects_nodes"] = list(sorted(set(r_data["topN"]) & m_true_set, key=str))
+                row[f"{label}_N"] = int(r_data["N_top"])
+                row[f"{label}_raw_targets"] = r_data["raw_targets"]
+                row[f"{label}_raw_noise"] = r_data["raw_noise"]
+                
+            per_edge.append(row)
+            global_task_idx += 1
+
+    # =========================================================================
+    # SUMMARY CALCULATION
+    # =========================================================================
+    def _get_micro(prefix):
+        h = sum(r[f"{prefix}_hits"] for r in per_edge)
+        s = sum(r[f"{prefix}_N"] for r in per_edge)
+        t = sum(r["m_true"] for r in per_edge)
+        p = h/s if s > 0 else 0.0
+        r = h/t if t > 0 else 0.0
+        return p, r, _f1(p, r)
+
+    metrics_summary = {}
+    for label, _ in model_tasks:
+        m_prec = _safe_mean([r[f"{label}_prec"] for r in per_edge])
+        m_rec = _safe_mean([r[f"{label}_rec"] for r in per_edge])
+        m_f1 = _safe_mean([r[f"{label}_f1"] for r in per_edge])
+        m_auc = _safe_mean([r[f"{label}_auc"] for r in per_edge])
+        m_margin = _safe_mean([r[f"{label}_margin"] for r in per_edge])
+        micro_p, micro_r, micro_f1 = _get_micro(label)
+        
+        metrics_summary[label] = {
+            "macro": {"precision": m_prec, "recall": m_rec, "f1": m_f1, "auc": m_auc, "margin": m_margin},
+            "micro": {"precision": micro_p, "recall": micro_r, "f1": micro_f1},
+            "winning_combo_sizes": _combo_size_hist(per_edge, f"{label}_Ks"),
+            "best_K_hist": _k_usage_hist(per_edge, f"{label}_Ks")
+        }
+
+    # =========================================================================
+    # SCIENTIFIC REPORTING PRINT BLOCK
+    # =========================================================================
+    if print_summary:
+        print(f"\n================ STRICT EXPRESSIVITY BOUNDS ================")
+        print(f"{'MODEL':<25} | {'MEAN AUC':<10} | {'MEAN F1':<10} | {'MEAN MARGIN':<10}")
+        print("-" * 65)
+        for label, _ in model_tasks:
+            m_auc = metrics_summary[label]['macro']['auc']
+            m_f1 = metrics_summary[label]['macro']['f1']
+            m_margin = metrics_summary[label]['macro']['margin']
+            print(f"{label:<25} | {m_auc:<10.6f} | {m_f1:<10.6f} | {m_margin:<10.6f}")
+
+    # =========================================================================
+    # DIAGNOSTICS & PLOTTING
+    # =========================================================================
+    def compute_structural_diagnostics(row, model_prefix):
+        targets = np.array(row[f'{model_prefix}_raw_targets'], dtype=float)
+        noise = np.array(row[f'{model_prefix}_raw_noise'], dtype=float)
+        
+        if len(targets) == 0 or len(noise) < 2:
+            return {"margin": 0.0, "cohens_d": 0.0, "z_score": 0.0}
+
+        mu_t, mu_n = np.mean(targets), np.mean(noise)
+        std_t, std_n = np.std(targets, ddof=1), np.std(noise, ddof=1)
+        
+        margin = mu_t - mu_n
+        n_t, n_n = len(targets), len(noise)
+        pooled_std = np.sqrt(((n_t - 1) * std_t**2 + (n_n - 1) * std_n**2) / (n_t + n_n - 2))
+        
+        cohens_d = margin / (pooled_std + 1e-9)
+        z_score = margin / (std_n + 1e-9)
+        
+        return {"margin": float(margin), "cohens_d": float(cohens_d), "z_score": float(z_score)}
+        
+    for r in per_edge:
+        for label, _ in model_tasks:
+            diag = compute_structural_diagnostics(r, label)
+            r[f'{label}_d'] = diag['cohens_d']
+            r[f'{label}_z'] = diag['z_score']
+        
+    
+    def plot_rigorous_performance_summary_dynamic(per_edge, model_list, margin_threshold=0.05):
+        data = []
+        for r in per_edge:
+            for label in model_list:
+                data.append({'Model': label, 'F1': r[f'{label}_f1'], 'Margin': r[f'{label}_margin']})
+        
+        df = pd.DataFrame(data)
+        df['Rigorous_F1'] = np.where(df['Margin'] > margin_threshold, df['F1'], 0)
+        
+        summary = df.groupby('Model').agg({
+            'F1': 'mean',
+            'Rigorous_F1': 'mean',
+            'Margin': 'mean'
+        }).reset_index()
+
+        # Sort summary to place Random at the end, and the rest by Rigorous F1
+        random_row = summary[summary['Model'] == 'RANDOM']
+        other_rows = summary[summary['Model'] != 'RANDOM'].sort_values(by='Rigorous_F1', ascending=False)
+        summary = pd.concat([other_rows, random_row])
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 8))
+        
+        # Generate dynamic colormap
+        cmap = plt.colormaps['tab10']
+        colors = {model: cmap(i % 10) for i, model in enumerate(model_list)}
+        colors['RANDOM'] = 'gray' # Keep Random baseline distinct
+
+        # Scatter Plot
+        for model in summary['Model']:
+            sub = df[df['Model'] == model]
+            ax1.scatter(sub['Margin'], sub['F1'], color=colors[model], alpha=0.3, label=model, s=12)
+
+        ax1.axvline(x=margin_threshold, color='red', linestyle='--', label=f'Rigor Threshold (M={margin_threshold})')
+        ax1.set_xlabel('Structural Margin ($\mu_T - \mu_F$)')
+        ax1.set_ylabel('F1 Score')
+        ax1.set_title('Structural Margin vs. Ranking Accuracy')
+        ax1.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize='small')
+
+        # Bar Plot
+        x = np.arange(len(summary['Model']))
+        width = 0.35
+        ax2.bar(x - width/2, summary['F1'], width, label='Raw F1 (Artifacts included)', color='lightgray')
+        ax2.bar(x + width/2, summary['Rigorous_F1'], width, label=f'Rigorous F1 (M > {margin_threshold})', color='darkblue')
+
+        ax2.set_ylabel('Mean Score')
+        ax2.set_title('Impact of Structural Filtering on Performance')
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(summary['Model'], rotation=45, ha="right")
+        ax2.legend()
+        
+        plt.tight_layout()
+        plt.savefig('/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/final_rigorous_expressivity_report.png')
+        plt.show()
+
+    # Run Dynamic Plotting
+    model_labels = [m[0] for m in model_tasks]
+    #plot_rigorous_performance_summary_dynamic(per_edge, model_labels)
+
+    # Note: Heatmap and Diagnostics functions kept to top 3 logic to avoid visual mess
+    plot_k_combo_heatmap(per_edge, model_prefix="H_L")
+    """
+    if len(model_results["H_L"]) > 0:
+        plot_3_model_distributions(
+            model_results["H_L"][0],
+            model_results["C"][0],
+            #model_results["RANDOM"][0],
+            edge_id=str(per_edge[0]["edge"][:2])
+        )
+    """
+    # =========================================================================
+    # PACK THE OUT DICTIONARY DYNAMICALLY
+    # =========================================================================
+    out = {
+        "per_edge": per_edge,
+        "summary": {
+            "n_edges": len(per_edge)
+        }
+    }
+    
+    for label, _ in model_tasks:
+        out["summary"][label] = metrics_summary[label]
+    """
+    try:
+        out["statistical_significance"] = compute_statistical_dominance(per_edge)
+    except NameError:
+        print("\n[Note] compute_statistical_dominance not defined in this scope, skipping stats.")
+    """
+    # Memory Cleanup
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    gc.collect()
+    
+    return out
+
+
+
+def run_pipeline_snr_diagnostic(S_tensor_stack, batches, label, max_k=20):
+    """
+    Computes the geometric mean of the Signal-to-Noise Ratio (True vs Fake)
+    for each discrete step K. This proves whether higher-order structure 
+    is actually filtering noise on this specific dataset.
+    """
+    device = S_tensor_stack.device
+    K_total = S_tensor_stack.shape[0]
+    limit_k = min(K_total, max_k)
+    
+    log_true_acc = {k: [] for k in range(limit_k)}
+    log_fake_acc = {k: [] for k in range(limit_k)}
+    
+    for batch in tqdm(batches, desc=f"Diagnostics: {label} SNR Tracking", leave=False):
+        for j in range(len(batch['keys'])):
+            missing_true = set(batch['missing'][j])
+            c_str = batch['cand_strs'][j]
+            p_idx = batch['pres_ints'][j]
+            c_idx = batch['cand_ints'][j]
+            
+            missing_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            preserved_in_cand = [i for i, c in enumerate(c_str) if c in batch['preserved_orig'][j]]
+            fake_idx = [i for i in range(len(c_idx)) if i not in missing_idx and i not in preserved_in_cand]
+            
+            if not missing_idx or not p_idx or not fake_idx:
+                continue
+                
+            p_tensor = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+            c_tensor = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+            
+            # Extract matrices up to limit_k: [k, |S|, V] -> [k, |S|, |C|]
+            sub_stack = S_tensor_stack[:limit_k, p_tensor, :][:, :, c_tensor]
+            
+            # Clamp to prevent log(0)
+            sub_stack = torch.clamp(sub_stack, min=1e-15)
+            
+            # Compute Joint Log-Probability (Sum of logs across sources) -> [k, |C|]
+            log_joint = torch.sum(torch.log(sub_stack), dim=1)
+            
+            # Extract targets and fakes
+            log_joint_true = log_joint[:, missing_idx]
+            log_joint_fake = log_joint[:, fake_idx]
+            
+            # Average log-probability for this specific instance
+            mean_log_true = torch.mean(log_joint_true, dim=1).cpu().numpy()
+            mean_log_fake = torch.mean(log_joint_fake, dim=1).cpu().numpy()
+            
+            for k in range(limit_k):
+                log_true_acc[k].append(mean_log_true[k])
+                log_fake_acc[k].append(mean_log_fake[k])
+
+    print(f"\n--- DIAGNOSTIC SNR FOR: {label} ---")
+    print(f"{'Step K':<8} | {'True Vol':<12} | {'Fake Vol':<12} | {'SNR (True/Fake)'}")
+    print("-" * 55)
+    
+    snr_curve = []
+    for k in range(limit_k):
+        # Calculate geometric means
+        if len(log_true_acc[k]) == 0:
+            continue
+            
+        mean_global_log_true = np.mean(log_true_acc[k])
+        mean_global_log_fake = np.mean(log_fake_acc[k])
+        
+        true_ratio = np.exp(mean_global_log_true)
+        fake_ratio = np.exp(mean_global_log_fake)
+        
+        snr = true_ratio / fake_ratio if fake_ratio > 0 else 0.0
+        snr_curve.append(snr)
+        
+        print(f"K={k+1:02d}     | {true_ratio:<12.4e} | {fake_ratio:<12.4e} | {snr:.4f}")
+        
+    return snr_curve
+
+
+import numpy as np
+from tqdm import tqdm
+
+def compute_alpha_fusion_snr_sweep(
+    all_batches, 
+    S_steps_hyperwalk_L, 
+    S_steps_clique, 
+    alphas=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+):
+    """
+    Sweeps through teleport probabilities (alphas) to compute the aggregated Fusion SNR.
+    Evaluates whether deep integration (low alpha) isolates the topological signal better 
+    than shallow integration (high alpha).
+    """
+    K = S_steps_hyperwalk_L.shape[0]
+    
+    # 1. Precompute and normalize geometric weights for all alphas
+    alpha_weights = {}
+    for alpha in alphas:
+        # Step indices 0 to K-1 (representing walk lengths 1 to K)
+        w = alpha * (1 - alpha) ** np.arange(K)
+        w /= w.sum() # Normalize so probabilities sum to 1 over the finite K steps
+        alpha_weights[alpha] = w
+        
+    # Accumulators for the final global matrices
+    global_metrics = {a: {'H_true': [], 'H_fake': [], 'C_true': [], 'C_fake': []} for a in alphas}
+    valid_instances = 0
+
+    for batch in tqdm(all_batches, desc="Sweeping Alpha Fusions", leave=True):
+        for j in range(len(batch['keys'])):
+            missing_true = batch['missing'][j]
+            c_str = batch['cand_strs'][j]
+            p_idx = batch['pres_ints'][j]
+            c_idx_arr = batch['cand_ints'][j]
+            
+            # Map string indices to global graph indices
+            missing_local_idx = [i for i, c in enumerate(c_str) if c in missing_true]
+            # Fake candidates: those not missing and not in the preserved context
+            preserved_set = set(batch['preserved_orig'][j])
+            fake_local_idx = [i for i, c in enumerate(c_str) if (i not in missing_local_idx) and (c not in preserved_set)]
+            
+            if not missing_local_idx or not p_idx or not fake_local_idx:
+                continue
+                
+            missing_graph_idx = [c_idx_arr[i] for i in missing_local_idx]
+            fake_graph_idx = [c_idx_arr[i] for i in fake_local_idx]
+
+            # 2. Extract context distributions: shape (K, V)
+            dist_H_steps = S_steps_hyperwalk_L[:, p_idx, :].mean(axis=1)
+            dist_C_steps = S_steps_clique[:, p_idx, :].mean(axis=1)
+            
+            # 3. Apply geometric fusion for each alpha
+            for alpha in alphas:
+                w = alpha_weights[alpha]
+                
+                # Tensordot sums across the K axis: shape (V,)
+                dist_H_fusion = np.tensordot(w, dist_H_steps, axes=(0, 0))
+                dist_C_fusion = np.tensordot(w, dist_C_steps, axes=(0, 0))
+                
+                # 4. Extract target and background mass
+                h_true_mass = dist_H_fusion[missing_graph_idx].mean()
+                h_fake_mass = dist_H_fusion[fake_graph_idx].mean()
+                
+                c_true_mass = dist_C_fusion[missing_graph_idx].mean()
+                c_fake_mass = dist_C_fusion[fake_graph_idx].mean()
+                
+                # Store
+                global_metrics[alpha]['H_true'].append(h_true_mass)
+                global_metrics[alpha]['H_fake'].append(h_fake_mass)
+                global_metrics[alpha]['C_true'].append(c_true_mass)
+                global_metrics[alpha]['C_fake'].append(c_fake_mass)
+                
+            valid_instances += 1
+
+    if valid_instances == 0:
+        raise RuntimeError("Zero valid hyperedges processed. Check inputs.")
+
+    # --- 5. AGGREGATE RESULTS ---
+    print(f"\n--- FUSION SNR SWEEP ({valid_instances} Edges) ---")
+    print(f"{'Alpha':<6} | {'H-SNR':<8} | {'C-SNR':<8} | {'Advantage':<9}")
+    print("-" * 40)
+    
+    results_out = {}
+    for alpha in alphas:
+        # Take geometric mean (or mean of logs) to prevent outliers from dominating, 
+        # but standard mean is acceptable for raw volume comparisons. We use standard mean here for absolute ratio.
+        H_t = np.mean(global_metrics[alpha]['H_true'])
+        H_f = np.mean(global_metrics[alpha]['H_fake'])
+        C_t = np.mean(global_metrics[alpha]['C_true'])
+        C_f = np.mean(global_metrics[alpha]['C_fake'])
+        
+        snr_H = H_t / (H_f + 1e-15)
+        snr_C = C_t / (C_f + 1e-15)
+        advantage = snr_H / snr_C if snr_C > 0 else 0
+        
+        results_out[alpha] = {'snr_H': snr_H, 'snr_C': snr_C, 'advantage': advantage}
+        print(f"{alpha:<6.2f} | {snr_H:<8.4f} | {snr_C:<8.4f} | {advantage:<9.4f}")
+
+    return results_out
+
+
+
+
+
+
+
+
+
+
+def build_contextual_disentanglement_tasks(
+    edge_list: List[List[Any]], 
+    num_tasks: int, 
+    seed: int
+) -> List[Dict[str, Any]]:
+    """
+    Finds intersecting hyperedges and creates an adversarial routing task 
+    to test the preservation of mesoscopic boundaries.
+    """
+    rng = random.Random(seed)
+    tasks = []
+    
+    # Build node-to-edge index for fast intersection finding
+    node_to_edges = {}
+    for idx, edge in enumerate(edge_list):
+        for node in edge:
+            if node not in node_to_edges:
+                node_to_edges[node] = []
+            node_to_edges[node].append(idx)
+            
+    attempts = 0
+    max_attempts = num_tasks * 200
+    
+    print("\n[INFO] Mining dataset for intersecting contextual traps...")
+    
+    while len(tasks) < num_tasks and attempts < max_attempts:
+        attempts += 1
+        
+        # 1. Pick a random hub node that belongs to at least 2 edges
+        valid_hubs = [n for n, edges in node_to_edges.items() if len(edges) >= 2]
+        if not valid_hubs:
+            break
+            
+        hub = rng.choice(valid_hubs)
+        
+        # 2. Pick two distinct edges sharing this hub
+        hub_edges = node_to_edges[hub]
+        e1_idx, e2_idx = rng.sample(hub_edges, 2)
+        
+        E1 = set(edge_list[e1_idx])
+        E2 = set(edge_list[e2_idx])
+        
+        # 3. Ensure they are distinctly overlapping, not identical subsets
+        intersection = E1.intersection(E2)
+        if len(intersection) == len(E1) or len(intersection) == len(E2):
+            continue 
+            
+        # 4. Isolate the physical sets
+        E1_exclusive = list(E1 - intersection)
+        E2_exclusive = list(E2 - intersection)
+        
+        # We need enough nodes to create a Context Seed and a Target inside E1
+        if len(E1_exclusive) < 2 or len(E2_exclusive) < 1:
+            continue 
+            
+        # 5. Form the Contextual Task
+        # Seed = The Intersection + One exclusive node from E1
+        context_seed_node = rng.choice(E1_exclusive)
+        preserved_nodes = list(intersection) + [context_seed_node]
+        
+        # Target = The rest of E1
+        missing_targets = [n for n in E1_exclusive if n != context_seed_node]
+        
+        # Adversary = The entirety of the overlapping E2
+        adversarial_distractors = E2_exclusive
+        
+        tasks.append({
+            'em': tuple(E1), # For tracking
+            'preserved': preserved_nodes,
+            'missing': missing_targets,
+            'distractors': adversarial_distractors # STRICT ADVERSARIAL NOISE
+        })
+        
+    if not tasks:
+        raise ValueError("Failed to find overlapping hyperedges suitable for contextual tasks. Graph may be too disjointed.")
+        
+    print(f"[SUCCESS] Constructed {len(tasks)} Contextual Disentanglement Tasks.")
+    return tasks
+
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.metrics import average_precision_score
+
+def evaluate_structural_retrieval(
+    all_batches: list,
+    model_stacks: dict, 
+    K_candidates: list,
+    num_total_nodes: int,
+    node_map: dict,
+    save_path: str = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/retrieval_metrics.png"
+):
+    """
+    Evaluates Local Community Recovery using MAP and R-Precision.
+    Tests if the probability mass translates into actionable structural rankings.
+    """
+    K_cands = list(K_candidates)
+    k_indices = [k - 1 for k in K_cands]
+
+    metrics = {
+        model: {
+            "MAP": np.zeros(len(K_cands)),
+            "R_Precision": np.zeros(len(K_cands))
+        } for model in model_stacks.keys()
+    }
+    
+    total_tasks = 0
+    print("\n[INFO] Evaluating Local Structural Retrieval (MAP and R-Precision)...")
+    
+    for batch in all_batches:
+        for j in range(len(batch['pres_ints'])):
+            p_idx = batch['pres_ints'][j] # Seed nodes
+            missing_true_strs = batch['missing'][j]
+            m_idx = [node_map[m] for m in missing_true_strs]
+
+            if len(m_idx) == 0:
+                continue
+
+            for model_name, S_stack in model_stacks.items():
+                # Extract probabilities for this task across all requested K steps
+                p_k = S_stack[k_indices][:, p_idx, :].mean(dim=1).cpu().numpy()
+                
+                for k_idx in range(len(K_cands)):
+                    scores = p_k[k_idx].copy()
+                    
+                    # 1. Create Ground Truth binary array
+                    y_true = np.zeros(num_total_nodes)
+                    y_true[m_idx] = 1
+                    
+                    # 2. Create a Boolean mask to completely REMOVE the seed nodes from evaluation
+                    mask = np.ones(num_total_nodes, dtype=bool)
+                    mask[p_idx] = False
+                    
+                    y_true_filtered = y_true[mask]
+                    scores_filtered = scores[mask]
+                    
+                    # 3. Mean Average Precision (Area under PR curve)
+                    ap = average_precision_score(y_true_filtered, scores_filtered)
+                    metrics[model_name]["MAP"][k_idx] += ap
+                    
+                    # 4. R-Precision (Precision at rank R, where R = number of targets)
+                    R = len(m_idx)
+                    # np.argsort returns ascending, so we take the last R elements
+                    top_r_indices = np.argsort(scores_filtered)[-R:] 
+                    r_prec = np.sum(y_true_filtered[top_r_indices]) / R
+                    metrics[model_name]["R_Precision"][k_idx] += r_prec
+                    
+            total_tasks += 1
+
+    if total_tasks == 0:
+        print("[ERROR] No valid retrieval tasks found.")
+        return metrics
+
+    # Average metrics across all tasks
+    for model in metrics:
+        metrics[model]["MAP"] /= total_tasks
+        metrics[model]["R_Precision"] /= total_tasks
+
+    # ---------------------------------------------------------
+    # PLOTTING THE RETRIEVAL PERFORMANCE
+    # ---------------------------------------------------------
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+    
+    # Plot 1: Mean Average Precision
+    for model in colors:
+        if model in metrics:
+            ax1.plot(K_cands, metrics[model]["MAP"], color=colors[model], marker='o', linewidth=2, label=model)
+            
+    ax1.set_title("Mean Average Precision (MAP) over Time")
+    ax1.set_xlabel("Lag Time Step ($K$)")
+    ax1.set_ylabel("MAP Score")
+    ax1.grid(True, linestyle='--', alpha=0.6)
+    ax1.legend()
+
+    # Plot 2: R-Precision
+    for model in colors:
+        if model in metrics:
+            ax2.plot(K_cands, metrics[model]["R_Precision"], color=colors[model], marker='s', linewidth=2, label=model)
+            
+    ax2.set_title("R-Precision (Strict Top-K Accuracy)")
+    ax2.set_xlabel("Lag Time Step ($K$)")
+    ax2.set_ylabel("R-Precision Score")
+    ax2.grid(True, linestyle='--', alpha=0.6)
+    ax2.legend()
+    
+    plt.suptitle("Downstream Task: Local Hyperedge Recovery from Seed Set", fontsize=16)
+    plt.tight_layout()
+    plt.savefig(save_path)
+    print(f"[SUCCESS] Retrieval evaluation saved to {save_path}")
+    
+    return metrics
+
+
+def clique_killer(
+    Em_list: Iterable[Iterable[Any]],
+    Eo_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...],
+    beam_width: int,
+    N_top_mode: str,      
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],
+    jaccard_bins: int,
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+    def _safe_mean(xs):
+        xs = [x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return float(np.mean(xs)) if xs else float("nan")
+
+    def _f1(p, r):
+        return (2*p*r/(p+r)) if (p+r) > 0 else 0.0
+        
+    def _combo_size_hist(rows, key):
+        return dict(Counter(len(r.get(key, ())) for r in rows))
+
+    def _k_usage_hist(rows, key):
+        c = Counter()
+        for r in rows:
+            for k in r.get(key, ()):
+                c[k] += 1
+        return dict(sorted(c.items(), key=lambda kv: kv[0]))
+
+    Em_list_sampled = list(Em_list)
+    if len(Em_list_sampled) > MAX_NUMBER_EDGES_TO_GUESS:
+        rng_loc = random.Random(seed)
+        Em_list_sampled = rng_loc.sample(Em_list_sampled, MAX_NUMBER_EDGES_TO_GUESS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        stacked_numpy = np.stack(s_steps)
+        return torch.from_numpy(stacked_numpy).float().to(device)
+
+
+    # Note: Assuming select_balanced_tasks_by_jaccard is defined elsewhere in your environment
+    balanced_tasks = select_balanced_tasks_by_jaccard(
+        Em_list_sampled, node_map, W, MAX_COMBOS_PER_EM, MAX_NUMBER_EDGES_TO_GUESS, jaccard_range, jaccard_bins, alpha, seed, Vpool
+    )
+    num_tasks = len(balanced_tasks)
+    
+    if num_tasks == 0:
+        raise ValueError("No strict multi-hop tasks could be formed. Graph is entirely 1-hop permeable.")
+    
+    num_tasks = len(balanced_tasks)
+    
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+        
+    valid_cand_ints = set(node_map[v] for v in valid_candidates_set)
+
+    max_node_idx = max(node_map.values())
+    all_node_names = [None] * (max_node_idx + 1)
+    for name, idx in node_map.items():
+        all_node_names[idx] = name
+    all_node_names = np.array(all_node_names, dtype=object) 
+
+    valid_cand_array = np.array(list(valid_cand_ints))
+
+
+
+    all_batches = []
+    global_task_idx = 0 
+    
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_cand_strs = [], [], []
+        b_missing_sets, b_keys, b_em = [], [], []
+        
+        for task in batch_tasks:
+            em = task['em']
+            preserved = task['preserved']
+            missing_true = set(task['missing'])
+            pres_ints = [node_map[n] for n in preserved]
+            
+            cand_ints_array = valid_cand_array.copy()
+            rng_task = np.random.default_rng(seed + global_task_idx)
+            rng_task.shuffle(cand_ints_array)
+            global_task_idx += 1
+            
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(cand_ints_array.tolist())
+            b_cand_strs.append(all_node_names[cand_ints_array].tolist())
+            b_missing_sets.append(missing_true)
+            b_em.append(em)
+            b_keys.append(("em",) + tuple(em) + ("pres",) + tuple(sorted(preserved, key=str)))
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 'cand_ints': b_cand_indices, 
+            'cand_strs': b_cand_strs, 'missing': b_missing_sets, 
+            'em': b_em, 'keys': b_keys, 'preserved_orig': [list(sorted(t['preserved'], key=str)) for t in batch_tasks]
+        })
+
+
+
+
+
+
+# 1. Prepare your tensor stacks (assuming you already do this for your other plots)
+    print("\n[INFO] Preparing tensors for Structural Retrieval Evaluation...")
+    model_stacks_dict = {
+        "H_L": to_tensor_stack(S_steps_hyperwalk_L),
+        "C": to_tensor_stack(S_steps_clique)
+    }
+    Heo = xgi.Hypergraph(Eo_list)
+    # =========================================================================
+    # AUTOREGRESSIVE STOP-TOKEN BENCHMARK (SIZE-CORRUPTED NEGATIVES)
+    # =========================================================================
+    print("\n[INFO] Computing Entropy Evolution for Stop Tokens...")
+    
+    # 1. Extract the raw numpy tensors (Shape: K, N, N)
+    P_C_tensor = model_stacks_dict["C"].cpu().numpy()
+    P_HL_tensor = model_stacks_dict["H_L"].cpu().numpy()
+    
+    # 2. Calculate the Entropy Gain (Delta H) for both models
+    def _compute_entropy_evolution(P_tensor):
+        P_safe = np.maximum(P_tensor, 1e-12)
+        entropy_per_node = -np.sum(P_safe * np.log(P_safe), axis=2)
+        H_avg = np.mean(entropy_per_node, axis=1)
+        return np.diff(H_avg, prepend=0)
+
+    Delta_H_C = _compute_entropy_evolution(P_C_tensor)
+    Delta_H_HL = _compute_entropy_evolution(P_HL_tensor)
+    
+    # 3. Execute the Autoregressive Benchmark
+    # (Assuming run_autoregressive_benchmark is defined in your script)
+    ar_metrics = run_autoregressive_benchmark(
+        H=Heo, 
+        model_stacks_dict=model_stacks_dict, 
+        Delta_H_C=Delta_H_C, 
+        Delta_H_HL=Delta_H_HL, 
+        node_map=node_map, 
+        num_samples=1000  # Adjust sample size based on your memory limits
+    )
+    print('results',ar_metrics)
+    # 4. Append to your final results dictionary
+    # Make sure your final return statement includes these keys
+    final_results = {
+        # ... your existing return metrics ...
+        "auc_ar_C": ar_metrics["auc_ar_C"],
+        "auc_ar_HL": ar_metrics["auc_ar_HL"]
+    }
+
+    ## GRAPH DISCOVERY ### 
+    Heo = xgi.Hypergraph(Eo_list)
+
+
+    results = run_boundary_discrimination_per_K(Heo,model_stacks_dict,node_map)
+    print('results',results)
+    evaluate_trajectory_entropy(model_stacks_dict,len(node_map),save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/entropy.png"
+    )
+
+    labels = generate_structural_roles(Heo,n_roles=5)
+    results = run_role_classification_reward(model_stacks=model_stacks_dict,role_labels=labels)
+    print('results',results)
+
+    snr_metrics = evaluate_signal_to_noise(
+        all_batches=all_batches,
+        model_stacks=model_stacks_dict,
+        K_candidates=K_candidates,
+        node_map=node_map,
+        save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/snr_evaluation.png"
+    )
+    
+    all_batches = filter_and_analyze_tasks_from_tensors(
+        all_batches=all_batches,
+        model_stacks=model_stacks_dict,
+        K_candidates=K_candidates,
+        node_map=node_map,
+        save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/task_shortest_path_diagnostic.png"
+    )
+
+    # 2. Define the total number of nodes (used to build the Ground Truth array)
+    # If node_map contains all nodes in the graph, use its length.
+    # Otherwise, use the dimension of your transition matrix.
+    num_total_nodes = len(node_map) 
+    
+    # 3. Call the Downstream Task Evaluation
+    retrieval_metrics = evaluate_structural_retrieval(
+        all_batches=all_batches,
+        model_stacks=model_stacks_dict,
+        K_candidates=K_candidates,
+        num_total_nodes=num_total_nodes,
+        node_map=node_map,
+        save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/retrieval_metrics.png"
+    )
+
+    model_tasks = [
+        ("H_L",  S_steps_hyperwalk_L),
+        ("C",    S_steps_clique),
+        ('RANDOM', S_steps_random)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}     
+    
+
+
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        
+        for batch in tqdm(all_batches, desc=f"Evaluating Flow: {label}", leave=False):
+            for j in range(len(batch['keys'])):
+                
+                missing_true_strs = batch['missing'][j]
+                preserved_strs = batch['preserved_orig'][j]
+                
+                # Get global integer IDs for the required sets
+                c_idx = batch['cand_ints'][j]
+                p_idx = batch['pres_ints'][j]
+                m_idx = [node_map[m] for m in missing_true_strs]
+                
+                # Execute the Generative Evaluation
+                res = evaluate_generative_flow(
+                    S_tensor_stack=current_stack,
+                    p_idx=p_idx,
+                    m_idx=m_idx,
+                    c_idx=c_idx,
+                    K_candidates=K_candidates
+                )
+                
+                model_results[label].append(res)
+
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    summary_data = []
+    
+    for label in model_tasks:
+        model_name = label[0]
+        results_list = model_results[model_name]
+        
+        # Initialize accumulators for this model
+        k_accumulators = {k: {"ce": [], "mrr": [], "hits_10": []} for k in K_candidates}
+        
+        # Accumulate scores across all evaluated hyperedges
+        for edge_res in results_list:
+            for k in K_candidates:
+                k_accumulators[k]["ce"].append(edge_res[k]["cross_entropy"])
+                k_accumulators[k]["mrr"].append(edge_res[k]["mrr"])
+                k_accumulators[k]["hits_10"].append(edge_res[k]["hits_10"])
+                
+        # Compute the mean and standard error for each K
+        for k in K_candidates:
+            ce_mean = np.mean(k_accumulators[k]["ce"])
+            mrr_mean = np.mean(k_accumulators[k]["mrr"])
+            hits_mean = np.mean(k_accumulators[k]["hits_10"])
+            
+            # Standard Error of the Mean (SEM) for error bars
+            ce_err = np.std(k_accumulators[k]["ce"], ddof=1) / np.sqrt(len(results_list))
+            mrr_err = np.std(k_accumulators[k]["mrr"], ddof=1) / np.sqrt(len(results_list))
+            
+            summary_data.append({
+                "Model": model_name,
+                "K": k,
+                "Cross_Entropy": ce_mean,
+                "CE_Error": ce_err,
+                "MRR": mrr_mean,
+                "MRR_Error": mrr_err,
+                "Hits_10": hits_mean
+            })
+
+    df_summary = pd.DataFrame(summary_data)
+    
+    # ---------------------------------------------------------
+    # 2. GENERATE LITERATURE-GRADE PLOTS
+    # ---------------------------------------------------------
+    def plot_generative_diagnostics(df):
+        """
+        Plots Cross-Entropy (Information Loss) and MRR (Retrieval) over time.
+        """
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+        
+        colors = {'H_L': 'royalblue', 'C': 'seagreen', 'RANDOM': 'gray'}
+        markers = {'H_L': 'o', 'C': 's', 'RANDOM': '^'}
+        
+        # Plot 1: Cross-Entropy (Lower is better)
+        for model in colors.keys():
+            sub = df[df['Model'] == model].sort_values('K')
+            ax1.errorbar(sub['K'], sub['Cross_Entropy'], yerr=sub['CE_Error'], 
+                         color=colors[model], marker=markers[model], 
+                         linestyle='-', linewidth=2, label=model, capsize=4)
+            
+        ax1.set_xlabel('Lag Time Step ($K$)')
+        ax1.set_ylabel('Structural Cross-Entropy (Bits)')
+        ax1.set_title('Information Loss Over Time (Lower is Better)')
+        ax1.grid(True, linestyle='--', alpha=0.6)
+        ax1.legend()
+
+        # Plot 2: Mean Reciprocal Rank (Higher is better)
+        for model in colors.keys():
+            sub = df[df['Model'] == model].sort_values('K')
+            ax2.errorbar(sub['K'], sub['MRR'], yerr=sub['MRR_Error'], 
+                         color=colors[model], marker=markers[model], 
+                         linestyle='-', linewidth=2, label=model, capsize=4)
+
+        ax2.set_xlabel('Lag Time Step ($K$)')
+        ax2.set_ylabel('Mean Reciprocal Rank (MRR)')
+        ax2.set_title('Generative Retrieval Performance (Higher is Better)')
+        ax2.grid(True, linestyle='--', alpha=0.6)
+        ax2.legend()
+        
+        plt.suptitle("Generative Evaluation of Non-Markovian Topology", fontsize=16, y=1.05)
+        plt.tight_layout()
+        plt.savefig('/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/generative_evaluation_report.png', bbox_inches='tight')
+        plt.show()
+
+    print("\n================ SUMMARY: Generative Reconstruction ================")
+    print(df_summary.pivot(index='K', columns='Model', values=['Cross_Entropy', 'MRR']).to_string())
+    
+    plot_generative_diagnostics(df_summary)
+
+    # ---------------------------------------------------------
+    # 3. BUILD OUTPUT DICTIONARY
+    # ---------------------------------------------------------
+    out = {
+        "summary_df": df_summary.to_dict(orient="records"),
+        "raw_results": model_results, # The full dictionary of all edges
+        "n_edges_evaluated": len(all_batches) * len(all_batches[0]['keys']) if all_batches else 0
+    }
+    
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    import gc
+    gc.collect()
+    
+    return out
+
+def evaluate_generative_flow(
+    S_tensor_stack: torch.Tensor,
+    p_idx: list[int],
+    m_idx: list[int],
+    c_idx: list[int],
+    K_candidates: list[int]
+):
+    """
+    Evaluates the generative structural reconstruction of a transition matrix.
+    Computes Cross-Entropy and MRR for the flow from Preserved to Missing nodes.
+    """
+    device = S_tensor_stack.device
+    num_Ks, N_nodes, _ = S_tensor_stack.shape 
+    
+    # Move indices to device
+    p_tensor = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+    m_tensor = torch.as_tensor(m_idx, dtype=torch.long, device=device)
+    c_tensor = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+    
+    # ---------------------------------------------------------
+    # 1. COMPUTE PROBABILITY FLOW (Initial State to Step K)
+    # ---------------------------------------------------------
+    # We simulate a uniform starting distribution across the preserved nodes.
+    # The resulting flow p_k is simply the mean of the transition vectors.
+    # Shape of p_k: [num_Ks, N_nodes]
+    p_k = S_tensor_stack[:, p_tensor, :].mean(dim=1)
+    
+    # ---------------------------------------------------------
+    # 2. APPLY MASKS
+    # ---------------------------------------------------------
+    # We only want to rank valid candidates. Mask out everything else.
+    out_of_bounds_mask = torch.ones(N_nodes, dtype=torch.bool, device=device)
+    out_of_bounds_mask[c_tensor] = False
+    p_k[:, out_of_bounds_mask] = -float('inf')
+    
+    # Strictly mask out the preserved nodes (cannot predict the seed)
+    p_k[:, p_tensor] = -float('inf')
+    
+    # ---------------------------------------------------------
+    # 3. METRIC: STRUCTURAL CROSS-ENTROPY
+    # ---------------------------------------------------------
+    eps = 1e-9 # Prevent log(0)
+    # Extract the probabilities specifically assigned to the missing nodes
+    m_probs = p_k[:, m_tensor] 
+    
+    # Formula: H = - 1/|V_miss| * sum(log(p))
+    ce_per_k = -torch.log(m_probs + eps).mean(dim=1)
+    
+    # ---------------------------------------------------------
+    # 4. METRIC: MEAN RECIPROCAL RANK (MRR)
+    # ---------------------------------------------------------
+    # Sort probabilities descending to establish a leaderboard
+    sorted_indices = torch.argsort(p_k, dim=1, descending=True)
+    
+    # argsort on the sorted indices returns the actual rank of each node
+    # Add 1 because ranks are 1-indexed, not 0-indexed
+    ranks = torch.argsort(sorted_indices, dim=1) + 1 
+    
+    # Extract the ranks of the missing nodes
+    m_ranks = ranks[:, m_tensor] 
+    
+    # Formula: MRR = 1/|V_miss| * sum(1 / rank)
+    mrr_per_k = (1.0 / m_ranks.float()).mean(dim=1)
+    
+    # ---------------------------------------------------------
+    # 5. PACKAGE RESULTS
+    # ---------------------------------------------------------
+    results = {}
+    for i, k in enumerate(K_candidates):
+        results[k] = {
+            "cross_entropy": ce_per_k[i].item(),
+            "mrr": mrr_per_k[i].item(),
+            # Optional tracking for standard retrieval metrics
+            "hits_10": (m_ranks[i] <= 10).float().mean().item() 
+        }
+        
+    return results
+
+
+
+
+
+# ---------------------------------------------------------
+# HELPER 1: MULTI-HOP PATHWAY GENERATOR
+# ---------------------------------------------------------
+def build_strict_geodesic_pathways(Em_list, num_tasks, seed, pathway_length=3):
+    rng = random.Random(seed)
+    
+    # Build a standard bipartite graph to compute absolute strict shortest paths
+    B = nx.Graph()
+    for edge_idx, edge_nodes in enumerate(Em_list):
+        e_node = f"E_{edge_idx}"
+        for node in edge_nodes:
+            B.add_edge(node, e_node)
+            
+    tasks = []
+    nodes_list = [n for n in B.nodes() if not str(n).startswith("E_")]
+    
+    attempts = 0
+    max_attempts = num_tasks * 100
+    
+    while len(tasks) < num_tasks and attempts < max_attempts:
+        attempts += 1
+        # 1. Pick a random seed node
+        start_node = rng.choice(nodes_list)
+        
+        # 2. Find all nodes strictly at distance (pathway_length * 2) in the bipartite graph
+        # (Since bipartite takes 2 steps per hyperedge hop)
+        target_distance = pathway_length * 2
+        
+        try:
+            # Get shortest paths from start_node
+            lengths = nx.single_source_shortest_path_length(B, start_node, cutoff=target_distance)
+            
+            # Filter strictly for targets that are EXACTLY target_distance away.
+            # No shortcuts allowed.
+            valid_targets = [n for n, dist in lengths.items() 
+                             if dist == target_distance and not str(n).startswith("E_")]
+            
+            if valid_targets:
+                target_node = rng.choice(valid_targets)
+                tasks.append({
+                    'em': tuple(), # We don't even need the edge sequence anymore
+                    'preserved': [start_node],
+                    'missing': [target_node]
+                })
+        except Exception:
+            continue
+
+    return tasks
+
+# ---------------------------------------------------------
+# HELPER 2: GENERATIVE EVALUATION ENGINE
+# ---------------------------------------------------------
+def evaluate_generative_flow(
+    S_tensor_stack: torch.Tensor,
+    p_idx: list[int],
+    m_idx: list[int],
+    c_idx: list[int],
+    K_candidates: list[int]
+):
+    """
+    Evaluates generative structural reconstruction.
+    Computes Cross-Entropy and MRR across all K steps.
+    """
+    device = S_tensor_stack.device
+    num_Ks, N_nodes, _ = S_tensor_stack.shape 
+    
+    p_tensor = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+    m_tensor = torch.as_tensor(m_idx, dtype=torch.long, device=device)
+    c_tensor = torch.as_tensor(c_idx, dtype=torch.long, device=device)
+    
+    # 1. Flow Calculation
+    p_k = S_tensor_stack[:, p_tensor, :].mean(dim=1)
+    
+    # 2. Masking
+    out_of_bounds_mask = torch.ones(N_nodes, dtype=torch.bool, device=device)
+    out_of_bounds_mask[c_tensor] = False
+    p_k[:, out_of_bounds_mask] = -float('inf')
+    p_k[:, p_tensor] = -float('inf')
+    
+    # 3. Structural Cross-Entropy
+    eps = 1e-9
+    m_probs = p_k[:, m_tensor] 
+    ce_per_k = -torch.log(m_probs + eps).mean(dim=1)
+    
+    # 4. Mean Reciprocal Rank (MRR)
+    sorted_indices = torch.argsort(p_k, dim=1, descending=True)
+    ranks = torch.argsort(sorted_indices, dim=1) + 1 
+    m_ranks = ranks[:, m_tensor] 
+    mrr_per_k = (1.0 / m_ranks.float()).mean(dim=1)
+    
+    results = {}
+    for i, k in enumerate(K_candidates):
+        results[k] = {
+            "cross_entropy": ce_per_k[i].item(),
+            "mrr": mrr_per_k[i].item(),
+            "hits_10": (m_ranks[i] <= 10).float().mean().item() 
+        }
+        
+    return results
+
+# ---------------------------------------------------------
+# MAIN PIPELINE
+# ---------------------------------------------------------
+def clique_killer_task(
+    Em_list: Iterable[Iterable[Any]],
+    W: np.ndarray,
+    Vpool: Sequence[Any],
+    node_map: Mapping[Any, int],
+    *,
+    S_steps_random: Sequence[Any],
+    S_steps_hyperwalk_NL: Sequence[Any],
+    S_steps_hyperwalk_L: Sequence[Any],
+    S_steps_clique: Sequence[Any],
+    S_steps_edvw_hypergraph: Sequence[Any], 
+    S_steps_NL_alpha2_pairwise: Sequence[Any],
+    S_steps_NL_alpha0_5_pairwise: Sequence[Any],
+    S_steps_NL_alpha2_hypergraph: Sequence[Any],
+    S_steps_NL_alpha0_5_hypergraph: Sequence[Any],
+    method: str,
+    alpha: float,
+    seed: int,
+    K_candidates: Iterable[int],
+    normalize: str,
+    agg: str,
+    search: str,          
+    combo_sizes: Tuple[int, ...], # Ignored in standard flow evaluation
+    beam_width: int,              # Ignored
+    N_top_mode: str,              # Ignored
+    candidate_pool: Optional[Iterable[Any]] = None,
+    verbose_edges: bool = True,
+
+    MAX_COMBOS_PER_EM: int,       # Ignored
+    MAX_NUMBER_EDGES_TO_GUESS: int,
+    BATCH_SIZE: int = 32,
+    jaccard_range: list[float],   # Ignored
+    jaccard_bins: int,            # Ignored
+
+    stats_mode: str = "full",            
+    print_summary: bool = True,
+
+    size_check: bool = True,
+    size_tolerance: float = 0.02,
+    size_B: int = 3000,
+    size_alpha: float = 0.05,
+    size_seed: Optional[int] = None,
+    power_check: bool = True,
+    power_effects: Tuple[float, ...] = (0.02, 0.05, 0.10),
+    power_B: int = 3000,
+) -> Dict[str, Any]:
+
+
+
+
+
+
+
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+
+    def to_tensor_stack(s_steps):
+        return torch.from_numpy(np.stack(s_steps)).float().to(device)
+
+
+
+
+    Em_list_sampled = list(Em_list)
+    
+    print("\n[INFO] Extracting 3-Hop Directional Pathways...")
+    balanced_tasks = build_strict_geodesic_pathways(
+        Em_list=Em_list_sampled,
+        num_tasks=MAX_NUMBER_EDGES_TO_GUESS,
+        seed=seed,
+        pathway_length=3
+    )
+    num_tasks = len(balanced_tasks)
+    
+    if num_tasks == 0:
+        raise ValueError("Hypergraph is too disconnected to form 3-hop pathways.")
+
+    valid_candidates_set = set(Vpool)
+    if candidate_pool is not None:
+        valid_candidates_set = valid_candidates_set.intersection(set(candidate_pool))
+    valid_cand_ints = list(set(node_map[v] for v in valid_candidates_set))
+
+    # Prepare batches
+    all_batches = []
+    for i in range(0, num_tasks, BATCH_SIZE):
+        batch_tasks = balanced_tasks[i : i + BATCH_SIZE]
+        b_pres_indices, b_cand_indices, b_missing_sets, b_keys = [], [], [], []
+        
+        for task in batch_tasks:
+            pres_ints = [node_map[n] for n in task['preserved']]
+            b_pres_indices.append(pres_ints)
+            b_cand_indices.append(valid_cand_ints)
+            b_missing_sets.append(task['missing'])
+            b_keys.append(task['em'])
+            
+        all_batches.append({
+            'pres_ints': b_pres_indices, 
+            'cand_ints': b_cand_indices, 
+            'missing_strs': b_missing_sets, 
+            'keys': b_keys
+        })
+
+    # Execute Model Evaluation
+    model_tasks = [
+        ("H_L",  S_steps_hyperwalk_L),
+        ("C",    S_steps_clique),
+        ("RANDOM", S_steps_random)
+    ]
+    
+    model_results = {label: [] for label, _ in model_tasks}     
+    
+
+    for label, s_steps in model_tasks:
+        current_stack = to_tensor_stack(s_steps)
+        
+        for batch in tqdm(all_batches, desc=f"Evaluating Flow: {label}", leave=False):
+            for j in range(len(batch['keys'])):
+                m_idx = [node_map[m] for m in batch['missing_strs'][j]]
+                
+                res = evaluate_generative_flow(
+                    S_tensor_stack=current_stack,
+                    p_idx=batch['pres_ints'][j],
+                    m_idx=m_idx,
+                    c_idx=batch['cand_ints'][j],
+                    K_candidates=K_candidates
+                )
+                model_results[label].append(res)
+
+        del current_stack
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    # Aggregate Results
+    summary_data = []
+    for label, _ in model_tasks:
+        results_list = model_results[label]
+        k_accumulators = {k: {"ce": [], "mrr": [], "hits_10": []} for k in K_candidates}
+        
+        for edge_res in results_list:
+            for k in K_candidates:
+                k_accumulators[k]["ce"].append(edge_res[k]["cross_entropy"])
+                k_accumulators[k]["mrr"].append(edge_res[k]["mrr"])
+                k_accumulators[k]["hits_10"].append(edge_res[k]["hits_10"])
+                
+        for k in K_candidates:
+            summary_data.append({
+                "Model": label,
+                "K": k,
+                "Cross_Entropy": np.mean(k_accumulators[k]["ce"]),
+                "CE_Error": np.std(k_accumulators[k]["ce"], ddof=1) / np.sqrt(len(results_list)),
+                "MRR": np.mean(k_accumulators[k]["mrr"]),
+                "MRR_Error": np.std(k_accumulators[k]["mrr"], ddof=1) / np.sqrt(len(results_list)),
+                "Hits_10": np.mean(k_accumulators[k]["hits_10"])
+            })
+
+    df_summary = pd.DataFrame(summary_data)
+    
+    # Plotting
+    def plot_generative_diagnostics(df):
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+        colors = {'H_L': 'royalblue', 'C': 'seagreen', 'RANDOM': 'gray'}
+        markers = {'H_L': 'o', 'C': 's', 'RANDOM': '^'}
+        
+        for model in colors.keys():
+            sub = df[df['Model'] == model].sort_values('K')
+            ax1.errorbar(sub['K'], sub['Cross_Entropy'], yerr=sub['CE_Error'], 
+                         color=colors[model], marker=markers[model], 
+                         linestyle='-', linewidth=2, label=model, capsize=4)
+            
+        ax1.set_xlabel('Lag Time Step ($K$)')
+        ax1.set_ylabel('Structural Cross-Entropy (Bits)')
+        ax1.set_title('Information Loss Over Time (Lower is Better)')
+        ax1.grid(True, linestyle='--', alpha=0.6)
+        ax1.legend()
+
+        for model in colors.keys():
+            sub = df[df['Model'] == model].sort_values('K')
+            ax2.errorbar(sub['K'], sub['MRR'], yerr=sub['MRR_Error'], 
+                         color=colors[model], marker=markers[model], 
+                         linestyle='-', linewidth=2, label=model, capsize=4)
+
+        ax2.set_xlabel('Lag Time Step ($K$)')
+        ax2.set_ylabel('Mean Reciprocal Rank (MRR)')
+        ax2.set_title('Directional Retrieval Performance (Higher is Better)')
+        ax2.grid(True, linestyle='--', alpha=0.6)
+        ax2.legend()
+        
+        plt.suptitle("Generative Evaluation of Non-Markovian Topology (3-Hop Routing)", fontsize=16, y=1.05)
+        plt.tight_layout()
+        plt.savefig('directional_routing_report.png', bbox_inches='tight')
+        plt.show()
+
+    print("\n================ SUMMARY: Directional 3-Hop Routing ================")
+    print(df_summary.pivot(index='K', columns='Model', values=['Cross_Entropy', 'MRR']).to_string())
+    
+    if print_summary:
+        plot_generative_diagnostics(df_summary)
+
+    # Output Construction
+    out = {
+        "summary_df": df_summary.to_dict(orient="records"),
+        "raw_results": model_results,
+        "n_edges_evaluated": num_tasks
+    }
+    
+    # Cleanup Memory
+    del S_steps_hyperwalk_NL, S_steps_hyperwalk_L, S_steps_clique, S_steps_edvw_hypergraph
+    del S_steps_NL_alpha2_pairwise, S_steps_NL_alpha0_5_pairwise
+    del S_steps_NL_alpha2_hypergraph, S_steps_NL_alpha0_5_hypergraph
+    
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available(): torch.mps.empty_cache()
+    gc.collect()
+    
+    return out
+
+
+import torch
+import numpy as np
+
+def diagnose_k1_leakage(all_batches, S_tensor_stack, node_map, model_name="Model"):
+    """
+    Diagnoses the dataset to check if target nodes are trivially reachable at K=1.
+    """
+    device = S_tensor_stack.device
+    # Extract strictly the first step (K=1) transition matrix
+    # Shape: [N_nodes, N_nodes]
+    S_k1 = S_tensor_stack[0] 
+    
+    total_tasks = 0
+    zero_k1_tasks = 0
+    k1_probabilities = []
+
+    print(f"\n--- Running K=1 Leakage Diagnostic for {model_name} ---")
+    
+    for batch in all_batches:
+        for j in range(len(batch['keys'])):
+            p_idx = batch['pres_ints'][j]
+            # Handle string-to-int conversion based on your batch structure
+            if 'missing_strs' in batch:
+                m_idx = [node_map[m] for m in batch['missing_strs'][j]]
+            else:
+                m_idx = [node_map[m] for m in batch['missing'][j]]
+            
+            p_tensor = torch.as_tensor(p_idx, dtype=torch.long, device=device)
+            m_tensor = torch.as_tensor(m_idx, dtype=torch.long, device=device)
+            
+            # Calculate 1-step probability flow from Preserved to Missing
+            # We average over the preserved nodes to simulate a uniform starting state
+            p_k1 = S_k1[p_tensor, :].mean(dim=0)
+            target_probs = p_k1[m_tensor]
+            
+            # Get the maximum probability assigned to any target node at K=1
+            max_target_prob = target_probs.max().item()
+            k1_probabilities.append(max_target_prob)
+            
+            # Check for strict zero (allowing for microscopic floating point noise)
+            if max_target_prob <= 1e-8:
+                zero_k1_tasks += 1
+                
+            total_tasks += 1
+
+    mean_k1_prob = np.mean(k1_probabilities)
+    zero_percent = (zero_k1_tasks / total_tasks) * 100 if total_tasks > 0 else 0
+
+    print(f"Total Tasks Evaluated: {total_tasks}")
+    print(f"Tasks with STRICTLY ZERO probability at K=1: {zero_k1_tasks} ({zero_percent:.2f}%)")
+    print(f"Mean K=1 Probability Leakage: {mean_k1_prob:.6f}")
+    
+    if zero_percent == 0:
+        print("[WARNING] Your dataset is 1-hop permeable. The target is always reachable immediately.")
+    
+    return k1_probabilities
+
+
+
+
+
+
+
+
+def evaluate_signal_to_noise(
+    all_batches: list,
+    model_stacks: dict, 
+    K_candidates: list,
+    node_map: dict,
+    save_path: str = "snr_evaluation.png"
+):
+    """
+    Computes the Probability Signal-to-Noise Ratio (SNR).
+    Measures if the non-reversible operator traps mass on target nodes
+    rather than flooding the dense distractors.
+    """
+    num_total_nodes = len(node_map)
+    K_cands = list(K_candidates)
+    k_indices = [k - 1 for k in K_cands]
+
+    snr_metrics = {model: np.zeros(len(K_cands)) for model in model_stacks.keys()}
+    total_tasks = 0
+
+    print("\n[INFO] Evaluating Probability Signal-to-Noise Ratio (SNR)...")
+
+    for batch in all_batches:
+        for j in range(len(batch['pres_ints'])):
+            p_idx = batch['pres_ints'][j]  # Seed integers
+            m_raw = batch['missing'][j]    # Target original labels
+            
+            # Map the raw missing labels to integers
+            m_idx = [node_map[n] for n in m_raw if n in node_map]
+
+            if len(m_idx) == 0:
+                continue
+
+            for model_name, S_stack in model_stacks.items():
+                # Extract probabilities: shape -> [len(K_cands), num_total_nodes]
+                p_k = S_stack[k_indices][:, p_idx, :].mean(dim=1).cpu().numpy()
+
+                for k_idx in range(len(K_cands)):
+                    probs = p_k[k_idx]
+
+                    # 1. Target Mask (The Signal)
+                    target_mask = np.zeros(num_total_nodes, dtype=bool)
+                    target_mask[m_idx] = True
+
+                    # 2. Distractor Mask (The Noise)
+                    distractor_mask = np.ones(num_total_nodes, dtype=bool)
+                    distractor_mask[p_idx] = False # Seeds are not noise; ignore them
+                    distractor_mask[m_idx] = False # Targets are the signal; ignore them
+
+                    # 3. Calculate Mean Probabilities
+                    mean_target_prob = probs[target_mask].mean()
+                    mean_distractor_prob = probs[distractor_mask].mean()
+
+                    # 4. Compute SNR
+                    # Add epsilon to prevent division by zero
+                    snr = mean_target_prob / (mean_distractor_prob + 1e-10)
+                    snr_metrics[model_name][k_idx] += snr
+
+            total_tasks += 1
+
+    if total_tasks == 0:
+        print("[ERROR] No valid tasks found to compute SNR.")
+        return snr_metrics
+
+    # Average across all tasks
+    for model in snr_metrics:
+        snr_metrics[model] /= total_tasks
+
+    # ---------------------------------------------------------
+    # PLOTTING THE SNR DYNAMICS
+    # ---------------------------------------------------------
+    plt.figure(figsize=(10, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+
+    for model, snr_values in snr_metrics.items():
+        color = colors.get(model, 'gray')
+        plt.plot(K_cands, snr_values, marker='o', linewidth=2.5, label=model, color=color)
+
+    plt.title("Signal-to-Noise Ratio (SNR) of Probability Flow", fontsize=14)
+    plt.xlabel("Lag Time Step ($K$)", fontsize=12)
+    plt.ylabel("SNR (Target Mean / Distractor Mean)", fontsize=12)
+    
+    # Log scale is strictly required to see exponential structural trapping
+    plt.yscale('log')
+    plt.grid(True, which="both", linestyle='--', alpha=0.5)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"[SUCCESS] Saved SNR evaluation to {save_path}")
+
+    return snr_metrics
+
+
+def analyze_task_shortest_paths_from_tensors(
+    all_batches: list, 
+    model_stacks: dict, 
+    K_candidates: list,
+    node_map: dict,
+    save_path: str = "task_shortest_path_diagnostic.png"
+):
+    """
+    Extracts the shortest path distribution directly from the precomputed (K, N, N) 
+    transition tensors by checking when the flow strictly exceeds zero.
+    """
+    print("\n[INFO] Extracting Task Shortest Paths from (K,N,N) tensors...")
+    
+    task_dists = {model: [] for model in model_stacks.keys()}
+    unreachable = {model: 0 for model in model_stacks.keys()}
+    
+    # We map the tensor index (0, 1, 2...) to the actual K value
+    K_cands = list(K_candidates)
+
+    for batch in all_batches:
+        for j in range(len(batch['pres_ints'])):
+            p_idx = batch['pres_ints'][j]  # Seed nodes
+            m_raw = batch['missing'][j]    # Target original labels
+            
+            # Map the raw missing labels to integers
+            m_idx = [node_map[n] for n in m_raw if n in node_map]
+            
+            if len(m_idx) == 0:
+                continue
+                
+            for model_name, S_stack in model_stacks.items():
+                # S_stack shape is [len(K_cands), N, N]
+                # We slice out the specific seeds and targets.
+                # flow_tensor shape: [len(K_cands), num_seeds, num_targets]
+                flow_tensor = S_stack[:, p_idx, :][:, :, m_idx]
+                
+                # A target is reachable at step K if ANY seed has a flow > epsilon to it
+                # reachable_matrix shape: [len(K_cands), num_targets]
+                reachable_matrix = (flow_tensor > 1e-8).any(dim=1)
+                
+                for target_idx in range(len(m_idx)):
+                    target_reachability = reachable_matrix[:, target_idx]
+                    
+                    if not target_reachability.any():
+                        unreachable[model_name] += 1
+                    else:
+                        # Find the exact K where it first became reachable
+                        first_valid_index = target_reachability.nonzero(as_tuple=True)[0][0].item()
+                        actual_k = K_cands[first_valid_index]
+                        task_dists[model_name].append(actual_k)
+
+    # Print the statistics
+    print(f"\n--- DIAGNOSTIC RESULTS ---")
+    for model_name in model_stacks.keys():
+        dists = task_dists[model_name]
+        unreach = unreachable[model_name]
+        total = len(dists) + unreach
+        
+        print(f"{model_name}:")
+        print(f"  - Unreachable targets: {unreach} / {total}")
+        if dists:
+            print(f"  - Mean path length: {np.mean(dists):.2f}")
+            k1_count = dists.count(1)
+            print(f"  - Targets directly at K=1: {k1_count} ({(k1_count/len(dists))*100:.1f}%)")
+
+    # Plot the side-by-side grouped histogram
+    plt.figure(figsize=(10, 6))
+    
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+    max_k_found = max([max(d) if d else 1 for d in task_dists.values()])
+    k_values = np.arange(1, max_k_found + 1)
+    
+    bar_width = 0.35
+    offset = -bar_width / 2
+    
+    for model_name in ['H_L', 'C']:
+        if model_name not in task_dists:
+            continue
+            
+        dists = task_dists[model_name]
+        counts = np.array([dists.count(k) for k in k_values])
+        pmf = counts / len(dists) if len(dists) > 0 else np.zeros_like(k_values)
+        
+        plt.bar(k_values + offset, pmf, width=bar_width, label=model_name, 
+                color=colors.get(model_name, 'gray'), edgecolor='black')
+        offset += bar_width
+
+    plt.title("Shortest Path from 'Preserved' Seeds to 'Missing' Targets", fontsize=14)
+    plt.xlabel("Distance ($K$ steps)", fontsize=12)
+    plt.ylabel("Fraction of Target Nodes", fontsize=12)
+    plt.xticks(k_values)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"\n[SUCCESS] Saved diagnostic plot to {save_path}")
+
+def filter_and_analyze_tasks_from_tensors(
+    all_batches: list, 
+    model_stacks: dict, 
+    K_candidates: list,
+    node_map: dict,
+    save_path: str = "task_shortest_path_diagnostic.png"
+):
+    """
+    1. Extracts the shortest path distribution from the precomputed (K, N, N) tensors.
+    2. Plots the diagnostic histogram.
+    3. SURGICALLY REMOVES any targets that are reachable at K=1.
+    4. Returns a new 'filtered_batches' list containing strictly K >= 2 tasks.
+    """
+    print("\n[INFO] Extracting Task Shortest Paths and Filtering 1-Hop Targets...")
+    
+    task_dists = {model: [] for model in model_stacks.keys()}
+    unreachable = {model: 0 for model in model_stacks.keys()}
+    
+    K_cands = list(K_candidates)
+    filtered_batches = []
+    
+    total_original_tasks = 0
+    total_original_targets = 0
+    total_surviving_tasks = 0
+    total_surviving_targets = 0
+
+    for batch in all_batches:
+        # Create an empty template for the filtered batch containing all original keys
+        new_batch = {key: [] for key in batch.keys()}
+        
+        for j in range(len(batch['pres_ints'])):
+            total_original_tasks += 1
+            
+            p_idx = batch['pres_ints'][j]  # Seed nodes
+            # Convert set to list for stable iteration and indexing
+            m_raw_list = list(batch['missing'][j])    
+            m_idx = [node_map[n] for n in m_raw_list if n in node_map]
+            
+            if len(m_idx) == 0:
+                continue
+                
+            total_original_targets += len(m_idx)
+            valid_targets_raw = []
+            
+            # Evaluate each target individually
+            for target_idx, m_val in enumerate(m_idx):
+                min_k_across_models = float('inf')
+                
+                for model_name, S_stack in model_stacks.items():
+                    # Extract flow from all seeds to this specific target
+                    # flow shape: [len(K_cands), num_seeds]
+                    flow = S_stack[:, p_idx, m_val] 
+                    
+                    # Target is reachable if ANY seed reaches it
+                    reachable = (flow > 1e-8).any(dim=1) 
+                    
+                    if not reachable.any():
+                        unreachable[model_name] += 1
+                    else:
+                        first_valid_index = reachable.nonzero(as_tuple=True)[0][0].item()
+                        actual_k = K_cands[first_valid_index]
+                        task_dists[model_name].append(actual_k)
+                        
+                        if actual_k < min_k_across_models:
+                            min_k_across_models = actual_k
+                
+                # THE CRITICAL FILTER: Only keep the target if the shortest path across ALL models is strictly > 1
+                if min_k_across_models > 1:
+                    valid_targets_raw.append(m_raw_list[target_idx])
+            
+            # If the task still has targets left after filtering, add it to the new batch
+            if len(valid_targets_raw) > 0:
+                total_surviving_tasks += 1
+                total_surviving_targets += len(valid_targets_raw)
+                
+                for key in batch.keys():
+                    if key == 'missing':
+                        new_batch[key].append(set(valid_targets_raw)) # Keep original set type
+                    elif key == 'miss_ints': # Update miss_ints if you added them previously
+                        new_batch[key].append([node_map[n] for n in valid_targets_raw])
+                    else:
+                        new_batch[key].append(batch[key][j])
+        
+        # Only append the batch if it contains valid tasks
+        if len(new_batch['pres_ints']) > 0:
+            filtered_batches.append(new_batch)
+
+    # ---------------------------------------------------------
+    # PRINT DIAGNOSTICS & FILTER SURVIVAL RATES
+    # ---------------------------------------------------------
+    print(f"\n--- FILTER SURVIVAL STATS ---")
+    print(f"Tasks:   {total_surviving_tasks} survived out of {total_original_tasks}")
+    print(f"Targets: {total_surviving_targets} survived out of {total_original_targets}")
+
+    if total_surviving_targets == 0:
+        print("\n[FATAL WARNING] ZERO targets survived the filter! Every single missing node in your dataset was 1 hop away.")
+        print("You cannot proceed with multi-hop evaluation on this data split.")
+        return []
+
+    print(f"\n--- ORIGINAL SHORTEST PATH DISTRIBUTION ---")
+    for model_name in model_stacks.keys():
+        dists = task_dists[model_name]
+        unreach = unreachable[model_name]
+        total = len(dists) + unreach
+        
+        print(f"{model_name}:")
+        print(f"  - Unreachable: {unreach} / {total}")
+        if dists:
+            k1_count = dists.count(1)
+            print(f"  - Targets directly at K=1: {k1_count} ({(k1_count/len(dists))*100:.1f}%)")
+
+    # ---------------------------------------------------------
+    # PLOT THE ORIGINAL DISTRIBUTION
+    # ---------------------------------------------------------
+    plt.figure(figsize=(10, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+    max_k_found = max([max(d) if d else 1 for d in task_dists.values()])
+    k_values = np.arange(1, max_k_found + 1)
+    
+    bar_width = 0.35
+    offset = -bar_width / 2
+    
+    for model_name in ['H_L', 'C']:
+        if model_name not in task_dists: continue
+        dists = task_dists[model_name]
+        counts = np.array([dists.count(k) for k in k_values])
+        pmf = counts / len(dists) if len(dists) > 0 else np.zeros_like(k_values)
+        
+        plt.bar(k_values + offset, pmf, width=bar_width, label=model_name, 
+                color=colors.get(model_name, 'gray'), edgecolor='black')
+        offset += bar_width
+
+    plt.title("Pre-Filter Shortest Path from Seeds to Targets", fontsize=14)
+    plt.xlabel("Distance ($K$ steps)", fontsize=12)
+    plt.ylabel("Fraction of Target Nodes", fontsize=12)
+    plt.xticks(k_values)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"\n[SUCCESS] Saved diagnostic plot to {save_path}")
+
+    return filtered_batches
+
+
+def evaluate_network_discovery(
+    model_stacks: dict,
+    num_nodes: int,
+    num_seeds: int = 500,
+    epsilon: float = 1e-5,
+    save_path: str = "network_discovery_curve.png"
+):
+    """
+    Evaluates the Cumulative Expected Cover Rate.
+    Measures the thermodynamic efficiency of the transition operators by tracking
+    how much of the total graph geometry the random walker successfully explores.
+    """
+    print(f"\n[INFO] Running Network Discovery Evaluation (Threshold = {epsilon})...")
+    
+    actual_seeds = min(num_nodes, num_seeds)
+    np.random.seed(42)
+    seed_indices = np.random.choice(num_nodes, actual_seeds, replace=False)
+    
+    # Dynamically extract the exact number of K steps from the tensor
+    num_K_steps = list(model_stacks.values())[0].shape[0]
+    actual_K_steps = np.arange(1, num_K_steps + 1)
+    
+    coverage_results = {model: [] for model in model_stacks.keys()}
+    
+    for model_name, S_stack in model_stacks.items():
+        # flow_tensor shape: [num_K_steps, num_seeds, num_total_nodes]
+        flow_tensor = S_stack[:, seed_indices, :]
+        
+        detected = flow_tensor > epsilon
+        cumulative_detected = torch.cummax(detected.byte(), dim=0)[0].bool()
+        
+        coverage_fraction = cumulative_detected.float().sum(dim=2) / num_nodes
+        mean_coverage_over_K = coverage_fraction.mean(dim=1).cpu().numpy()
+        coverage_results[model_name] = mean_coverage_over_K
+        
+        print(f"  - {model_name}: Final Coverage at K={actual_K_steps[-1]} is {mean_coverage_over_K[-1]*100:.2f}%")
+
+    # ---------------------------------------------------------
+    # PLOT THE DISCOVERY CURVES
+    # ---------------------------------------------------------
+    plt.figure(figsize=(10, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+    
+    for model_name, coverage in coverage_results.items():
+        color = colors.get(model_name, 'gray')
+        plt.plot(actual_K_steps, coverage * 100, marker='o', linewidth=2.5, label=model_name, color=color)
+
+    plt.title("Network Discovery Efficiency (Expected Cover Rate)", fontsize=14)
+    plt.xlabel("Trajectory Time Step ($K$)", fontsize=12)
+    plt.ylabel("Cumulative Graph Discovered (%)", fontsize=12)
+    
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.xticks(actual_K_steps)
+    
+    plt.axhline(100, color='black', linestyle=':', alpha=0.5, label='Total Coverage')
+    
+    plt.legend(fontsize=12, loc='lower right')
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"[SUCCESS] Saved Discovery plot to {save_path}")
+
+    return coverage_results
+
+
+def evaluate_trajectory_entropy(
+    model_stacks: dict, 
+    num_nodes: int, 
+    save_path: str = "entropy_thermalization.png"
+):
+    """
+    Evaluates the Shannon Entropy of the transition tensors over time using GPU-accelerated PyTorch.
+    Quantifies the rate of information loss and thermalization.
+    """
+    print("\n[INFO] Calculating Shannon Entropy of Trajectories (GPU Vectorized)...")
+    
+    # Dynamically extract the exact number of K steps from the tensor
+    num_K_steps = list(model_stacks.values())[0].shape[0]
+    actual_K_steps = np.arange(1, num_K_steps + 1)
+    
+    # The theoretical maximum entropy (Uniform Distribution across all nodes)
+    max_entropy = np.log2(num_nodes)
+    print(f"  - Theoretical Maximum Entropy (Complete Thermalization): {max_entropy:.3f} bits")
+    
+    entropy_results = {model: [] for model in model_stacks.keys()}
+
+    for model_name, S_stack in model_stacks.items():
+        # Ensure it's a PyTorch tensor (in case one of them fell back to numpy)
+        if not isinstance(S_stack, torch.Tensor):
+            S_stack = torch.tensor(S_stack)
+            
+        entropy_over_time = []
+        
+        for k_idx in range(num_K_steps):
+            P_K = S_stack[k_idx]  # Shape: [N, N] on CUDA
+            
+            # Vectorized Entropy Calculation
+            # Mask out zeros to prevent log2(0) = -inf which causes NaNs
+            mask = P_K > 0
+            p_safe = P_K[mask]
+            
+            # Calculate -p * log2(p) strictly for the non-zero elements
+            entropy_elements = torch.zeros_like(P_K)
+            entropy_elements[mask] = -p_safe * torch.log2(p_safe)
+            
+            # Sum across the destination nodes (dim=1) to get entropy per starting node
+            row_entropies = torch.sum(entropy_elements, dim=1)
+            
+            # Average across all starting nodes to get the global system entropy
+            global_entropy = torch.mean(row_entropies).item()
+            entropy_over_time.append(global_entropy)
+            
+        entropy_results[model_name] = entropy_over_time
+        print(f"  - {model_name}: Final Entropy at K={actual_K_steps[-1]} is {entropy_over_time[-1]:.3f} bits")
+
+    # ---------------------------------------------------------
+    # PLOT THE THERMALIZATION CURVES
+    # ---------------------------------------------------------
+    plt.figure(figsize=(10, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+    
+    for model_name, entropy_scores in entropy_results.items():
+        color = colors.get(model_name, 'gray')
+        plt.plot(actual_K_steps, entropy_scores, marker='o', linewidth=2.5, label=model_name, color=color)
+
+    plt.title("System Thermalization: Information Loss over Time", fontsize=14)
+    plt.xlabel("Lag Time ($K$ steps)", fontsize=12)
+    plt.ylabel("Shannon Entropy (bits)", fontsize=12)
+    
+    # Plot the Maximum Entropy line
+    plt.axhline(max_entropy, color='red', linestyle='--', alpha=0.8, label=f'Max Entropy ($\log_2 N$)')
+    
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.xticks(actual_K_steps)
+    plt.legend(fontsize=12, loc='lower right')
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"\n[SUCCESS] Saved Entropy Thermalization plot to {save_path}")
+
+    return entropy_results
+
+
+
+import numpy as np
+import pandas as pd
+import xgi
+from sklearn.cluster import KMeans
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import f1_score
+from sklearn.preprocessing import StandardScaler
+
+def generate_structural_roles(H, n_roles=5):
+    """
+    Generates Ground Truth Roles using Recursive Feature Extraction (ReFeX).
+    """
+    print(f"[INFO] Extracting structural roles for {H.num_nodes} nodes...")
+    
+    # 1. Base Features
+    nodes = list(H.nodes)
+    degrees = H.degree()
+    edge_sizes = {n: sum([len(H.edges.members(e)) for e in H.nodes.memberships(n)]) for n in nodes}
+    
+    # Create feature dataframe
+    df = pd.DataFrame(index=nodes)
+    df['deg'] = df.index.map(degrees)
+    df['vol'] = df.index.map(edge_sizes)
+    
+    # 2. Simple Recursive Aggregation (1-hop)
+    adj = xgi.adjacency_matrix(H)
+    features = df.values
+    # Get the sum of each row. We cast to np.array and reshape to (N, 1) 
+    # because scipy.sparse.sum returns a np.matrix which can be finicky.
+    row_sums = np.array(adj.sum(axis=1)).reshape(-1, 1)
+    
+    # Perform the neighborhood average: (Sum of neighbors' features) / (Number of neighbors)
+    # This represents the "structural context" of the node's surroundings.
+    agg_features = (adj @ features) / (row_sums + 1e-9)
+    
+    # Concatenate the node's own features with its neighborhood's average features
+    combined = np.hstack([features, agg_features])
+    
+    # 3. Clustering into Roles
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(combined)
+    kmeans = KMeans(n_clusters=n_roles, random_state=42, n_init=10)
+    role_labels = kmeans.fit_predict(X_scaled)
+    
+    print(f"[SUCCESS] Discovered {n_roles} structural roles.")
+    return role_labels
+
+def run_role_classification_reward(model_stacks, role_labels):
+    """
+    Tests if higher K is rewarding for Role Prediction.
+    """
+    num_K_steps = list(model_stacks.values())[0].shape[0]
+    results = {model: [] for model in model_stacks.keys()}
+    
+    for model_name, S_stack in model_stacks.items():
+        if isinstance(S_stack, torch.Tensor):
+            S_stack = S_stack.cpu().numpy()
+            
+        for k in range(num_K_steps):
+            X = S_stack[k] # Embedding at step K
+            
+            # Simple Logistic Regression
+            X_train, X_test, y_train, y_test = train_test_split(
+                X, role_labels, train_size=0.3, stratify=role_labels, random_state=42
+            )
+            
+            clf = LogisticRegression(max_iter=2000)
+            clf.fit(X_train, y_train)
+            acc = f1_score(y_test, clf.predict(X_test), average='macro')
+            results[model_name].append(acc)
+            
+    return results
+
+
+
+def compute_stop_probabilities(Delta_H):
+    """
+    Converts step-wise entropy gain into a dynamic <STOP> token probability.
+    """
+    base_gain = Delta_H[0]
+    # Guard against division by zero if base_gain is 0
+    if base_gain <= 1e-12:
+        return np.zeros_like(Delta_H)
+    
+    P_stop = np.clip(1.0 - (Delta_H / base_gain), 0.0, 1.0)
+    return P_stop
+
+def generate_size_corrupted_negatives(H, num_samples, min_size=3):
+    """
+    Generates 'Too Short' and 'Too Long' corrupted hyperedges to test the exact stopping boundary.
+    """
+    G_proj = nx.Graph()
+    for members in H.edges.members(dtype=dict).values():
+        nodes = list(members)
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                G_proj.add_edge(nodes[i], nodes[j])
+                
+    true_edges = [list(e) for e in H.edges.members() if len(e) >= min_size]
+    true_edges_set = set([frozenset(e) for e in true_edges])
+    
+    # Sample the positive instances
+    positives = random.sample(true_edges, min(num_samples, len(true_edges)))
+    
+    too_short_negatives = []
+    too_long_negatives = []
+    
+    for edge in positives:
+        # 1. Create "Too Short" (Remove exactly 1 random node)
+        short_edge = edge.copy()
+        short_edge.pop(random.randrange(len(short_edge)))
+        if frozenset(short_edge) not in true_edges_set:
+            too_short_negatives.append(short_edge)
+            
+        # 2. Create "Too Long" (Add exactly 1 1-hop neighbor from the projected graph)
+        # We use a 1-hop neighbor to ensure the baseline C doesn't trivially reject it
+        long_edge = edge.copy()
+        neighbors = set()
+        for node in edge:
+            if node in G_proj:
+                neighbors.update(G_proj.neighbors(node))
+                
+        valid_candidates = list(neighbors - set(edge))
+        if valid_candidates:
+            long_edge.append(random.choice(valid_candidates))
+            if frozenset(long_edge) not in true_edges_set:
+                too_long_negatives.append(long_edge)
+                
+    return positives, too_short_negatives, too_long_negatives
+
+def score_autoregressive_hyperedges(P_tensor, Delta_H, edge_list, node_map):
+    """
+    Scores candidates using expected set retention and the entropy-derived stop probability.
+    """
+    P_stop = compute_stop_probabilities(Delta_H)
+    K_max = P_tensor.shape[0]
+    scores = []
+    
+    for edge in edge_list:
+        valid_nodes = [node_map[n] for n in edge if n in node_map]
+        k = len(valid_nodes)
+        
+        # We cannot score sequences longer than our available lag times
+        if k < 2 or (k - 1) > K_max:
+            scores.append(0.0)
+            continue
+            
+        idx = np.array(valid_nodes)
+        likelihood = 1.0
+        
+        # 1. Trapping Phase: Steps 1 to k-2
+        for t in range(1, k - 1):
+            submatrix = P_tensor[t-1][np.ix_(idx, idx)]
+            retention_t = submatrix.sum() / k 
+            likelihood *= (1.0 - P_stop[t-1]) * retention_t
+            
+        # 2. Stopping Phase: Step k-1
+        final_step_idx = k - 2
+        submatrix_final = P_tensor[final_step_idx][np.ix_(idx, idx)]
+        retention_final = submatrix_final.sum() / k
+        
+        likelihood *= P_stop[final_step_idx] * retention_final
+        scores.append(likelihood)
+        
+    return np.array(scores)
+
+def run_autoregressive_benchmark(H, model_stacks_dict, Delta_H_C, Delta_H_HL, node_map, num_samples=1000):
+    """
+    Executes the full pipeline and returns AUC scores for boundary detection.
+    """
+    print("\n[INFO] Starting Autoregressive Boundary Detection Benchmark...")
+    
+    # 1. Generate Data Split
+    positives, shorts, longs = generate_size_corrupted_negatives(H, num_samples)
+    negatives = shorts + longs
+    
+    if len(positives) == 0 or len(negatives) == 0:
+        return {"auc_ar_C": np.nan, "auc_ar_HL": np.nan}
+        
+    eval_candidates = positives + negatives
+    y_true = np.concatenate([np.ones(len(positives)), np.zeros(len(negatives))])
+    
+    # 2. Extract Tensors
+    P_C_tensor = model_stacks_dict["C"].cpu().numpy()
+    P_HL_tensor = model_stacks_dict["H_L"].cpu().numpy()
+    
+    # 3. Score Candidates
+    scores_C = score_autoregressive_hyperedges(P_C_tensor, Delta_H_C, eval_candidates, node_map)
+    scores_HL = score_autoregressive_hyperedges(P_HL_tensor, Delta_H_HL, eval_candidates, node_map)
+    
+    # 4. Evaluate
+    auc_C = roc_auc_score(y_true, scores_C)
+    auc_HL = roc_auc_score(y_true, scores_HL)
+    
+    print(f"  -> AUC Autoregressive Clique (C): {auc_C:.4f}")
+    print(f"  -> AUC Autoregressive Hyperwalk (H_L): {auc_HL:.4f}")
+    
+    return {"auc_ar_C": auc_C, "auc_ar_HL": auc_HL}

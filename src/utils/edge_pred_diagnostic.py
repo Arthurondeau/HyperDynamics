@@ -11,13 +11,15 @@ import scipy.stats as stats
 import csv
 from scipy import stats
 from collections import defaultdict
-from statsmodels.stats.proportion import proportion_confint, proportions_ztest
-from statsmodels.stats.power import TTestIndPower
+#from statsmodels.stats.proportion import proportion_confint, proportions_ztest
+#from statsmodels.stats.power import TTestIndPower
 from tqdm import tqdm
 from pathlib import Path
 from scipy.interpolate import griddata
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from scipy.interpolate import Rbf, CloughTocher2DInterpolator, NearestNDInterpolator
+import torch
+
 
 def edge_participation_diversity_diagnostic(
     res,
@@ -4867,26 +4869,6 @@ def calculate_isd(V_pres, node_map, S_k_local, S_k_global):
     return float(jsd)
 
 
-import numpy as np
-import pandas as pd
-
-import numpy as np
-import pandas as pd
-import scipy.sparse as sp
-from tqdm import tqdm
-
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
-
-
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
 
 def plot_exclusive_hits_degree_distribution(summary_folder, splits, cfg):
     """
@@ -5004,41 +4986,6 @@ def plot_exclusive_hits_degree_distribution(summary_folder, splits, cfg):
 
 
 
-import json
-import re
-import numpy as np
-import pandas as pd
-from tqdm import tqdm
-from scipy.stats import skew
-
-import json
-import re
-import numpy as np
-import pandas as pd
-import matplotlib
-matplotlib.use('Agg') # Force headless mode for servers
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
-from scipy.stats import ks_2samp
-
-import json
-import re
-import numpy as np
-import pandas as pd
-import matplotlib
-# Force headless backend to prevent "no display name" errors on servers/headless environments
-matplotlib.use('Agg') 
-import matplotlib.pyplot as plt
-import seaborn as sns # Used for consistent styling, but basic hist is plt.hist
-from tqdm import tqdm
-from scipy.stats import skew
-
-import json
-import re
-import numpy as np
-import pandas as pd
-from tqdm import tqdm
 
 def analyze_hub_contribution_to_advantage(summary_folder: str, cfg: dict):
     """
@@ -5317,22 +5264,6 @@ def run_automated_structural_discovery(summary_folder, splits, cfg):
     df = pd.DataFrame(all_data)
     return df
 
-from sklearn.model_selection import train_test_split, cross_val_predict
-from sklearn.metrics import roc_auc_score, precision_recall_curve, average_precision_score, confusion_matrix
-import matplotlib.pyplot as plt
-import seaborn as sns
-from sklearn.tree import DecisionTreeClassifier, export_text
-
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
-from sklearn.metrics import classification_report, accuracy_score
-from sklearn.tree import DecisionTreeClassifier, export_text
-from sklearn.model_selection import train_test_split
-import pandas as pd
-from sklearn.metrics import classification_report, accuracy_score
-from sklearn.tree import DecisionTreeClassifier, export_text
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
 
 def evaluate_structural_signal(df, gain_threshold=0.01): # Lowered threshold to get more data
     df = df.copy()
@@ -5864,17 +5795,6 @@ def compute_corpus_summary(summary_folder: str, stats_mode="full"):
 
 
 
-import re
-import numpy as np
-import matplotlib
-# Try to force a GUI backend to fix the "UserWarning: Matplotlib is currently using agg"
-try:
-    matplotlib.use('TkAgg') 
-except:
-    pass
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
 
 def plot_corpus_degree_distribution(cfg: dict, dataset_name: str, input_dir: str):
     """
@@ -7697,8 +7617,6 @@ def investigate_overlap_and_degree(summary_folder: str, cfg: dict):
     
     return pd.DataFrame()
 
-import matplotlib.pyplot as plt
-import seaborn as sns
 
 def calculate_model_gap_with_ci(summary_folder: str):
     """
@@ -9160,15 +9078,6 @@ def analyze_hierarchical_scaling_hypergraph(cfg, dataset_name,input_dir):
 
 
 
-import glob
-import re
-import json
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
-
 def analyze_synthetic_structural_evolution(dataset_name, results_folder_path, graph_data_folder, output_path=None):
     """
     Aggregates ALL edges from ALL synthetic folds/splits to plot:
@@ -9457,18 +9366,6 @@ def analyze_synthetic_global_topology(dataset_name, graph_data_folder):
         print("   Likely resembles 'US Cables' (Preferential Attachment).")
         
     print("="*65)
-
-
-
-import os
-import glob
-import re
-import json
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
 
 
 def analyze_synthetic_2d_regimes(cfg, dataset_name, results_folder_path, graph_data_folder, output_path=None):
@@ -10150,13 +10047,6 @@ def analyze_synthetic_structural_evolution_per_split(dataset_name, results_folde
     print(f"\nAll dot plots generated in: {output_path}")
     
 
-import os
-import re
-import glob
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from tqdm import tqdm
 
 def plot_jaccard_distribution_evolution(dataset_name, graph_data_folder, output_path=None):
     """
@@ -13279,3 +13169,181 @@ def process_single_dataset(dataset_name, results_root, base_output_dir, size_ran
 
     except Exception as e:
         return f"FAILED: {dataset_name} | Error: {str(e)}"
+    
+
+
+
+def plot_shortest_path_distributions(P_HL: np.ndarray, P_C: np.ndarray, max_k: int = 15):
+    """
+    Computes the shortest path (reachability) distribution for two transition matrices.
+    Distance d(i,j) = k is defined as the first step K where (P^K)[i,j] > 0.
+    """
+    print("[INFO] Computing Boolean Reachability...")
+    N = P_HL.shape[0]
+    
+    # 1. Convert to Boolean Adjacency (True if P_ij > 0)
+    # Using a tiny threshold handles float precision artifacts
+    A_HL_base = torch.tensor(P_HL > 1e-8, device='cuda' if torch.cuda.is_available() else 'cpu')
+    A_C_base  = torch.tensor(P_C > 1e-8, device=A_HL_base.device)
+    
+    A_HL = A_HL_base.clone()
+    A_C = A_C_base.clone()
+    
+    # Distance matrices initialized to infinity
+    D_HL = torch.full((N, N), float('inf'), device=A_HL.device)
+    D_C = torch.full((N, N), float('inf'), device=A_C.device)
+    
+    # Distance to self is 0
+    D_HL.fill_diagonal_(0)
+    D_C.fill_diagonal_(0)
+
+    # 2. Iterate K steps to find first arrival times
+    for k in range(1, max_k + 1):
+        # Find pairs that are reachable at step k, but were NOT reachable before (D == inf)
+        mask_HL = (A_HL) & (torch.isinf(D_HL))
+        mask_C  = (A_C) & (torch.isinf(D_C))
+        
+        # Assign distance k
+        D_HL[mask_HL] = k
+        D_C[mask_C] = k
+        
+        # Advance the boolean topology by 1 step (A_new = A_current @ A_base)
+        if k < max_k:
+            A_HL = torch.matmul(A_HL.float(), A_HL_base.float()) > 0
+            A_C  = torch.matmul(A_C.float(), A_C_base.float()) > 0
+
+    # 3. Extract finite off-diagonal distances for the distribution
+    # We ignore unreachable nodes (inf) and self-loops (0)
+    D_HL_cpu = D_HL.cpu().numpy()
+    D_C_cpu = D_C.cpu().numpy()
+    
+    paths_HL = D_HL_cpu[(D_HL_cpu > 0) & (D_HL_cpu < float('inf'))]
+    paths_C  = D_C_cpu[(D_C_cpu > 0) & (D_C_cpu < float('inf'))]
+
+    print(f"H_L: Mean Path = {paths_HL.mean():.2f}, Max Path = {paths_HL.max()}")
+    print(f"C:   Mean Path = {paths_C.mean():.2f}, Max Path = {paths_C.max()}")
+
+# 4. Plot the discrete distributions side-by-side
+    plt.figure(figsize=(12, 6))
+    
+    # Calculate exact frequencies (Probability Mass Function)
+    k_values = np.arange(1, max_k + 1)
+    
+    counts_HL = np.array([np.sum(paths_HL == k) for k in k_values])
+    counts_C = np.array([np.sum(paths_C == k) for k in k_values])
+    
+    # Normalize to get fractions
+    pmf_HL = counts_HL / len(paths_HL) if len(paths_HL) > 0 else np.zeros_like(k_values)
+    pmf_C = counts_C / len(paths_C) if len(paths_C) > 0 else np.zeros_like(k_values)
+
+    # Set up the grouped bar chart
+    bar_width = 0.35
+    x_HL = k_values - bar_width/2
+    x_C = k_values + bar_width/2
+    
+    plt.bar(x_HL, pmf_HL, width=bar_width, label='H_L (Non-Reversible)', color='royalblue', edgecolor='black')
+    plt.bar(x_C, pmf_C, width=bar_width, label='C (Clique)', color='seagreen', edgecolor='black')
+    
+    plt.title("Shortest Path Reachability Distribution", fontsize=14)
+    plt.xlabel("Shortest Path Distance ($K$ steps)", fontsize=12)
+    plt.ylabel("Fraction of Node Pairs", fontsize=12)
+    
+    plt.xticks(k_values)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/shortest_path_distribution.png")
+    print("[SUCCESS] Saved shortest_path_distribution.png")
+
+
+
+def evaluate_signal_to_noise(
+    all_batches: list,
+    model_stacks: dict, 
+    K_candidates: list,
+    node_map: dict,
+    save_path: str = "snr_evaluation.png"
+):
+    """
+    Computes the Probability Signal-to-Noise Ratio (SNR).
+    Measures if the non-reversible operator traps mass on target nodes
+    rather than flooding the dense distractors.
+    """
+    num_total_nodes = len(node_map)
+    K_cands = list(K_candidates)
+    k_indices = [k - 1 for k in K_cands]
+
+    snr_metrics = {model: np.zeros(len(K_cands)) for model in model_stacks.keys()}
+    total_tasks = 0
+
+    print("\n[INFO] Evaluating Probability Signal-to-Noise Ratio (SNR)...")
+
+    for batch in all_batches:
+        for j in range(len(batch['pres_ints'])):
+            p_idx = batch['pres_ints'][j]  # Seed integers
+            m_raw = batch['missing'][j]    # Target original labels
+            
+            # Map the raw missing labels to integers
+            m_idx = [node_map[n] for n in m_raw if n in node_map]
+
+            if len(m_idx) == 0:
+                continue
+
+            for model_name, S_stack in model_stacks.items():
+                # Extract probabilities: shape -> [len(K_cands), num_total_nodes]
+                p_k = S_stack[k_indices][:, p_idx, :].mean(dim=1).cpu().numpy()
+
+                for k_idx in range(len(K_cands)):
+                    probs = p_k[k_idx]
+
+                    # 1. Target Mask (The Signal)
+                    target_mask = np.zeros(num_total_nodes, dtype=bool)
+                    target_mask[m_idx] = True
+
+                    # 2. Distractor Mask (The Noise)
+                    distractor_mask = np.ones(num_total_nodes, dtype=bool)
+                    distractor_mask[p_idx] = False # Seeds are not noise; ignore them
+                    distractor_mask[m_idx] = False # Targets are the signal; ignore them
+
+                    # 3. Calculate Mean Probabilities
+                    mean_target_prob = probs[target_mask].mean()
+                    mean_distractor_prob = probs[distractor_mask].mean()
+
+                    # 4. Compute SNR
+                    # Add epsilon to prevent division by zero
+                    snr = mean_target_prob / (mean_distractor_prob + 1e-10)
+                    snr_metrics[model_name][k_idx] += snr
+
+            total_tasks += 1
+
+    if total_tasks == 0:
+        print("[ERROR] No valid tasks found to compute SNR.")
+        return snr_metrics
+
+    # Average across all tasks
+    for model in snr_metrics:
+        snr_metrics[model] /= total_tasks
+
+    # ---------------------------------------------------------
+    # PLOTTING THE SNR DYNAMICS
+    # ---------------------------------------------------------
+    plt.figure(figsize=(10, 6))
+    colors = {'H_L': 'royalblue', 'C': 'seagreen'}
+
+    for model, snr_values in snr_metrics.items():
+        color = colors.get(model, 'gray')
+        plt.plot(K_cands, snr_values, marker='o', linewidth=2.5, label=model, color=color)
+
+    plt.title("Signal-to-Noise Ratio (SNR) of Probability Flow", fontsize=14)
+    plt.xlabel("Lag Time Step ($K$)", fontsize=12)
+    plt.ylabel("SNR (Target Mean / Distractor Mean)", fontsize=12)
+    
+    # Log scale is strictly required to see exponential structural trapping
+    plt.yscale('log')
+    plt.grid(True, which="both", linestyle='--', alpha=0.5)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"[SUCCESS] Saved SNR evaluation to {save_path}")
+
+    return snr_metrics

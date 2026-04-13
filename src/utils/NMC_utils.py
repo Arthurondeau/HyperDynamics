@@ -7,6 +7,8 @@ from tqdm.auto import tqdm
 import torch
 from src.utils.utils import clear_gpu_memory
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import warnings
+from pyemma.msm import estimate_markov_model as EMM
 
 
 def simulate_random_walks_hyperwalk(
@@ -176,6 +178,103 @@ def simulate_random_walks_hyperwalk(
 
 
 
+def simulate_random_walks_hyperwalk_NL_fast(W, R, V, K, N, seed=None):
+    """
+    Highly optimized worker for STRICTLY NON-LAZY hypergraph random walks.
+    - Tracks distributions directly in-place (no lists).
+    - Uses Cumulative Probabilities and Binary Search for 10x faster sampling.
+    - Uses Rejection Sampling to enforce the non-lazy constraint with zero dynamic allocations.
+    """
+    if torch.is_tensor(W):
+        W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+        
+    rng = np.random.default_rng(seed)
+    E = W.shape[1]
+
+    # Pre-allocate counting matrix
+    P_counts = np.zeros((K, V, V), dtype=np.uint32)
+
+    # -------- FAST PRECOMPUTE: Cumulative Probabilities --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v_cumsum = [[] for _ in range(V)]
+
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)
+        incident_edges[v] = edges_v
+        
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        probs = weights / s if s > 0 else np.full(edges_v.size, 1.0 / edges_v.size)
+        
+        # Store cumsum for fast np.searchsorted
+        p_edge_given_v_cumsum[v] = np.cumsum(probs)
+
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e_cumsum = [[] for _ in range(E)]
+    edge_sizes = np.zeros(E, dtype=np.float64) 
+
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        
+        # FAIL-FAST: Non-lazy walks will infinite loop if an edge has < 2 vertices.
+        if verts_e.size < 2:
+            raise ValueError(
+                f"[R invalid] Edge {e} has < 2 valid vertices. "
+                "Non-lazy walks mathematically require >= 2 vertices per edge."
+            )
+            
+        vertices_in_edge[e] = verts_e
+        edge_sizes[e] = len(verts_e)
+
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        probs = gammas / s if s > 0 else np.full(verts_e.size, 1.0 / verts_e.size)
+        
+        p_vertex_given_e_cumsum[e] = np.cumsum(probs)
+
+    # -------- FAST SIMULATION LOOP --------
+    for v0 in range(V):
+        for _ in range(N):
+            current_vertex = v0
+            current_edge = None
+            keep_edge = False
+
+            for step in range(K):
+                # 1. Edge Draw
+                if not keep_edge or current_edge is None:
+                    Ev = incident_edges[current_vertex]
+                    cum_probs = p_edge_given_v_cumsum[current_vertex]
+                    
+                    # O(log d) fast draw replacing rng.choice
+                    idx = np.searchsorted(cum_probs, rng.random())
+                    idx = min(idx, len(Ev) - 1) 
+                    current_edge = Ev[idx]
+
+                # 2. STRICTLY NON-LAZY Vertex Draw (Rejection Sampling)
+                Ve = vertices_in_edge[current_edge]
+                cum_probs_v = p_vertex_given_e_cumsum[current_edge]
+                
+                while True:
+                    idx_v = np.searchsorted(cum_probs_v, rng.random())
+                    idx_v = min(idx_v, len(Ve) - 1)
+                    next_vertex = Ve[idx_v]
+                    
+                    # Reject if it's the current vertex. Accept and break otherwise.
+                    if next_vertex != current_vertex:
+                        current_vertex = next_vertex
+                        break
+
+                # 3. Aggregation (Directly increment matrix)
+                P_counts[step, v0, current_vertex] += 1
+
+                # 4. Sticky Logic (Non-Markovian)
+                s_size = edge_sizes[current_edge]
+                p_keep = (s_size - 2.0) / s_size if s_size > 2.0 else 0.0
+                keep_edge = (rng.random() < p_keep)
+
+    return P_counts
 
 def simulate_random_walks_hyperwalk_NL(
     W, R, node_map, K, N, Eo=None, seed=None, *, progress=True, desc="Simulating non-lazy walks"
@@ -471,7 +570,10 @@ def simulate_random_walks_EDVW_hypergraph(
                 edge_path.append(current_edge)
 
 
-                keep_edge = False # always reset keep_edge to False, as we want to pick a new edge each time
+                s_size = len(vertices_in_edge[current_edge])  # |e|
+                p_keep = (s_size - 2) / s_size
+                p_keep = max(0.0, min(1.0, p_keep))  # clamp for numerical safety
+                keep_edge = (rng.random() < p_keep) 
                 if not keep_edge:
                     current_edge = None
                 
@@ -1336,6 +1438,59 @@ def simulate_nonlinear_pairwise_broadcast(W_raw, R_raw, K, alpha=2.0):
 
 
 from scipy.spatial.distance import jensenshannon
+
+def plot_raw_matrix_convergence(P_tensor_C, P_tensor_H, label_C='Clique (C)', label_H='Higher-Order (H_L)', norm_type='fro', save_name="raw_convergence.png"):
+    """
+    Computes and plots the raw sequential convergence ||P(k) - P(k-1)|| 
+    without any assumptions about stationary distributions.
+    
+    Parameters:
+    - P_tensor_C, P_tensor_H: Tensors of shape (K, V, V)
+    - norm_type: 'fro' for Frobenius norm (default), or 1, np.inf for matrix norms.
+    """
+    # Convert to numpy strictly for linalg operations
+    if torch.is_tensor(P_tensor_C): P_tensor_C = P_tensor_C.cpu().numpy()
+    if torch.is_tensor(P_tensor_H): P_tensor_H = P_tensor_H.cpu().numpy()
+        
+    K_steps = P_tensor_C.shape[0]
+    
+    if K_steps < 2:
+        raise ValueError("Tensors must have at least K=2 steps to compute sequential differences.")
+        
+    diffs_C = np.zeros(K_steps - 1)
+    diffs_H = np.zeros(K_steps - 1)
+    
+    print(f"Computing sequential matrix differences using '{norm_type}' norm...")
+    
+    for k in range(1, K_steps):
+        # Calculate the norm of the difference between step k and step k-1
+        diffs_C[k-1] = np.linalg.norm(P_tensor_C[k] - P_tensor_C[k-1], ord=norm_type)
+        diffs_H[k-1] = np.linalg.norm(P_tensor_H[k] - P_tensor_H[k-1], ord=norm_type)
+        
+    # --- PLOTTING ---
+    plt.figure(figsize=(10, 6))
+    
+    # X-axis represents the destination step (e.g., transition 1->2 is plotted at K=2)
+    steps = np.arange(2, K_steps + 1)
+    
+    plt.plot(steps, diffs_C, marker='o', linestyle='-', linewidth=2, color='red', label=label_C)
+    plt.plot(steps, diffs_H, marker='s', linestyle='--', linewidth=2, color='blue', label=label_H)
+    
+    plt.title(f'Raw Sequential Matrix Convergence\n$||P(k) - P(k-1)||_{{{norm_type.upper()}}}$', fontsize=14)
+    plt.xlabel('Lag Time Step ($K$)', fontsize=12)
+    plt.ylabel('Difference Norm', fontsize=12)
+    
+    # Log scale is mandatory to observe the decay floor
+    plt.yscale('log') 
+    plt.grid(True, which="both", ls="--", alpha=0.5)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    
+    plt.savefig(save_name, dpi=300)
+    print(f"Raw convergence plot saved to {save_name}.")
+    
+    return diffs_C, diffs_H
+
 def evaluate_clique_convergence(P_clique, P_steps_list):
     """
     Evaluates how far a sequence of approximated transition matrices 
@@ -1521,6 +1676,65 @@ def determine_optimal_N(W, R,node_map,cfg,walk_type, K=3, N_sequence=[100, 500, 
 
 
 
+
+
+
+
+def generate_P_steps_fast_pyemma(W, R, node_map, cfg, walk_type: str):
+    """
+    Generates transition matrices (P_steps) for hypergraph random walks.
+    Optimized for CPU via Shared Memory, In-Worker Aggregation, and Fast Sampling.
+    """
+
+    ### Parameters ###
+    experiment_type = cfg.experiments.experiment_type
+    K = cfg['experiments'][experiment_type]['params']['K']
+    N = len(node_map)
+
+    # Generate random walk trajectories
+    # Ensure raw_traj is a list of 1D numpy integer arrays!
+    raw_traj = generate_trajectories_fast(W=W, R=R, node_map=node_map, cfg=cfg, walk_type=walk_type)    
+
+    estimators_list = np.zeros((K,N,N))
+
+    # DO NOT loop up to K. A standard rule of thumb is tau_max <= K / 3
+    # to ensure sufficient sliding windows for statistical reliability.
+    max_valid_lag = max(2, K // 3) 
+
+    # Start at lag=1, never lag=0
+    lagtimes_to_test = range(1, max_valid_lag + 1)
+
+    print(f"Trajectory length (K): {K}")
+    print(f"Testing lag times from 1 to {max_valid_lag}")
+
+    for idx, lagtime in enumerate(lagtimes_to_test):
+        print(f"\n--- Estimating for lagtime {lagtime} ---")
+        
+        try:
+            # We catch PyEMMA warnings because non-reversible sparse matrices 
+            # often result in disconnected states being dropped.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                
+                # Estimate the model
+                msm_estimator = EMM(dtrajs=raw_traj, lag=lagtime, reversible=False)
+                print('is reversible',msm_estimator.is_reversible)
+                estimators_list[idx] = msm_estimator.transition_matrix
+                
+                # Critical Validation Check: 
+                # Did PyEMMA drop nodes because the count matrix became too sparse?
+                active_states = msm_estimator.active_set.size
+                if active_states < len(node_map):
+                    print(f"[WARNING] At lag {lagtime}, matrix disconnected. Only {active_states}/{len(node_map)} nodes retained.")
+                    
+        except Exception as e:
+            print(f"[FATAL] PyEMMA failed at lag {lagtime}: {e}")
+            # If it fails at lag X, it will fail at lag X+1. Break the loop.
+            break
+
+    return estimators_list
+
+
 def generate_P_steps_fast(W, R, node_map, cfg, walk_type: str):
     """
     Generates transition matrices (P_steps) for hypergraph random walks.
@@ -1544,9 +1758,13 @@ def generate_P_steps_fast(W, R, node_map, cfg, walk_type: str):
 
     if walk_type == 'NL':
         # Assuming you will refactor NL similarly, or use the old one if un-updated
-        target_func = simulate_random_walks_hyperwalk_NL 
+        target_func = simulate_random_walks_hyperwalk_NL_fast
     elif walk_type == 'L':
         target_func = simulate_random_walks_hyperwalk_fast
+    elif walk_type == 'L_diff':
+        target_func = simulate_random_walks_hyperwalk_simultaneous_fast
+    elif walk_type == 'NB_sticky':
+        target_func = simulate_random_walks_hyperwalk_sticky_directional
     else:
         raise ValueError(f"Invalid walk_type '{walk_type}'. Must be 'NL' or 'L'.")
 
@@ -1605,6 +1823,162 @@ def generate_P_steps_fast(W, R, node_map, cfg, walk_type: str):
         torch.mps.empty_cache()
         
     return P_hyper
+
+
+
+
+def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
+    """
+    Generates PyEMMA-compatible trajectories for hypergraph random walks.
+    """
+    V = len(node_map)
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else 
+                          "mps" if torch.backends.mps.is_available() else "cpu")
+    
+
+    # Convert W and R to Shared Tensors
+    W_tensor = torch.from_numpy(W).share_memory_() if not torch.is_tensor(W) else W.share_memory_()
+    R_tensor = torch.from_numpy(R).share_memory_() if not torch.is_tensor(R) else R.share_memory_()
+
+    if walk_type == 'NL':
+        target_func = simulate_random_walks_hyperwalk_NL_fast
+    elif walk_type == 'L':
+        target_func = simulate_random_walks_hyperwalk_fast_trajectories
+    elif walk_type == 'L_diff':
+        target_func = simulate_random_walks_hyperwalk_simultaneous_fast
+    else:
+        raise ValueError(f"Invalid walk_type '{walk_type}'. Must be 'NL' or 'L'.")
+
+    n_workers = max(1, os.cpu_count() or 1)
+    n_tasks = n_workers * 2  
+    
+    walks_per_task = [N_walks // n_tasks] * n_tasks
+    for i in range(N_walks % n_tasks):
+        walks_per_task[i] += 1
+    walks_per_task = [n for n in walks_per_task if n > 0]
+    base_seed = 42
+    successful_trials = 0
+    
+    # We will aggregate the trajectories here
+    all_worker_trajectories = []
+
+    print(f"Distributing {N_walks} walks across {n_workers} workers...")
+    
+    with ProcessPoolExecutor(max_workers=n_workers) as executor:
+        futures = []
+        for i, n_i in enumerate(walks_per_task):
+            seed = None if base_seed is None else base_seed + 9973 * i
+            
+            futures.append(
+                executor.submit(
+                    target_func,
+                    W_tensor, R_tensor, V,
+                    K=K,
+                    N=n_i,
+                    seed=seed
+                )
+            )
+
+        for future in as_completed(futures):
+            try:
+                worker_trajectories = future.result()
+                successful_trials += 1
+                
+                # Append the worker's trajectories to the master list
+                all_worker_trajectories.append(worker_trajectories)
+                    
+            except Exception as e:
+                print(f"[ERROR] Worker failed during {walk_type} simulation: {e}")
+
+    if successful_trials == 0:
+        raise RuntimeError(f"All workers failed for walk_type '{walk_type}'.")
+
+    # Stack all results into one massive 2D array
+    final_trajectories_2d = np.concatenate(all_worker_trajectories, axis=0)
+    
+    # PyEMMA expects a list of 1D numpy arrays for its 'dtrajs' argument
+    pyemma_dtrajs = list(final_trajectories_2d)
+    
+    # Clear device memory if necessary
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+        
+    return pyemma_dtrajs
+
+    
+
+
+def generate_P_steps_fast_window(W, R, node_map, cfg, walk_type: str):
+    """
+    Generates transition matrices (P_steps) for hypergraph random walks.
+    Bypasses PyEMMA to directly compute the Overlapping Window Count (Method 2) via NumPy.
+    """
+    # Note: Adjust these config accessors if your cfg object requires dict notation
+    experiment_type = cfg.experiments.experiment_type
+    # K is the maximum lag time you want to extract matrices for
+    K = cfg['experiments'][experiment_type]['params']['K'] 
+    N = len(node_map)
+
+    # 1. Generate random walk trajectories
+    # raw_traj is a list of 1D numpy integer arrays
+    raw_traj = generate_trajectories_fast(W=W, R=R, node_map=node_map, cfg=cfg, walk_type=walk_type)    
+
+    # Initialize the master tensor to hold P matrices for all lags
+    estimators_list = np.zeros((K, N, N), dtype=np.float64)
+
+    print(f"\n[INFO] Trajectories generated. Computing windowed transition counts up to lag {K}...")
+
+    # Start at lag=1 (index 0 in estimators_list)
+    for lagtime in range(1, K + 1):
+        # 2. Extract overlapping pairs (x_t, x_{t+\tau}) across ALL trajectories simultaneously
+        all_starts = []
+        all_targets = []
+        
+        for traj in raw_traj:
+            if len(traj) > lagtime:
+                # This naturally creates the overlapping windows!
+                all_starts.append(traj[:-lagtime])
+                all_targets.append(traj[lagtime:])
+                
+        if not all_starts:
+            print(f"[WARNING] Lag {lagtime} is larger than the trajectory lengths. Stopping extraction.")
+            break
+            
+        # Concatenate into massive 1D arrays for vectorized processing
+        starts_arr = np.concatenate(all_starts)
+        targets_arr = np.concatenate(all_targets)
+        
+        # 3. Super-fast 2D Counting (The NumPy magic)
+        # We convert the 2D coordinates (start, target) into a 1D index
+        # This allows us to use np.bincount, which executes at pure C-speed
+        flat_indices = starts_arr * N + targets_arr
+        C_flat = np.bincount(flat_indices, minlength=N * N)
+        
+        # Reshape back to the N x N count matrix C_{ij}(\tau)
+        C = C_flat.reshape((N, N)).astype(np.float64)
+        
+        # 4. Row Normalization
+        row_sums = C.sum(axis=1, keepdims=True)
+        
+        # Check for disconnected nodes (nodes the walker never visited or got trapped in)
+        active_states = np.sum(row_sums > 0)
+        if active_states < N:
+            print(f"  - [WARNING] At lag {lagtime}, {N - active_states} nodes had no outbound transitions.")
+        else:
+            print(f"  - Estimated lag {lagtime} successfully.")
+        
+        # Divide by row sums to get probabilities. 
+        # np.where ensures that 0/0 becomes 0.0 instead of NaN.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            P = np.where(row_sums > 0, C / row_sums, 0.0)
+            
+        # Store in the list (lag 1 goes to index 0)
+        estimators_list[lagtime - 1] = P
+
+    return estimators_list
 
 
 
@@ -1684,6 +2058,270 @@ def simulate_random_walks_hyperwalk_fast(W, R, V, K, N, seed=None):
                 # 3. Aggregation (Directly increment matrix)
                 P_counts[step, v0, current_vertex] += 1
 
+                # 4. Sticky Logic (Non-Markovian)
+                # I restored the proper sticky formula here based on your earlier code.
+                # If you intentionally wanted p_keep = 0, you can comment this block out.
+                s = edge_sizes[current_edge]
+                p_keep = (s - 2.0) / s if s > 2.0 else 0.0
+                keep_edge = (rng.random() > p_keep)
+
+    return P_counts
+
+
+def simulate_random_walks_hyperwalk_sticky_directional(W, R, V, K, N, seed=None):
+    """
+    Context-Aware Hyperwalk: 
+    Preserves local hyperedge trapping (sticky logic) but forces non-backtracking 
+    momentum when transitioning between hyperedges.
+    """
+    if torch.is_tensor(W): W = W.cpu().numpy()
+    if torch.is_tensor(R): R = R.cpu().numpy()
+        
+    rng = np.random.default_rng(seed)
+    E = W.shape[1]
+
+    P_counts = np.zeros((K, V, V), dtype=np.uint32)
+
+    # -------- FAST PRECOMPUTE --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v_cumsum = [[] for _ in range(V)]
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)
+        incident_edges[v] = edges_v
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        probs = weights / s if s > 0 else np.full(edges_v.size, 1.0 / edges_v.size)
+        p_edge_given_v_cumsum[v] = np.cumsum(probs)
+
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e_cumsum = [[] for _ in range(E)]
+    edge_sizes = np.zeros(E, dtype=np.float64) 
+    
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        vertices_in_edge[e] = verts_e
+        edge_sizes[e] = len(verts_e)
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        probs = gammas / s if s > 0 else np.full(verts_e.size, 1.0 / verts_e.size)
+        p_vertex_given_e_cumsum[e] = np.cumsum(probs)
+
+    # -------- CONTEXT-AWARE SIMULATION LOOP --------
+    for v0 in range(V):
+        for _ in range(N):
+            current_vertex = v0
+            current_edge = None
+            previous_edge = None # Tracks the MACROSCOPIC history
+            keep_edge = False
+
+            for step in range(K):
+                # 1. Edge Draw (Transitioning Contexts)
+                if not keep_edge or current_edge is None:
+                    Ev = incident_edges[current_vertex]
+                    cum_probs = p_edge_given_v_cumsum[current_vertex]
+                    
+                    idx = np.searchsorted(cum_probs, rng.random())
+                    idx = min(idx, len(Ev) - 1) 
+                    next_edge = Ev[idx]
+                    
+                    # HYPEREDGE-LEVEL NON-BACKTRACKING:
+                    # If we are switching contexts, do not immediately U-turn to the previous hyperedge.
+                    if previous_edge is not None and len(Ev) > 1:
+                        max_rejections = 10
+                        rejections = 0
+                        # Reject if we draw the exact edge we just came from
+                        while next_edge == previous_edge and rejections < max_rejections:
+                            idx = np.searchsorted(cum_probs, rng.random())
+                            idx = min(idx, len(Ev) - 1)
+                            next_edge = Ev[idx]
+                            rejections += 1
+                    
+                    # Only update macroscopic history if we actually changed edges
+                    if current_edge is not None and next_edge != current_edge:
+                        previous_edge = current_edge 
+                        
+                    current_edge = next_edge
+
+                # 2. Vertex Draw (Local Context Exploration)
+                Ve = vertices_in_edge[current_edge]
+                cum_probs_v = p_vertex_given_e_cumsum[current_edge]
+                
+                idx_v = np.searchsorted(cum_probs_v, rng.random())
+                idx_v = min(idx_v, len(Ve) - 1)
+                current_vertex = Ve[idx_v]
+
+                # 3. Aggregation 
+                P_counts[step, v0, current_vertex] += 1
+
+                # 4. Sticky Logic (Preserving the Context)
+                s_size = edge_sizes[current_edge]
+                p_keep = (s_size - 2.0) / s_size if s_size > 2.0 else 0.0
+                keep_edge = (rng.random() > p_keep)
+
+    return P_counts
+
+
+
+
+def simulate_random_walks_hyperwalk_fast_trajectories(W, R, V, K, N, seed=None):
+    """
+    Highly optimized worker that tracks full trajectories instead of counts.
+    Returns a 2D numpy array of shape (V * N, K + 1) compatible with PyEMMA.
+    """
+    if torch.is_tensor(W):
+        W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+        
+    rng = np.random.default_rng(seed)
+    E = W.shape[1]
+
+    # Pre-allocate trajectory matrix
+    # Dimensions: (Total walks for this worker) x (Start node + K steps)
+    trajectories = np.empty((V * N, K + 1), dtype=np.int32)
+
+    # -------- FAST PRECOMPUTE: Cumulative Probabilities --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v_cumsum = [[] for _ in range(V)]
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)
+        incident_edges[v] = edges_v
+        
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        probs = weights / s if s > 0 else np.full(edges_v.size, 1.0 / edges_v.size)
+        
+        p_edge_given_v_cumsum[v] = np.cumsum(probs)
+
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e_cumsum = [[] for _ in range(E)]
+    edge_sizes = np.zeros(E, dtype=np.float64) 
+
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        vertices_in_edge[e] = verts_e
+        edge_sizes[e] = len(verts_e)
+
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        probs = gammas / s if s > 0 else np.full(verts_e.size, 1.0 / verts_e.size)
+        
+        p_vertex_given_e_cumsum[e] = np.cumsum(probs)
+
+    # -------- FAST SIMULATION LOOP --------
+    for v0 in range(V):
+        for n in range(N):
+            # Calculate the row index for this specific walk
+            traj_idx = v0 * N + n
+            
+            current_vertex = v0
+            trajectories[traj_idx, 0] = current_vertex  # Record starting node
+            current_edge = None
+            keep_edge = False
+
+            for step in range(K):
+                # 1. Edge Draw
+                if not keep_edge or current_edge is None:
+                    Ev = incident_edges[current_vertex]
+                    cum_probs = p_edge_given_v_cumsum[current_vertex]
+                    
+                    idx = np.searchsorted(cum_probs, rng.random())
+                    idx = min(idx, len(Ev) - 1) 
+                    current_edge = Ev[idx]
+
+                # 2. Vertex Draw
+                Ve = vertices_in_edge[current_edge]
+                cum_probs_v = p_vertex_given_e_cumsum[current_edge]
+                
+                idx_v = np.searchsorted(cum_probs_v, rng.random())
+                idx_v = min(idx_v, len(Ve) - 1)
+                current_vertex = Ve[idx_v]
+
+                # 3. Aggregation (Record the state in the trajectory matrix)
+                trajectories[traj_idx, step + 1] = current_vertex
+
+                # 4. Sticky Logic (Non-Markovian)
+                s = edge_sizes[current_edge]
+                p_keep = (s - 2.0) / s if s > 2.0 else 0.0
+                keep_edge = (rng.random() < p_keep)
+    return trajectories
+
+def simulate_random_walks_hyperwalk_simultaneous_fast(W, R, V, K, N, seed=None):
+    """
+    Highly optimized worker that tracks distributions directly in-place.
+    Uses Cumulative Probabilities and binary search for 10x faster sampling.
+    """
+    if torch.is_tensor(W):
+        W = W.cpu().numpy()
+    if torch.is_tensor(R):
+        R = R.cpu().numpy()
+        
+    rng = np.random.default_rng(seed)
+    E = W.shape[1]
+
+    # Pre-allocate counting matrix
+    P_counts = np.zeros((K, V, V), dtype=np.uint32)
+
+    # -------- FAST PRECOMPUTE: Cumulative Probabilities --------
+    incident_edges = [[] for _ in range(V)]
+    p_edge_given_v_cumsum = [[] for _ in range(V)]
+
+    for v in range(V):
+        edges_v = np.flatnonzero(W[v, :] > 0)
+        incident_edges[v] = edges_v
+        
+        weights = W[v, edges_v].astype(float)
+        s = weights.sum()
+        probs = weights / s if s > 0 else np.full(edges_v.size, 1.0 / edges_v.size)
+        
+        # Store cumsum for fast np.searchsorted
+        p_edge_given_v_cumsum[v] = np.cumsum(probs)
+
+    vertices_in_edge = [[] for _ in range(E)]
+    p_vertex_given_e_cumsum = [[] for _ in range(E)]
+    edge_sizes = np.zeros(E, dtype=np.float64) # Precompute sizes for sticky logic
+
+    for e in range(E):
+        verts_e = np.flatnonzero(R[e, :] > 0)
+        vertices_in_edge[e] = verts_e
+        edge_sizes[e] = len(verts_e)
+
+        gammas = R[e, verts_e].astype(float)
+        s = gammas.sum()
+        probs = gammas / s if s > 0 else np.full(verts_e.size, 1.0 / verts_e.size)
+        
+        p_vertex_given_e_cumsum[e] = np.cumsum(probs)
+
+    # -------- FAST SIMULATION LOOP --------
+    for v0 in range(V):
+        for _ in range(N):
+            current_vertex = v0
+            current_edge = None
+            keep_edge = False
+
+            for step in range(K):
+                # 1. Edge Draw
+                if not keep_edge or current_edge is None:
+                    Ev = incident_edges[current_vertex]
+                    cum_probs = p_edge_given_v_cumsum[current_vertex]
+                    
+                    # O(log d) fast draw replacing rng.choice
+                    idx = np.searchsorted(cum_probs, rng.random())
+                    # Clamp index to prevent rare float rounding boundary errors
+                    idx = min(idx, len(Ev) - 1) 
+                    current_edge = Ev[idx]
+
+                # 2. Vertex Draw
+                Ve = vertices_in_edge[current_edge]
+                cum_probs_v = p_vertex_given_e_cumsum[current_edge]
+                
+                idx_v = np.searchsorted(cum_probs_v, rng.random())
+                idx_v = min(idx_v, len(Ve) - 1)
+                current_vertex = Ve[idx_v]
+
+                # 3. Aggregation (Directly increment matrix)
+                #P_counts[step, v0, current_vertex] += 1
+                P_counts[step, v0, Ve] += 1
                 # 4. Sticky Logic (Non-Markovian)
                 # I restored the proper sticky formula here based on your earlier code.
                 # If you intentionally wanted p_keep = 0, you can comment this block out.
@@ -1849,3 +2487,83 @@ def simulate_random_walks_clique_fast(P_clique, K, N, seed=None):
                 P_counts[step, v0, current_vertex] += 1
 
     return P_counts
+
+
+
+def simulate_random_walks_clique_fast(P_clique, K, N, seed=None):
+    """
+    Highly optimized worker that tracks distributions directly in-place
+    for a standard memoryless Markovian node-to-node random walk.
+    
+    Parameters:
+    -----------
+    P_clique : np.ndarray or torch.Tensor (V, V)
+        The static row-stochastic transition matrix of the Clique expansion.
+    K : int
+        Maximum walk length.
+    N : int
+        Number of walks per node.
+    seed : int, optional
+        Random seed for reproducibility.
+        
+    Returns:
+    --------
+    P_counts : np.ndarray (K, V, V)
+        Raw hit counts for the simulated Markov chain.
+    """
+    if torch.is_tensor(P_clique):
+        P_clique = P_clique.cpu().numpy()
+        
+    rng = np.random.default_rng(seed)
+    V = P_clique.shape[0]
+
+    # Pre-allocate counting matrix
+    P_counts = np.zeros((K, V, V), dtype=np.uint32)
+
+    # -------- FAST PRECOMPUTE: Cumulative Probabilities --------
+    # For a standard Markov chain, we isolate the non-zero transitions
+    # directly from the static pairwise matrix.
+    neighbors = [[] for _ in range(V)]
+    p_trans_cumsum = [[] for _ in range(V)]
+
+    for v in range(V):
+        # Identify valid neighbors (non-zero probability)
+        neigh_v = np.flatnonzero(P_clique[v, :] > 0)
+        neighbors[v] = neigh_v
+        
+        # Extract and verify probabilities
+        probs = P_clique[v, neigh_v].astype(float)
+        s = probs.sum()
+        
+        # Strict normalization guard
+        if s > 0:
+            probs = probs / s 
+        else:
+            probs = np.full(neigh_v.size, 1.0 / neigh_v.size)
+            
+        # Store cumsum for O(log d) sampling
+        p_trans_cumsum[v] = np.cumsum(probs)
+
+    # -------- FAST SIMULATION LOOP --------
+    for v0 in range(V):
+        for _ in range(N):
+            current_vertex = v0
+
+            for step in range(K):
+                # 1. Memoryless Node Draw
+                neigh = neighbors[current_vertex]
+                cum_probs = p_trans_cumsum[current_vertex]
+                
+                # O(log d) fast draw
+                idx = np.searchsorted(cum_probs, rng.random())
+                idx = min(idx, len(neigh) - 1) # Clamp against rare float boundary issues
+                
+                current_vertex = neigh[idx]
+
+                # 2. Aggregation (Directly increment matrix)
+                P_counts[step, v0, current_vertex] += 1
+
+    return P_counts
+
+
+

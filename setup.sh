@@ -7,12 +7,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_YML_PATH="$SCRIPT_DIR/environment.yml"
 
 # Create a new conda environment using the environment.yml file
-echo "Creating the HyperDN conda environment..."
-conda env create -f "$ENV_YML_PATH"
+#echo "Creating the HyperDN conda environment..."
+#conda env create -f "$ENV_YML_PATH"
 
 # Activate the environment
-echo "Activating the HyperDN environment..."
-conda activate "HyperDN"
+#echo "Activating the HyperDN environment..."
+#conda activate "HyperDN"
 
 # Verify installation of dependencies
 echo "Verifying installed packages..."
