@@ -1,5 +1,5 @@
-network_name: email-eu #Type of hypergraph to instantiate
-dataset_name: email-eu #Name of the dataset to be used. Choose among the list:
+network_name: synthetic_heterogeneous_watts_strogatz_hypergraph_config16 #Type of hypergraph to instantiate
+dataset_name: synthetic_heterogeneous_watts_strogatz_hypergraph_config16 #Name of the dataset to be used. Choose among the list:
 # [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
 # US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
 # co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph, contact-high-school]
