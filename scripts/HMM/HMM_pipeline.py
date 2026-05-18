@@ -5,6 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 from src.utils.utils import (
     generate_connected_Em_Eo_split_from_H_list,
 )
+from src.utils.NMC_utils import generate_P_steps_fast_window
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from src.utils.HMM.condition_likehood_comparison import evaluate_trajectories, evaluate_temporal_emp_trajectories, run_hmm_pipeline
 from src.utils.socio_patterns.sp_utils import structural_hmm_impossibility, load_contacts_window, load_contacts, check_edge_multiplicity, extract_sociopatterns_trajectories, run_ck_test, check_hyperedge_persistence_sociopatterns_cohesion, extract_maximal_empirical_trajectories, build_temporal_hypergraph, get_transition_matrix, plot_temporal_edge_distribution, run_methodological_autopsy, build_temporal_hypergraph_truncated, extract_cohort_trajectories_by_index, extract_focal_person_trajectories, run_hmm_test
@@ -12,8 +13,10 @@ from src.utils.messaging.m_utils import run_coauthorship_hmm_test, check_hypered
 from src.utils.HMM.empirical_MLE import learn_transition_table, evaluate_with_learned_T, diagnose_hyperedge_routing_rule, run_sociopatterns_hmm_test, learn_T_from_trajectories, evaluate_sociopatterns_trajectories, run_coauthorship_hmm_test_causal
 from src.utils.transport_networks.london_tube import load_local_london_tube_data, build_tube_hypergraph, extract_train_trajectories
 from src.utils.biology.biology_utils import run_kegg_hmm_test
+from src.utils.cables.cables import generate_causal_trajectories_from_cables, convert_traj
 #from src.utils.statsbomb.statsbomb_utils import run_full_pipeline, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_empirical_transition_matrices_per_team, extract_strict_trajectories, enforce_global_core_set, run_hyperedge_hmm_cv, run_full_cv_analysis, sanity_check
-from src.utils.statsbomb.statsbomb_faster import run_full_pipeline,run_synthetic_positive_control, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_empirical_transition_matrices_per_team, extract_strict_trajectories, enforce_global_core_set
+from src.utils.statsbomb.statsbomb_faster_HMM_SB import plot_dual_compositions, train_and_visualize_hmm, test_episodic_memory, run_meta_analysis_full_pipeline, concatenate_matches, get_team_events_from_json, run_full_pipeline, load_and_concatenate_matches, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_empirical_transition_matrices_per_team, extract_strict_trajectories, enforce_global_core_set, get_team_trajectories
+from src.utils.statsbomb.plot_utils import plot_dual_half_with_hmm_flow, export_matrices_for_latex
 from src.utils.MSM import generate_trajectories_fast, compute_clique_P
 from src.utils.utils import random_walk_P_from_hyperedges
 from src.utils.MSM import execute_vamp_ck_test, plot_and_label_ck_test, compute_vamp_timescales_analysis, compute_and_plot_implied_timescales
@@ -21,69 +24,162 @@ from typing import List, Optional
 import numpy as np
 from pathlib import Path
 import pandas as pd
+from collections import Counter
+import xgi
+import json
+from omegaconf import OmegaConf
 
+def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
+    """
+    Orchestrates the parallel execution of HMM trials.
+    Unpacks the configuration here to prevent pickling complex DictConfigs.
+    """
 
-def run_HMM_MLE(
-    H, 
-    edge_role_mapping, 
-    cfg,
-    num_folds,
-    ratio_split,
-    walk_type: str,
-    experiment_type: str, 
-    seeds: Optional[List[int]] = None
-    ):
-    ### Generate Eo and Em splits for each trial ###
-    splits = generate_connected_Em_Eo_split_from_H_list(H, num_folds=num_folds, ratio=ratio_split,seeds=seeds,cfg=cfg)
+    """
+    star_edge_list = [
+        [0, 1, 2, 3, 4],
+        [0, 5, 6, 7, 8],
+        [0, 9, 10, 11, 12],
+        [0, 13, 14, 15, 16],
+        [0, 17, 18, 19, 20],
+        [0, 21, 22, 23, 24],
+        [0, 25, 26, 27, 28],
+        [0, 29, 30, 31, 32],
+        [0, 33, 34, 35, 36],
+        [0, 37, 38, 39, 40],
+        [0, 41, 42, 43, 44]
+    ]
+    
+    
+
+    # Instantiate directly
+    H = xgi.Hypergraph(star_edge_list)
+    H = [H]
+    
     print('DONE')
+    """
+    raw_params = cfg.experiments[experiment_type]['params']
+    params = OmegaConf.to_container(raw_params, resolve=True)
+    
+    K_states   = params.get('K')
+    K_range    = params.get('K_range')
+    n_iter_hmm = params.get('n_iter_hmm')
+    n_iter_sb  = params.get('n_iter_sb')
+    lr_T       = params.get('lr_T')
+    lr_S       = params.get('lr_S')
+    lam_S      = params.get('lam_S')
+    lam_T      = params.get('lam_T')
+    walk_len   = params.get('walk_length')
+    walk_type  = params.get('walk_type')
+    p_stay     = params.get('p_stay')
+    N_walks    = params['N_walks']
+    val_ratio  = params.get('val_ratio')
+    test_ratio = params.get('test_ratio')
+    n_folds    = params.get('n_folds')
+    hmm_eval_every = params.get('hmm_eval_every')
+    hmm_patience = params.get('hmm_patience')
+    hmm_val_tol = params.get('hmm_val_tol')
+    sb_eval_every = params.get('sb_eval_every')
+    sb_patience = params.get('sb_patience')
+    sb_val_tol = params.get('sb_val_tol')
 
-    experiment_type = cfg['experiments']['experiment_type']
-    output_path = cfg['experiments'][experiment_type]['output_path'] #access it before sending to workers to avoid interpolation config problems
-
-
-
-    ### PARAMETERS
-
-    K = cfg.experiments[experiment_type]['params']['walk_length']
-    #N = cfg['networks'][dataset]['n']
-    N = len(H[0].nodes)
-    N_walks = cfg.experiments[experiment_type]['params']['N_walks']
-    lagtime = cfg.experiments[experiment_type]['params']['lagtime']
-    max_n = cfg.experiments[experiment_type]['params']['max_n']
-    ratio_traj = cfg.experiments[experiment_type]['params']['ratio_traj']
-    save_path = cfg.experiments[experiment_type]['output_path']
-
-
+    raw_save_path = Path(cfg.experiments[experiment_type]['output_path'])
+    if raw_save_path.name.isdigit():
+        base_save_path = raw_save_path.parent
+    else:
+        base_save_path = raw_save_path
 
     all_results = []
+    
+    # 3. Expanded loop to handle file saving
     with ProcessPoolExecutor() as executor:
-        futures = [
-            executor.submit(
-                single_trial_HMM_MLE__splits, split,
-                edge_role_mapping, cfg,
-                trial=trial,
-                output_path=output_path,
+        futures = []
+        for seed in seeds:
+            # Define the exact path for this specific seed
+            seed_save_path = base_save_path / str(seed)
+            
+            # Ensure the directory exists BEFORE writing the file or submitting the job
+            seed_save_path.mkdir(parents=True, exist_ok=True)
+            
+            # Bundle the parameters into a dictionary
+            trial_params = {
+                "seed": seed,
+                "K_states": K_states,
+                "K_range": K_range,
+                "n_iter_hmm": n_iter_hmm,
+                "n_iter_sb": n_iter_sb,
+                "lr_T": lr_T,
+                "lr_S": lr_S,
+                "lam_S": lam_S,
+                "lam_T": lam_T,
+                "val_ratio": val_ratio,
+                "test_ratio": test_ratio,
+                "n_folds": n_folds,
+                "walk_type": walk_type,
+                "p_stay": p_stay,
+                "walk_length": walk_len,
+                "N_walks": N_walks,
+                "hmm_eval_every": hmm_eval_every,
+                "hmm_patience": hmm_patience,
+                "hmm_val_tol": hmm_val_tol,
+                "sb_eval_every": sb_eval_every,
+                "sb_patience": sb_patience,
+                "sb_val_tol": sb_val_tol,
+
+            }
+
+            # --- SAVE THE FILE ---
+            # Save as JSON (Recommended for easy parsing later)
+            param_file_path = seed_save_path / "experiment_parameters.json"
+            with open(param_file_path, "w") as f:
+                json.dump(trial_params, f, indent=4)
+            
+            # Optional: If you strictly want a raw .txt file instead of .json, use this:
+            # text_file_path = seed_save_path / "experiment_parameters.txt"
+            # with open(text_file_path, "w") as f:
+            #     for key, value in trial_params.items():
+            #         f.write(f"{key}: {value}\n")
+            # ---------------------
+
+            # Submit the job to the worker
+            future = executor.submit(
+                single_trial_HMM_MLE__splits, 
+                H=H,
+                edge_role_mapping=edge_role_mapping, 
+                seed=seed, 
+                K=K_states,
+                K_range=K_range,
+                n_iter_hmm=n_iter_hmm,
+                n_iter_sb=n_iter_sb,
+                lr_T=lr_T,
+                lr_S=lr_S,
+                lam_S=lam_S,
+                lam_T=lam_T,
+                val_ratio=val_ratio,
+                test_ratio=test_ratio,
+                n_folds=n_folds,
                 walk_type=walk_type,
-                experiment_type = experiment_type,
-                K = K,
-                N = N,
-                N_walks = N_walks,
-                lagtime = lagtime,
-                max_n=max_n,
-                ratio_traj=ratio_traj,
-                save_path = save_path,
+                p_stay=p_stay,
+                walk_length=walk_len,
+                N_walks=N_walks,
+                hmm_eval_every=hmm_eval_every,
+                hmm_patience=hmm_patience,
+                hmm_val_tol=hmm_val_tol,
+                sb_eval_every=sb_eval_every,
+                sb_patience=sb_patience,
+                sb_val_tol=sb_val_tol,
+                save_path=str(seed_save_path),
+                cfg=cfg,
             )
-            for trial, split in enumerate(splits)
-        ]
+            futures.append(future)
+        
+        # Collect results
         for future in futures:
             try:
                 result = future.result() 
                 all_results.append(result)
             except Exception as e:
                 print(f"Process failed with error: {e}")
-
-
-
 
 def run_Emp_HMM_MLE(
     cfg,
@@ -187,80 +283,119 @@ def run_Emp_HMM_MLE(
     
     
 
-
-def single_trial_HMM_MLE__splits(split_list, edge_role_mapping, cfg, trial,output_path, walk_type, experiment_type, K, N, N_walks, lagtime, max_n, ratio_traj,  save_path):
+def single_trial_HMM_MLE__splits(
+    H, edge_role_mapping, seed,
+    K, K_range, n_iter_hmm, n_iter_sb, lr_T, lr_S, lam_S, lam_T, 
+    val_ratio, test_ratio, n_folds, sb_eval_every, sb_patience,
+    sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol,
+    walk_type, p_stay, walk_length, N_walks, save_path, cfg
+):
     """
-    Run a standard Markov Models pipeline to identify the lag times for a list of 
-    Non-Markovian processes on hypergraph configuration
+    Worker function executed in parallel for each seed.
+    Receives only explicit, primitive parameters.
     """
     import os
     import xgi
-    from collections import Counter
+    from pathlib import Path
+    
+    save_path = Path(save_path)
+    save_path.mkdir(parents=True, exist_ok=True)
 
-    # Setup experiment scoring parameters
-    trial_spectral_data = []
-    output_dir = Path(output_path).parent
+    for split_idx, H_split in enumerate(H):
+        if split_idx == 0:
+            print(f"\n=== Processing Split {split_idx} | Seed {seed} ===")
 
-    for split_idx, split in enumerate(split_list):
-        if split_idx == 10:
-            print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
-
-            Eo, Em = split
-
+            Eo = H_split.edges.members()
+            print("Eo",Eo)
             ##### Sanity checks ##### 
             Heo = xgi.Hypergraph()
             Heo.add_edges_from(Eo)
             N = len(Heo.nodes)
-            ## Check connectivity of Eo
+            
             components = list(xgi.connected_components(Heo))
             if len(components) > 1:
-                raise ValueError(
-                    f"Hypergraph Eo is not connected. Number of components: {len(components)}"
-                )
+                raise ValueError(f"Hypergraph Eo is not connected. Components: {len(components)}")
 
-            ## Check for duplicate edges in Eo
             all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
             duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
             if duplicates:
-                raise ValueError(
-                    f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
-                    "This is not allowed."
-                )
-            ## Check that non edge is empty
+                raise ValueError(f"Eo contains duplicate hyperedges: {duplicates}.")
             if any(len(e) == 0 for e in all_edges):
-                raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
+                raise ValueError("Eo contains empty hyperedges.")
             if any(len(e) == 1 for e in all_edges):
-                raise ValueError("Eo_raw contains singleton hyperedges. This is not allowed.")
+                raise ValueError("Eo contains singleton hyperedges.")
             
             ### Build the edge map and node map #### 
             Eo = canonicalize_edge_list(Eo)    
             edge_map, node_map = build_maps(Eo)
-            Em = canonicalize_edge_list(Em)
 
-
-            print("Generating Random Walk Matrices R and W")
+            print("Generating Random Walk Matrices R and W...")
+            # Assuming cfg was only used to pass ratio_split or similar inside this function previously.
+            # If random_walk_P_from_hyperedges requires a cfg, you must refactor it to accept primitives too.
             _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
-
-            P_clique = compute_clique_P(R=R, W=W)
-
-
 
 
             ## GENERATE NON MARKOVIAN TRAJECTORIES 
-            raw_traj = generate_trajectories_fast(W=W, R=R, N_walks=N_walks, K=K, node_map=node_map, cfg=cfg, walk_type=walk_type)    
+            # Note: Passed walk_length here explicitly
+            raw_traj = generate_trajectories_fast(W=W, R=R, N_walks=N_walks, K=walk_length, node_map=node_map, walk_type=walk_type, p_stay=p_stay, cfg=cfg, seed=seed)    
+
+            print('Generated Propagators')
+            # Same here: ensure generate_P_steps_fast_window accepts the primitives
+            P = generate_P_steps_fast_window(W=W, R=R, K=walk_length, node_map=node_map, walk_type=walk_type, raw_traj=raw_traj, cfg=cfg)
+
+
+            print('Markovian Clique Transition Matrix Generated')
+            compute_and_plot_implied_timescales( 
+                C_tensor=P,
+                save_path=str(save_path / "CK-test"), # Use the dynamic seed path
+                split=0
+            )
+
             print("Observed Trajectories computed")
-            run_full_pipeline(trajectories=raw_traj,n_vertices=len(node_map),null_mode='both',n_folds=2, K_range=np.arange(25,26),n_iter=400,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/statsbomb/watts_strogatz/")
 
+            # 1. Execute Visualization using the explicitly passed parameters
+            train_and_visualize_hmm(
+                R=R, 
+                trajectories=raw_traj,
+                node_map=node_map, 
+                val_ratio=val_ratio,
+                n_folds=n_folds,  
+                n_iter_hmm=n_iter_hmm,
+                n_iter_sb=n_iter_sb, 
+                lr_T=lr_T,
+                lr_S=lr_S,
+                lam_S=lam_S, 
+                lam_T=lam_T,
+                K=K, 
+                seed=seed, 
+                save_path=str(save_path),
+                sb_eval_every=sb_eval_every,
+                sb_patience=sb_patience,
+                sb_val_tol=sb_val_tol,
+                hmm_eval_every=hmm_eval_every,
+                hmm_patience=hmm_patience,
+                hmm_val_tol=hmm_val_tol,
 
+            )
             """
-            print(max(node_map.values()))
-
-            P_clique = compute_clique_P(R=R, W=W)
-            P_hyper = compute_NMC_operators(raw_traj=raw_traj,N=N, K_max=K)
-            evaluate_trajectories(trajectories = raw_traj, R=R, W=W, P_clique=P_clique, save_path=save_path)
+            # 2. Execute Pipeline using the explicitly passed parameters
+            run_full_pipeline(
+                trajectories=raw_traj,
+                n_vertices=len(node_map), 
+                test_ratio=test_ratio, 
+                val_ratio=val_ratio, 
+                n_iter_hmm=n_iter_hmm,
+                n_iter_sb=n_iter_sb, 
+                lr_T=lr_T,
+                lr_S=lr_S,
+                lam_S=lam_S, 
+                lam_T=lam_T, 
+                K_range=np.arange(K_range[0],K_range[1]), 
+                n_folds=n_folds,
+                seed=seed # Pass the seed to ensure deterministic CV splits!
+            )
             """
-        # Return the concatenated spectral results for this trial
-    return pd.concat(trial_spectral_data, ignore_index=True)
+    return {"seed": seed, "status": "completed"}
 
 
 
@@ -454,18 +589,68 @@ def run_football_HMM(
     experiment_type: str, 
     ):
 
-    event_df = load_match(data_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/15946.json")
+    """
+    argentina_events, arg_match_ids = get_team_events(target_team_name="Argentina", 
+                                                    competition_id=43, 
+                                                    season_id=106)
+    
+    data_paths = [
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/15946.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19746.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19733.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19722.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19717.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19716.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/19714.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/18237.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/16073.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/16029.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/16023.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/16010.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/15973.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/15956.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/265866.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/265866.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/266230.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/266986.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/267533.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/267576.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/267274.json",
+       "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/266670.json",
 
+    ]
+    
+    run_meta_analysis_full_pipeline(
+        events_folder_path="/home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/",
+        target_team_name="Athletic Club",
+        n_iter_hmm=5000,n_iter_sb=2000, lr_T=1e-2,lr_S=None,lam_S=1e-3, lam_T=1e-2, K_range=np.arange(1,14), max_matches=5,
+        save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/matches")
+    """
 
-    passes_trajectories = extract_strict_trajectories(event_df) ## OK 
-
-    node_map, reverse_node_map = create_node_maps_from_trajectories(passes_trajectories) ## OK
-
-    print(f"Total unique players found: {len(node_map)}")
-
+    """
+    ### BARCELONA 
+    
+    passes_trajectories, node_map_barca, rev_map = get_team_trajectories(
+        target_team_name="Barcelona",
+        events_folder_path="/home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/",
+        use_roles=True,
+        target_formation=433,
+        max_matches=30
+    )
+    n_vertices = len(node_map_barca)
+    print(f"Total unique players found: {len(node_map_barca)}")
+    for i, trajectory in enumerate(passes_trajectories['player_trajectory'].head(5)):
+        print(f"Trajectory {i+1}:")
+        print(trajectory)
+        print("-" * 40)
 
     # 1. Generate the raw count tensors (propagators) up to lag K=5
-    propagators, team_masks, team_raw_traj = build_empirical_transition_matrices_per_team(passes_trajectories, node_map, K=15) ## OK 
+    propagators, masks, raw_traj = build_empirical_transition_matrices_per_team(
+        trajectory_df=passes_trajectories,
+        node_map=node_map_barca,
+        K=15
+    )
+
 
 
     # 2. ENFORCE THE GLOBAL CORE SET (The crucial new step)
@@ -480,33 +665,81 @@ def run_football_HMM(
     )
 
 
-    #### HMM PIPELINE
-    """
-    results = sanity_check(
-        n_vertices=14,        # same as Barcelona
-        K_fit=3,              # your best K
-        n_trajectories=300,
-        n_iter=500,
-    )
+
+    #run_synthetic_positive_control()
+    trajs_barca = [traj.tolist() for traj in raw_traj["Barcelona"]]
+    #test_episodic_memory(trajectories=trajs,n_vertices=n_vertices, n_iter_hmm=5000,n_iter_sb=2000, lr_T=1e-2,lr_S=None,lam_S=1e-3, lam_T=1e-2, K=5,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/matches")
+    hmm_res_barca, sb_res = train_and_visualize_hmm(trajectories=trajs_barca,node_map=node_map_barca, n_iter_hmm=5000,n_iter_sb=2000, lr_T=5e-3,lr_S=5e-3,lam_S=0, lam_T=0, K=4,seed=42)
+
     
 
-    result = run_hyperedge_hmm_cv(
-        passes_trajectories,
-        node_map['Barcelona'],
-        K_range=[2, 3, 4, 5, 6, 7],
-        n_folds=7,
-        n_iter=500,
-        lr_H=0.05,
-
-    )
-
-    run_full_cv_analysis(
-        result,
-        reverse_node_map=reverse_node_map['Barcelona'],
-        save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/statsbomb/"
-    )
-
     """
-    #run_synthetic_positive_control()
+    ## MADRID 
+    
+    passes_trajectories_madrid, node_map_madrid, rev_map = get_team_trajectories(
+        target_team_name="Atlético Madrid",
+        events_folder_path="/home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/",
+        use_roles=True,
+        target_formation=442,
+        max_matches=30
+    )
+    n_vertices = len(node_map_madrid)
+    print(f"Total unique players found: {len(node_map_madrid)}")
+    for i, trajectory in enumerate(passes_trajectories_madrid['player_trajectory'].head(5)):
+        print(f"Trajectory {i+1}:")
+        print(trajectory)
+        print("-" * 40)
 
-    run_full_pipeline(trajectories=team_raw_traj['Barcelona'],n_vertices=len(node_map['Barcelona']),null_mode='both',K_range=np.arange(1,10),n_folds=10, n_iter=500,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/statsbomb/", lam=0.01, verbose=True)
+    # 1. Generate the raw count tensors (propagators) up to lag K=5
+    propagators, masks, raw_traj = build_empirical_transition_matrices_per_team(
+        trajectory_df=passes_trajectories_madrid,
+        node_map=node_map_madrid,
+        K=15
+    )
+    trajs_madrid = [traj.tolist() for traj in raw_traj["Atlético Madrid"]]
+
+    hmm_res_madrid, sb_res = train_and_visualize_hmm(trajectories=trajs_madrid,node_map=node_map_madrid, n_iter_hmm=5000,n_iter_sb=2000, lr_T=5e-3,lr_S=5e-3,lam_S=0, lam_T=0, K=3,seed=42)
+
+
+    #test_episodic_memory(trajectories=trajs,n_vertices=n_vertices, n_iter_hmm=5000,n_iter_sb=2000, lr_T=1e-2,lr_S=None,lam_S=1e-3, lam_T=1e-2, K=5,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/matches")
+
+
+    #S_matrices = (hmm_res_barca["S"], hmm_res_madrid["S"])
+    #T_matrices = (hmm_res_barca["T"], hmm_res_madrid["T"])
+    #B_matrices = (hmm_res_barca["B"], hmm_res_madrid["B"])
+    #node_maps = (node_map_barca, node_map_madrid)
+
+    #plot_dual_half_with_hmm_flow(json_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/statsbomb/16073.json", team_names=("Barcelona", "Atlético Madrid"), S_list=S_matrices, T_list=T_matrices, B_list=B_matrices, node_maps=node_maps, save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/tactical_flow.png")
+
+    #export_matrices_for_latex( team_names=("Barcelona", "Atletico Madrid"), S_list=S_matrices, T_list=T_matrices, node_maps=node_maps, output_dir="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/latex_matrices/")
+
+
+    #run_full_pipeline(trajectories=trajs_madrid,n_vertices=n_vertices, test_ratio=0.20, val_ratio=0.10, n_iter_hmm=6000,n_iter_sb=6000,n_folds=10, lr_T=5e-3,lr_S=5e-3,lam_S=0, lam_T=0, K_range=np.arange(1,24),seed=72)
+    
+    
+
+
+def run_cables_HMM(
+    cfg,
+    experiment_type: str, 
+    ):
+
+
+    all_trajectories, active_paths, node_map = generate_causal_trajectories_from_cables(
+        cfg.networks.input_dir, cfg.networks.dataset_name, cfg, max_traj=50000, min_length=10
+    )
+    print('all traj',all_trajectories)
+    n_vertices = len(node_map)
+    print(f"Total unique embassies/consulates found: {len(node_map)}")
+    for i, trajectory in enumerate(all_trajectories[:5]):
+        print(f"Trajectory {i+1}:")
+        print(trajectory)
+        print("-" * 40)
+
+    all_traj = convert_traj(all_trajectories, node_map)
+
+    print('all traj', all_traj[:5])
+    #run_synthetic_positive_control()
+    #test_episodic_memory(trajectories=trajs,n_vertices=n_vertices, n_iter_hmm=5000,n_iter_sb=2000, lr_T=1e-2,lr_S=None,lam_S=1e-3, lam_T=1e-2, K=5,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/matches")
+    train_and_visualize_hmm(trajectories=all_traj,node_map=node_map, n_iter_hmm=6000,n_iter_sb=6000, lr_T=5e-3,lr_S=None,lam_S=0, lam_T=0, K=6,seed=72)
+    run_full_pipeline(trajectories=all_traj,n_vertices=n_vertices, test_ratio=0.20, n_iter_hmm=6000,n_iter_sb=6000,n_folds=10, lr_T=5e-3,lr_S=5e-3,lam_S=1e-1, lam_T=1e-1, K_range=np.arange(1,24),seed=72)

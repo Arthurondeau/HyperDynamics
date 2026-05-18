@@ -1,265 +1,215 @@
-def check_hmm_viability_cables(
-    cables_with_ID,
-    cable_dates,
-    delta_t_days = 30,
-    min_cables   = 3,
-    n_walkers    = 300,
-    max_steps    = 30,
-    train_ratio  = 0.7,
-    k_max        = 20,
-    seed         = 42,
-):
+from src.utils.scrapping import mapping_variations_clean
+from src.utils.hypergraph_utils import parse_year_range, extract_year_from_cable_date
+import pandas as pd
+import os
+
+def generate_causal_trajectories_from_cables(path_folder, dataset_name, cfg, max_traj, min_length):
     """
-    Tests HMM viability on diplomatic cable data.
-
-    TRAJECTORY DEFINITION:
-        A cable is sent FROM entity A TO {B, C, D}.
-        The token moves: A → B (or C or D, one recipient).
-        If B then sends another cable within delta_t days,
-        the token follows: B → next_recipient.
-        And so on.
-
-    Node      = diplomatic entity (embassy, office, city)
-    Hyperedge = full cable distribution list {sender ∪ recipients}
-    Hidden state at step t = full cable that produced hop t→t+1
-
-    Memory kernel tests:
-        Knowing the full distribution list of the current cable
-        predicts who the next cable goes to, beyond knowing
-        who the current sender typically contacts.
+    Takes the raw cables dataframe and configuration, applies the exact entity 
+    cleaning rules, and generates causal multi-hop trajectories over time.
     """
-    rng = np.random.default_rng(seed)
 
-    # ── 1. Parse cables into structured format ─────────────────
-    # posts[idx] = (timestamp_int, frozenset_all, sender, frozenset_receivers)
-    print("Parsing cables...")
-    posts = []  # (t, all_entities, sender, receivers)
 
-    for cable_id, entity_dict in cables_with_ID.items():
-        t = cable_dates.get(cable_id)
-        if t is None:
-            continue
-        t_int = t.toordinal() if hasattr(t, 'toordinal') else int(t)
+    print('Loading dataset from folder:', path_folder)
+    csv_files = [f for f in os.listdir(path_folder) if f.endswith('.csv')]
+    
+    if len(csv_files) != 1:
+        raise ValueError(f"The folder must contain exactly one CSV file, but found {len(csv_files)}.")
 
-        # Separate senders and receivers
-        senders   = frozenset(e for e, dirs in entity_dict.items()
-                              if 'From' in dirs)
-        receivers = frozenset(e for e, dirs in entity_dict.items()
-                              if 'To' in dirs)
-        all_ents  = senders | receivers
+    file_path = os.path.join(path_folder, csv_files[0])
+    dataframe = pd.read_csv(file_path)
+    
+    if dataset_name in ['US_Cables_Clean_City', 'US_Cables_Clean_City_Ind', 'US_Cables_Clean_City_test', 'US_Cables_Unclassified']:
+        (
+            variation_to_country_from,
+            variation_to_city_from,
+            variation_to_country_to,
+            variation_to_city_to,
+            variation_to_us_office,
+            all_countries_from,
+            all_cities_from,
+            all_countries_to,
+            all_cities_to,
+            all_us_offices_from,
+            all_us_offices_to,
+        ) = (
+            result := mapping_variations_clean()
+        ).values()
+        
+        # Sorting block
+        all_countries_from = sorted(all_countries_from)
+        all_countries_to = sorted(all_countries_to)
+        all_cities_from = sorted(all_cities_from)
+        all_cities_to = sorted(all_cities_to)
+        all_us_offices_from = sorted(all_us_offices_from)
+        all_us_offices_to = sorted(all_us_offices_to)
+        
+        counter_group_irregularities = 0
+        irregularities = []
+        temporal_cables = [] # NEW: Stores valid cables with exact parsed dates
 
-        if len(senders) == 0 or len(receivers) == 0 or len(all_ents) < 2:
-            continue
+        timespan = cfg['networks'][dataset_name]['timespan']
+        print('timespan', timespan)
+        start_year, end_year = parse_year_range(timespan)
 
-        posts.append((t_int, all_ents, senders, receivers))
+        if dataset_name == 'US_Cables_Unclassified':
+            # Filter out rows with 'Current Classification' not in the allowed values
+            dataframe = dataframe[dataframe['Current Classification'].isin(['UNCLASSIFIED', 'UNCLASSIFIED,FOR OFFICIAL USE ONLY'])]
+        
+        for _, cable in dataframe.iterrows():
+            date_str = cable.get('Date')  
+            year = extract_year_from_cable_date(date_str)
 
-    posts.sort(key=lambda x: x[0])
-    print(f"Valid cables             : {len(posts)}")
+            if year is not None and start_year <= year <= end_year:
+                cable_entities_dict = {}
+                canonical_id = cable.get('Canonical ID', 'UNKNOWN_ID')
+                
+                for direction in ['From', 'To']:
+                    raw_value = str(cable.get(direction, ''))
+                    raw_entities = [e.strip() for e in raw_value.split('|') if e.strip()]
+                    
+                    for raw_e in raw_entities:
+                        matched = False
+                        matched_entity = None
+                        e = raw_e.strip()
+                        
+                        # Step 1: Known sets
+                        if direction == 'From':
+                            if e in all_us_offices_from:
+                                matched_entity = e
+                                matched = True
+                        else:
+                            if e in all_us_offices_to:
+                                matched_entity = e
+                                matched = True
+                        if matched:
+                            if matched_entity in cable_entities_dict:
+                                if direction not in cable_entities_dict[matched_entity]:
+                                    cable_entities_dict[matched_entity].append(direction)
+                            else:
+                                cable_entities_dict[matched_entity] = [direction]
+                            continue
 
-    # ── 2. Build per-entity timeline ───────────────────────────
-    # by_sender[v]   = sorted [(t, post_idx)] — cables WHERE v IS SENDER
-    # by_entity[v]   = sorted [(t, post_idx)] — ALL cables containing v
-    by_sender = defaultdict(list)
-    by_entity = defaultdict(list)
+                        # Step 2: Variation mappings
+                        if e in variation_to_city_from:
+                            matched_entity = variation_to_city_from[e]
+                            matched = True
+                        elif e in variation_to_city_to:
+                            matched_entity = variation_to_city_to[e]
+                            matched = True
+                        elif e in variation_to_us_office:
+                            matched_entity = variation_to_us_office[e]
+                            matched = True
 
-    for idx, (t, all_ents, senders, receivers) in enumerate(posts):
-        for s in senders:
-            by_sender[s].append((t, idx))
-        for e in all_ents:
-            by_entity[e].append((t, idx))
+                        if matched:
+                            if matched_entity in cable_entities_dict:
+                                if direction not in cable_entities_dict[matched_entity]:
+                                    cable_entities_dict[matched_entity].append(direction)
+                            else:
+                                cable_entities_dict[matched_entity] = [direction]
+                            continue
 
-    for d in [by_sender, by_entity]:
-        for k in d:
-            d[k].sort(key=lambda x: x[0])
+                        # Step 3: Partial match fallback using in-string matching
+                        if direction == 'From':
+                            matches = [city for city in all_cities_from if city in e]
+                        else:
+                            matches = [city for city in all_cities_to if city in e]
+                        matched_city = min(matches, key=len) if matches else None
+                        if matched_city:
+                            matched_entity = matched_city
+                            matched = True
+                            
+                        if matched:
+                            if matched_entity in cable_entities_dict:
+                                if direction not in cable_entities_dict[matched_entity]:
+                                    cable_entities_dict[matched_entity].append(direction)
+                            else:
+                                cable_entities_dict[matched_entity] = [direction]
+                            continue
 
-    print(f"Unique entities          : {len(by_entity)}")
+                        # Step 5: Final warning only if nothing matched
+                        if not matched and raw_e != '-- N/A or Blank --':
+                            irregularities.append(raw_e)
 
-    # ── 3. Quick diagnostics ───────────────────────────────────
-    degree     = np.array([len(v) for v in by_entity.values()])
-    frac_multi = (degree > 1).mean()
-    print(f"frac_multi               : {frac_multi:.4f}")
-    print(f"Mean cables/entity       : {degree.mean():.1f}")
-    print(f"Max  cables/entity       : {degree.max()}")
+                # =====================================================================
+                # NEW LOGIC: Extract exactly who sent, who received, and the exact date
+                # =====================================================================
+                senders = [ent for ent, dirs in cable_entities_dict.items() if 'From' in dirs]
+                receivers = [ent for ent, dirs in cable_entities_dict.items() if 'To' in dirs]
+                
+                # Try to parse the date so we can sort properly by time (not just year)
+                parsed_date = pd.to_datetime(date_str, format="%m.%d.%Y_%I:%M%p_%A", errors='coerce')                
+                if senders and receivers and pd.notna(parsed_date):
+                    temporal_cables.append({
+                        'date': parsed_date,
+                        'from': senders,
+                        'to': receivers
+                    })
 
-    # Pairwise entropy — higher means weaker null = better for HMM
-    cooc = defaultdict(lambda: defaultdict(int))
-    for _, all_ents, _, _ in posts:
-        ents = list(all_ents)
-        for a in ents:
-            for b in ents:
-                if a != b:
-                    cooc[a][b] += 1
-
-    entropies = []
-    for v, counts in cooc.items():
-        total = sum(counts.values())
-        probs = np.array(list(counts.values())) / total
-        entropies.append(-np.sum(probs * np.log(probs + 1e-300)))
-    print(f"Mean pairwise entropy    : {np.mean(entropies):.2f}")
-    print("  (higher → weaker null → better for HMM)")
-
-    # ── 4. Extract trajectories ────────────────────────────────
-    # Rule: token moves SENDER → one RECEIVER
-    #       then waits for that receiver to SEND a cable within delta_t
-    #       then moves to one of THAT cable's receivers
-    print(f"\nExtracting trajectories (delta_t={delta_t_days} days)...")
-
-    active_senders = [s for s in by_sender
-                      if len(by_sender[s]) >= min_cables]
-    print(f"Active senders           : {len(active_senders)}")
-
-    trajectories = []
-
-    for _ in range(n_walkers):
-        start = rng.choice(active_senders)
-        events = by_sender[start]
-
-        if len(events) < 2:
-            continue
-
-        # Pick random starting cable where start is sender
-        evt_idx           = int(rng.integers(len(events) - 1))
-        t_curr, p_idx     = events[evt_idx]
-        _, all_ents, senders_curr, receivers_curr = posts[p_idx]
-
-        if not receivers_curr:
-            continue
-
-        # Token moves: sender → one random receiver
-        current_node  = rng.choice(list(receivers_curr))
-        current_time  = t_curr
-        current_group = all_ents  # full cable = hidden state
-
-        traj   = [start, current_node]
-        groups = [all_ents]           # group that produced hop start→node
-        times  = [t_curr, t_curr]
-
-        for _ in range(max_steps - 2):
-            # Find next cable where current_node IS THE SENDER
-            # within delta_t_days after current_time
-            sender_events = by_sender.get(current_node, [])
-
-            # Binary search: first sender event STRICTLY after current_time
-            lo, hi = 0, len(sender_events)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if sender_events[mid][0] <= current_time:
-                    lo = mid + 1
+        print(f"Total valid temporal cables extracted: {len(temporal_cables)}")
+        print(f"Found {len(irregularities)} irregularities in entity matching.")
+        
+        # =====================================================================
+        # Build Causal Trajectories
+        # =====================================================================
+        # 1. Sort cables chronologically by exact date
+        sorted_cables = sorted(temporal_cables, key=lambda x: x['date'])
+        active_paths = {}
+        all_trajectories = set()
+        node_map = {}
+        num_traj = 0
+        for cable in sorted_cables:
+            senders = cable['from']
+            receivers = cable['to']
+            new_paths_for_receivers = {r: [] for r in receivers}
+            
+            for sender in senders:
+                # If sender has a history, get it. Otherwise, start a new path.
+                if sender in active_paths and len(active_paths[sender]) > 0:
+                    histories = active_paths[sender]
                 else:
-                    hi = mid
+                    histories = [[sender]]
+                    
+                for receiver in receivers:
+                    for history in histories:
+                        # Prevent infinite loops (e.g. Paris -> London -> Paris)
+                        if receiver not in history:
+                            new_trajectory = history + [receiver]
+                            new_paths_for_receivers[receiver].append(new_trajectory)
+                            
+                            # Save it as a valid trajectory if it's at least A -> B -> C (3 nodes)
+                            if num_traj > max_traj :
+                                break
+                            if len(new_trajectory) >= min_length: 
+                                all_trajectories.add(tuple(new_trajectory))
+                                num_traj += 1
 
-            if lo >= len(sender_events):
-                break   # current_node never sends again
+            
+            # Update the global active paths with the newly formed paths for the receivers
+            for receiver, paths in new_paths_for_receivers.items():
+                if receiver not in active_paths:
+                    active_paths[receiver] = []
+                # Optional: limit history size here if memory becomes an issue on massive datasets
+                active_paths[receiver].extend(paths)
+                
+        print(f"Generated {len(all_trajectories)} causal trajectories.")
+        
+        all_trajectories = [list(traj) for traj in all_trajectories]
+        all_nodes = sorted(set(node for traj in all_trajectories for node in traj))
+        node_map = {node : idx for idx, node in enumerate(all_nodes)}
+        return all_trajectories, active_paths, node_map
 
-            t_next, next_p_idx = sender_events[lo]
-
-            # Delta_t constraint
-            if t_next - current_time > delta_t_days:
-                break
-
-            _, next_all, next_senders, next_receivers = posts[next_p_idx]
-
-            if not next_receivers:
-                break
-
-            # Token moves: current_node → one random receiver of next cable
-            next_node = rng.choice(list(next_receivers))
-
-            traj.append(next_node)
-            groups.append(next_all)   # full cable = hidden state (from data)
-            times.append(t_next)      # real timestamp
-
-            current_node  = next_node
-            current_time  = t_next
-            current_group = next_all
-
-        if len(traj) >= 5:
-            trajectories.append({
-                'traj'  : traj,
-                'groups': groups,
-                'times' : times,
-            })
-
-    print(f"Trajectories extracted   : {len(trajectories)}")
-    if not trajectories:
-        print("No trajectories. Try larger delta_t or lower min_cables.")
-        return None
-
-    lengths = [len(t['traj']) for t in trajectories]
-    print(f"Mean traj length         : {np.mean(lengths):.1f}")
-
-    # Overlap diagnostic
-    c_dist = defaultdict(int)
-    for td in trajectories:
-        for s in range(len(td['groups']) - 1):
-            c = len(td['groups'][s] & td['groups'][s+1])
-            c_dist[c] += 1
-    total_c = sum(c_dist.values())
-    print("\nOverlap c between consecutive cable groups:")
-    for c in sorted(c_dist):
-        label = ('impossible'           if c == 0 else
-                 'trivial (walker only)' if c == 1 else
-                 'REAL SIGNAL')
-        print(f"  c={c}: {c_dist[c]/total_c:.3f}  [{label}]")
-
-    # ── 5. Train / test split ─────────────────────────────────
-    perm        = rng.permutation(len(trajectories))
-    split       = int(train_ratio * len(trajectories))
-    train_trajs = [trajectories[i] for i in perm[:split]]
-    test_trajs  = [trajectories[i] for i in perm[split:]]
-    print(f"\nTrain: {len(train_trajs)}  Test: {len(test_trajs)}")
-
-    # ── 6. Learn T[k,l,c] ─────────────────────────────────────
-    T_learned, counts = learn_T_from_trajectories(train_trajs, k_max=k_max)
-
-    # ── 7. Three-way evaluation ────────────────────────────────
-    # Reuse evaluate_coauthorship_causal_fast — identical structure
-    # by_author = by_sender here: v's "papers" = cables where v is SENDER
-    avg_hmm, avg_null = evaluate_coauthorship_causal_fast(
-        test_trajectories  = test_trajs,
-        train_trajectories = train_trajs,
-        posts              = [(t, all_e) for t, all_e, _, _ in posts],
-        by_author          = by_sender,   # only sender cables for routing
-        T_learned          = T_learned,
-        k_max              = k_max,
-    )
-
-    delta_learned, delta_oracle = evaluate_three_way(
-        test_trajectories  = test_trajs,
-        train_trajectories = train_trajs,
-        posts              = [(t, all_e) for t, all_e, _, _ in posts],
-        by_author          = by_sender,
-        T_learned          = T_learned,
-        k_max              = k_max,
-    )
-
-    # ── 8. Final verdict ──────────────────────────────────────
-    print(f"\n{'='*60}")
-    print(f"  VIABILITY SUMMARY  (delta_t={delta_t_days} days)")
-    print(f"{'='*60}")
-    print(f"  frac_multi           : {frac_multi:.4f}")
-    print(f"  Mean entropy         : {np.mean(entropies):.2f}")
-    print(f"  c>1 fraction         : "
-          f"{sum(v for c,v in c_dist.items() if c>1)/max(total_c,1):.3f}")
-    print(f"  Delta learned        : {delta_learned:+.4f}")
-    print(f"  Delta oracle         : {delta_oracle:+.4f}")
-
-    if delta_oracle <= 0:
-        print(f"\n  VERDICT: Failure A — no group signal at delta_t={delta_t_days}d")
-    elif delta_learned <= 0:
-        print(f"\n  VERDICT: Failure B — signal exists, T poorly estimated")
-        print(f"           Increase n_walkers or train_ratio")
     else:
-        print(f"\n  VERDICT: HMM JUSTIFIED at delta_t={delta_t_days}d ✓")
+        raise ValueError(f"Dataset {dataset_name} is not supported by this function.")
+    
 
-    return {
-        'delta_learned' : delta_learned,
-        'delta_oracle'  : delta_oracle,
-        'frac_multi'    : frac_multi,
-        'mean_entropy'  : float(np.mean(entropies)),
-        'c_distribution': dict(c_dist),
-        'trajectories'  : trajectories,
-        'T_learned'     : T_learned,
-        'train_trajs'   : train_trajs,
-        'test_trajs'    : test_trajs,
-    }
+
+
+def convert_traj(all_traj, node_map) : 
+
+    print('node_map',node_map)
+    converted_traj = []
+    for traj in all_traj : 
+        converted_traj.append([node_map[node] for node in traj])
+
+    return converted_traj

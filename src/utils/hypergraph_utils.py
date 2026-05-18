@@ -1492,7 +1492,7 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
         max_order  = cfg["networks"][dataset_name]["max_order"]
         order_step = cfg["networks"][dataset_name]["order_step"]        
         k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
-        lratio = cfg["networks"][dataset_name]["lratio"]# Overlap between edges
+        l = cfg["networks"][dataset_name]["l"]# Overlap between edges
         p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
         p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
         nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
@@ -1507,15 +1507,12 @@ def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> x
             H_union = xgi.Hypergraph()
             for i, d in enumerate(orders_list):
                 print('d',d)
-                if isinstance(lratio, (float, int)):
-                    l = int(d / lratio)
-                else:
-                    l = lratio[i]
                 print('l',l)
                 H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
             Hlist.append(H_union)
             orders = H_union.edges.order.aslist()
         return Hlist, None, None, None, None, None
+
 
     elif 'synthetic_heterogeneous_watts_strogatz_density_hypergraph' in dataset_name: 
         n = cfg["networks"][dataset_name]["n"]
@@ -2847,3 +2844,8 @@ def _index_to_edge_comb(index, n, m):
         c.append(cs)
         j = cs
     return c
+
+
+
+
+

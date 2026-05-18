@@ -643,7 +643,7 @@ def _fused_estep_mstep(traj, alpha, beta, S, B, T, H, col_sums, row_sums, n_tota
             if cs > 0:
                 H_grad[v_next, e] += gamma[t + 1, e] * (1.0 / cs - H[v_next, e] / (cs * cs))
  
-    return gamma, T_counts, H_grad / n_total
+    return gamma, T_counts, H_grad
  
  
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -785,7 +785,8 @@ def baum_welch(
         T_mat = T_counts_total / T_row_sums
  
         # ── M-step H: projected gradient step ─────────────────────────
-        H = H + lr_H * H_grad_total
+        H_grad_normalized = H_grad_total / n_total
+        H = H + lr_H * H_grad_normalized
         H = np.clip(H, 1e-10, None)
         H = H / H.sum(axis=0, keepdims=True) * n_vertices
  

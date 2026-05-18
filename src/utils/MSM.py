@@ -775,6 +775,7 @@ def compute_and_plot_implied_timescales(C_tensor: np.ndarray, save_path: str, sp
     ax2.legend()
     
     plt.tight_layout()
+    os.makedirs(save_path,exist_ok=True)
     plt.savefig(os.path.join(save_path, f"split_{split}_nonreversible_timescales.png"))
     plt.close()
     

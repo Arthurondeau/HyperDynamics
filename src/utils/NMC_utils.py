@@ -1827,7 +1827,7 @@ def generate_P_steps_fast(W, R, node_map, cfg, walk_type: str):
 
 
 
-def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
+def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str, p_stay, seed):
     """
     Generates PyEMMA-compatible trajectories for hypergraph random walks.
     """
@@ -1857,7 +1857,6 @@ def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
     for i in range(N_walks % n_tasks):
         walks_per_task[i] += 1
     walks_per_task = [n for n in walks_per_task if n > 0]
-    base_seed = 42
     successful_trials = 0
     
     # We will aggregate the trajectories here
@@ -1868,7 +1867,6 @@ def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
         futures = []
         for i, n_i in enumerate(walks_per_task):
-            seed = None if base_seed is None else base_seed + 9973 * i
             
             futures.append(
                 executor.submit(
@@ -1876,6 +1874,7 @@ def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
                     W_tensor, R_tensor, V,
                     K=K,
                     N=n_i,
+                    p_stay=p_stay,
                     seed=seed
                 )
             )
@@ -1911,20 +1910,18 @@ def generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type: str):
     
 
 
-def generate_P_steps_fast_window(W, R, node_map, cfg, walk_type: str):
+def generate_P_steps_fast_window(W, R, K, node_map, cfg, walk_type: str, raw_traj=None):
     """
     Generates transition matrices (P_steps) for hypergraph random walks.
     Bypasses PyEMMA to directly compute the Overlapping Window Count (Method 2) via NumPy.
     """
     # Note: Adjust these config accessors if your cfg object requires dict notation
-    experiment_type = cfg.experiments.experiment_type
-    # K is the maximum lag time you want to extract matrices for
-    K = cfg['experiments'][experiment_type]['params']['K'] 
     N = len(node_map)
 
-    # 1. Generate random walk trajectories
-    # raw_traj is a list of 1D numpy integer arrays
-    raw_traj = generate_trajectories_fast(W=W, R=R, node_map=node_map, cfg=cfg, walk_type=walk_type)    
+    if raw_traj is None:
+        # 1. Generate random walk trajectories
+        # raw_traj is a list of 1D numpy integer arrays
+        raw_traj = generate_trajectories_fast(W=W, R=R, node_map=node_map, cfg=cfg, walk_type=walk_type)    
 
     # Initialize the master tensor to hold P matrices for all lags
     estimators_list = np.zeros((K, N, N), dtype=np.float64)
@@ -2163,7 +2160,7 @@ def simulate_random_walks_hyperwalk_sticky_directional(W, R, V, K, N, seed=None)
 
 
 
-def simulate_random_walks_hyperwalk_fast_trajectories(W, R, V, K, N, seed=None):
+def simulate_random_walks_hyperwalk_fast_trajectories(W, R, V, K, N, p_stay, seed=None):
     """
     Highly optimized worker that tracks full trajectories instead of counts.
     Returns a 2D numpy array of shape (V * N, K + 1) compatible with PyEMMA.
@@ -2242,8 +2239,11 @@ def simulate_random_walks_hyperwalk_fast_trajectories(W, R, V, K, N, seed=None):
 
                 # 4. Sticky Logic (Non-Markovian)
                 s = edge_sizes[current_edge]
-                p_keep = (s - 2.0) / s if s > 2.0 else 0.0
+                #p_keep = (s - 2.0) / s if s > 2.0 else 0.0
+                p_keep = p_stay
                 keep_edge = (rng.random() < p_keep)
+                #keep_edge = False
+                
     return trajectories
 
 def simulate_random_walks_hyperwalk_simultaneous_fast(W, R, V, K, N, seed=None):
@@ -2328,6 +2328,7 @@ def simulate_random_walks_hyperwalk_simultaneous_fast(W, R, V, K, N, seed=None):
                 s = edge_sizes[current_edge]
                 p_keep = (s - 2.0) / s if s > 2.0 else 0.0
                 keep_edge = (rng.random() < p_keep)
+                keep_edge = False
 
     return P_counts
 
