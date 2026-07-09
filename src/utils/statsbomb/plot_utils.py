@@ -2,8 +2,17 @@
 Plot the average spatial composition of TWO teams during ONE half of a match,
 each colored by its own HMM-derived latent groups (S argmax), with directional
 flow arrows between groups whose magnitude is proportional to each team's T.
+
+
+
+Plot test Λ (Mean_Diff) across hyperparameter configurations,
+each with its own fold-derived 95% CI (n=10 folds).
 """
 
+
+from pathlib import Path
+import re
+from scipy import stats
 import json
 import numpy as np
 import pandas as pd
@@ -15,6 +24,7 @@ from matplotlib.patheffects import withStroke, SimplePatchShadow, Normal
 import matplotlib.lines as mlines
 from matplotlib.patches import FancyArrowPatch, Circle, Rectangle, Arc
 import os
+
 
 
 
@@ -354,3 +364,231 @@ def export_matrices_for_latex(team_names, S_list, T_list, node_maps, output_dir)
                     f.write(",".join(ordered_labels))
                 
                 print(f"  -> Exported LaTeX Y-axis labels for S to {labels_filename}")
+
+
+
+
+
+
+
+
+
+ 
+def collect_config_results(
+    experiments_root,
+    config_ids,
+    param_name,
+    param_values,
+    seed,
+    dir_template="synthetic_heterogeneous_watts_strogatz_hypergraph_"
+                 "config{cfg}_test_HMM",
+):
+    """
+    Load report_statistics.csv for each config_id and label it with the
+    corresponding hyperparameter value.
+ 
+    Args
+    ----
+    experiments_root : root containing the configXX_test_HMM directories
+    config_ids       : list of config IDs to include, e.g. [37, 38, 39, 40]
+    param_name       : name of the hyperparameter that changes, e.g. "lr"
+    param_values     : list of values aligned with config_ids,
+                       e.g. [1e-3, 1e-2, 1e-1, 1.0]
+    seed             : the shared seed (e.g. 66)
+    dir_template     : how to construct each config dir from its ID
+    """
+    if len(config_ids) != len(param_values):
+        raise ValueError(
+            f"config_ids ({len(config_ids)}) and param_values "
+            f"({len(param_values)}) must have the same length"
+        )
+ 
+    root = Path(experiments_root)
+    rows = []
+    for cfg, val in zip(config_ids, param_values):
+        csv_path = (root / dir_template.format(cfg=cfg)
+                    / "NMC" / str(seed) / "report_statistics.csv")
+        if not csv_path.exists():
+            print(f"  [skip] missing: {csv_path}")
+            continue
+        df = pd.read_csv(csv_path)
+        df["config_id"] = cfg
+        df[param_name]  = val
+        df["_path"]     = str(csv_path)
+        rows.append(df)
+ 
+    if not rows:
+        raise FileNotFoundError(
+            f"None of the requested configs were found under {root}"
+        )
+    out = pd.concat(rows, ignore_index=True)
+    return out.sort_values([param_name, "K"]).reset_index(drop=True)
+ 
+def _nadeau_bengio_ci(mean, std, k, n_train, n_test, alpha=0.05):
+    """
+    Nadeau-Bengio (2003) corrected CI on the mean of per-fold differences.
+
+    Variance of the mean is inflated by (1/k + n_test/n_train) to account
+    for train-set overlap across folds, then a t-distribution with k-1 df
+    gives the critical value. Assumes `std` was computed with ddof=1.
+    """
+    mean = np.asarray(mean, dtype=float)
+    var_d = np.asarray(std, dtype=float) ** 2
+    n_train = np.asarray(n_train, dtype=float)
+    n_test = np.asarray(n_test, dtype=float)
+    corrected_var = var_d * (1.0 / k + n_test / n_train)
+    se = np.sqrt(corrected_var)
+    tcrit = stats.t.ppf(1 - alpha / 2, df=k - 1)
+    return mean - tcrit * se, mean + tcrit * se
+
+
+# Apply this once at the top of your script
+plt.rcParams.update({
+    "axes.labelsize": 14,      # Size of x and y labels
+    "axes.labelweight": "bold",# Weight of x and y labels
+    "xtick.labelsize": 13,     # Size of x tick labels
+    "ytick.labelsize": 13,     # Size of y tick labels
+    "axes.titlesize": 18,      # Size of the plot title
+    "axes.titleweight": "bold" # Weight of the plot title
+})
+
+def plot_test_metric_across_configs(
+    df,
+    param_name,
+    metric_col="Mean_Diff",
+    std_col="Std_Diff",
+    n_train_col="n_train_mean",
+    n_test_col="n_test_mean",
+    n_folds=10,
+    alpha=0.05,
+    log_x=True,
+    categorical_x=False,
+    title=None,
+    ax=None,
+    save_path=None,
+    csv_path=None,
+):
+    """
+    Plot a metric across configurations with per-config Nadeau-Bengio CIs,
+    and return the underlying values as a DataFrame.
+
+    Args
+    ----
+    df             : DataFrame from collect_config_results() / report CSV.
+                     Must contain columns: K, <param_name>, <metric_col>,
+                     <std_col>, <n_train_col>, <n_test_col>.
+    param_name     : x-axis column (the hyperparameter name)
+    metric_col     : y value (default "Mean_Diff")
+    std_col        : std across folds, ddof=1 (default "Std_Diff")
+    n_train_col    : per-row train size (default "n_train_mean")
+    n_test_col     : per-row test  size (default "n_test_mean")
+    n_folds        : number of folds (default 10)
+    alpha          : 0.05 → 95% CI
+    log_x          : log-scale x
+    categorical_x  : True → discrete tick labels
+    title          : optional plot title string
+    save_path      : optional path to save the figure
+    csv_path       : optional path to save the values + CI as CSV
+
+    Returns
+    -------
+    ax, results_df : matplotlib Axes and a DataFrame with columns
+                     [K, <param_name>, <metric_col>, <std_col>,
+                      n_train, n_test, ci_low, ci_high, half_width]
+    """
+    PALETTE = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9"]
+    C_NULL  = "#333333"
+
+    MARKER_KW = dict(
+        markersize      = 7,
+        markeredgecolor = "white",
+        markeredgewidth = 1.2,
+        linewidth       = 1.8,
+    )
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="white")
+
+    ks = sorted(df["K"].unique())
+    colors = [PALETTE[i % len(PALETTE)] for i in range(len(ks))]
+
+    rows = []
+
+    for k, color in zip(ks, colors):
+        sub = df[df["K"] == k].sort_values(param_name)
+        x_raw = sub[param_name].values
+        y = sub[metric_col].values
+        s = sub[std_col].values
+        n_tr = sub[n_train_col].values
+        n_te = sub[n_test_col].values
+
+        ci_lo, ci_hi = _nadeau_bengio_ci(
+            y, s, k=n_folds, n_train=n_tr, n_test=n_te, alpha=alpha
+        )
+
+        for xi, yi, si, ntr, nte, li, hi in zip(
+            x_raw, y, s, n_tr, n_te, ci_lo, ci_hi
+        ):
+            rows.append({
+                "K": int(k),
+                param_name: xi,
+                metric_col: yi,
+                std_col: si,
+                "n_train": ntr,
+                "n_test": nte,
+                "ci_low": li,
+                "ci_high": hi,
+                "half_width": (hi - li) / 2.0,
+            })
+
+        if categorical_x:
+            x = np.arange(len(x_raw))
+            ax.errorbar(
+                x, y, yerr=[y - ci_lo, ci_hi - y],
+                fmt="o", color=color, capsize=4,
+                label=f"K={int(k)}" if len(ks) > 1 else None,
+                **MARKER_KW,
+            )
+            ax.set_xticks(x)
+            # Removed raw hardcoded fonts to maintain consistent DA
+            ax.set_xticklabels([f"{v:g}" for v in x_raw], rotation=30, ha="right")
+        else:
+            ax.plot(x_raw, y, "o-", color=color,
+                    label=f"K={int(k)}" if len(ks) > 1 else None,
+                    **MARKER_KW)
+            ax.fill_between(x_raw, ci_lo, ci_hi,
+                            color=color, alpha=0.20, linewidth=0)
+
+    ax.axhline(0.0, color=C_NULL, linestyle="--", linewidth=1.5,
+               alpha=0.8, label=r"null ($\Lambda=0$)", zorder=1)
+
+    if log_x and not categorical_x:
+        ax.set_xscale("log")
+
+    # Aligned with plot_avg_B_with_ground_truth typography
+    ax.set_xlabel(param_name, labelpad=7)
+    ax.set_ylabel("Information Gain (Nats)", labelpad=7)
+    
+    title_str = title if title is not None else ""
+    ax.set_title(title_str, fontweight="bold", pad=14)
+
+    # Removed loop forcing bold font weights onto axis ticks
+    ax.tick_params(axis="both")
+
+    ax.grid(True, alpha=0.3)
+    ax.legend(frameon=False, loc="best")
+
+    fig = ax.get_figure()
+    fig.tight_layout()
+
+    if save_path is not None:
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        print(f"saved figure → {save_path}")
+
+    results_df = pd.DataFrame(rows)
+
+    if csv_path is not None:
+        results_df.to_csv(csv_path, index=False)
+        print(f"saved CSV → {csv_path}")
+
+    return ax, results_df

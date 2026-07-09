@@ -1,4 +1,4 @@
-experiment_type: HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
+experiment_type: Empirical_HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
 MC_convergence:
   loading_NMC_RW: False
   params:
@@ -328,13 +328,14 @@ random_walk_propagators:
 
 HMM_MLE:
   params:
-    folds_seeds: [65,66,67,68,69,70] # Number of seed to test 
+    folds_seeds: [66] # Number of seed to test 
     n_folds: 10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
-    K: 15 # For training and visualizing heatmaps
-    K_range: [1,20]
+    K: 45 # For training and visualizing heatmaps
+    K_range: [45,46]
+    K_step: 1
     n_iter_hmm: 10000
-    n_iter_sb: 1000
+    n_iter_sb: 10000
     lr_T: 0.005
     lr_S: 0.005
     lam_S: 0
@@ -345,10 +346,10 @@ HMM_MLE:
     val_ratio: 0.1
     hmm_eval_every: 5
     hmm_patience: 10
-    hmm_val_tol: 0.0001
-    sb_eval_every: 50
+    hmm_val_tol: 0.001
+    sb_eval_every: 5
     sb_patience: 10
-    sb_val_tol: 0.0001
+    sb_val_tol: 0.001
     # Existing specific HMM parameters
     alpha: 0.5
     ratio_traj: 1 
@@ -357,35 +358,45 @@ HMM_MLE:
     walk_type: L
     walk_length: 30
     p_stay: 0.8
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/NMC/
+
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/MC/
 
 Empirical_HMM_MLE:
   type: football #{football,cables}
-  traj:
+  params:
+    events_folder_path: /home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/
+    folds_seeds: [66] # Number of seed to test 
+    n_folds: 10 # Number of k-folds for each seed
+    # Model Architecture and Hyperparameters
+    K: 3 # For training and visualizing heatmaps
+    K_range: [1,25] #[1,25]
+    K_step: 2
+    n_iter_hmm: 2
+    n_iter_sb: 2
+    lr_T: 0.005
+    lr_S: 0.005
+    lam_S: 0
+    lam_T: 0
+
+    # Split Ratios
+    test_ratio: 0.2
+    val_ratio: 0.1
+    hmm_eval_every: 5
+    hmm_patience: 10
+    hmm_val_tol: 0.0001
+    sb_eval_every: 5
+    sb_patience: 10
+    sb_val_tol: 0.0001
+
     min_length: 3 #Minimum length for a trajectory
     start_index: 0
-    max_length: 20
+    max_length: 30
     beam_width: 1
-    seed: 42
-  params:
-    folds_seeds: [42] # List of seeds for the trials, len should be equal to num_trials
-    alpha: 0.5 # Value of alpha for the alpha method
-    ratio_split: 0 # Ratio of the hyperedges to split for Eo and Em
-    ratio_traj: 1 #Ratio of the trajectories for the MC estimation of the NMC transition matrices (the rest is to run the MLE)
-    num_folds: 1 # Number of folds for the experiment for edge prediction
-    MAX_COMBOS_PER_EM: 10
-    N_walks: 1000
-    walk_type: L
-    walk_length: 50 #Length of the random walk (maximum lagtime)
-    lagtime: 
-    max_n: 5 #Number of iterations to conclude for the CK test
-  alpha_method:
-    param: 0.5 # Value of alpha for the alpha method
-  k_replace_method:
-    param: 8 # Value of k for the k_replace method
-  degree_method:
-    param: 1
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/
+    target_formation: 5
+    use_roles: True
+    max_matches: 4000
+    target_team_name: Chelsea FCW
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Chelsea_FCW_config_final/formation_size_5/
 
 
 

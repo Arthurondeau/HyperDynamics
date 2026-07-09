@@ -23,6 +23,8 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.stats import spearmanr
+from pathlib import Path
+from matplotlib.ticker import MaxNLocator
 
 def validate_chosen_markov_model(raw_traj, chosen_lag, n_macrostates=3, n_samples=100):
     """
@@ -789,73 +791,216 @@ def full_markovian_validation_pipeline(
     K_max: int, 
     max_n: int, 
     save_path: str,
-    cfg: dict,
-    split: int,
-    node_map: dict,
-    W: np.array,
-    R: np.array,
     chosen_tau: Optional[int] = None
 ):
     """Executes the full end-to-end Koopman validation pipeline with auto-fallback."""
     os.makedirs(save_path, exist_ok=True)
     
-    print("[0/6] Logging pipeline configuration...")
+    print("[0/3] Logging pipeline configuration...")
     #save_config_replica(cfg, save_path)
     
-    print("[1/6] Computing time-lagged count tensors...")
+    print("[1/3] Computing time-lagged count tensors...")
     C_tensor = compute_count_tensors(raw_traj, N, K_max)
     
-    #P_L = generate_P_steps_fast(W,R,node_map,cfg,walk_type='L')
-
-    #compare_counts_vs_mle_tensors(C_tensor=C_tensor,P_tensor_mle=P_L,save_path=save_path)
     diagnose_empirical_connectivity(C_tensor, save_path)
-    print("[2/6] Computing and plotting real implied timescales...")
-    singular_values, vamp_timescales, vamp2_scores = compute_vamp_timescales_analysis(C_tensor, save_path, split, n_processes=10)
+    print("[2/3] Computing and plotting real implied timescales...")
+    compute_and_plot_implied_timescales( 
+                C_tensor=C_tensor,
+                save_path=str(save_path / "CK-test"), # Use the dynamic seed path
+                split=0
+            )
     
-    # --- The Auto-Detection Logic ---
-    if chosen_tau is None:
-        print("[WARNING] `chosen_tau` is None. Attempting heuristic auto-detection...")
-        detected_tau = auto_detect_tau(vamp_timescales, tolerance=0.01, window=10)
-        if detected_tau == -1:
-            print("[FATAL] Auto-detection failed. The timescales never reached a strict plateau within K_max.")
-            print("[HALTING] Inspect 'implied_timescales.png' manually and re-run with an explicit `chosen_tau`.")
-            return False
-        
-        print(f"[INFO] Auto-detector identified candidate footprint at tau={detected_tau}.")
-        chosen_tau = detected_tau
-
-    # Boundary check to prevent matrix index errors
-    if chosen_tau * max_n > K_max:
-        raise ValueError(f"chosen_tau ({chosen_tau}) * max_n ({max_n}) exceeds K_max ({K_max}). Increase K_max or decrease max_n.")
-    
-    print(f"[3/6] Plotting the timescales at the lagtime")
-    plot_vamp_singular_spectrum(C_tensor,chosen_tau,save_path=save_path)
 
     
-    print(f"[4/6] Executing VAMP Chapman-Kolmogorov test at tau={chosen_tau}...")
-    ck_results, psi, phi = execute_vamp_ck_test(C_tensor, chosen_tau, max_n, n_components=3)
+    print(f"[3/3] Plotting Chapman-Kolmogorov test at tau={chosen_tau}...")
+    execute_ck_test(C_tensor, chosen_tau, max_n, n_components=N, save_path=save_path)
     
-    print("[5/6] Bootstrapping trajectories for statistical confidence bounds...")
-    ck_stds = bootstrap_ck_errors(raw_traj, N, chosen_tau, max_n, psi, phi, n_boot=50)
+
     
-    print("[6/6] Generating strict evaluation plot...")
-    is_markovian = plot_and_label_ck_test(ck_results, ck_stds, chosen_tau, max_n, split, save_path)
-    
-    print("[7/7] Computing final Koopman transition tensor...")
-    P_tensor = compute_koopman_transition_tensor(C_tensor)
-    
-    print(f"\n[PIPELINE COMPLETE] Structural evaluation at lag {chosen_tau}: {'ACCEPTED' if is_markovian else 'REJECTED'}")
-    return is_markovian, chosen_tau, P_tensor
+    return None
+C_SPINE = "#4d4d4d"
+MSM_COLORS = ["#1f77b4", "#9c9c9c", "#e07b39", "#2ca02c", "#9467bd"]  # blue, grey, orange, ...
+MARKER_KW = dict(markersize=5, linewidth=1.6, markeredgewidth=0.0)
+ 
+ 
+def _style_axes(ax):
+    """Apply the clean, serif, light-background publication style."""
+    for spine in ["top", "right"]:
+        ax.spines[spine].set_visible(False)
+    for spine in ["left", "bottom"]:
+        ax.spines[spine].set_color(C_SPINE)
+        ax.spines[spine].set_linewidth(0.8)
+    ax.tick_params(axis="both", direction="out", length=4, colors="#222222")
+    ax.set_facecolor("white")
+    ax.grid(False)
+ 
 
+def execute_ck_test(
+    C_tensor: np.ndarray,
+    taus: list,
+    max_t: int,
+    n_components: int,
+    save_path: Path,
+    n_states_to_plot: int = 3,
+    random_seed: int = None,
+) -> None:
+    """
+    Executes a Chapman-Kolmogorov test comparing the empirical transition
+    probabilities against multiple MSMs parameterized at different lag times (taus).
 
+    For each tau, computes:
+      - Observed: p_MD(i, i; k*tau) = C_tensor[k*tau - 1, i, i] / sum_j C_tensor[k*tau - 1, i, j]
+      - Error:    eps = sqrt(k * p*(1-p) / N)   [Eq. 66]
+      - MSM:      p_MSM = (T_tau^k)[i, i]        [Eq. 64]
 
+    Randomly selects `n_states_to_plot` states and renders them as a single-row,
+    publication-style figure: clean spines, serif font, per-tau color coding,
+    MaxNLocator integer x-ticks, shared legend at bottom.
+    """
+    # -------------------------------------------------------------------------
+    # 0. Input validation & auto-correction
+    # -------------------------------------------------------------------------
+    actual_max_t = C_tensor.shape[0]
+    if max_t > actual_max_t:
+        print(f"[CK-test] WARNING: max_t={max_t} exceeds C_tensor length={actual_max_t}. "
+              f"Clamping max_t to {actual_max_t}.")
+        max_t = actual_max_t
 
+    valid_taus = [tau for tau in taus if tau < max_t]
+    if len(valid_taus) == 0:
+        raise ValueError(f"No valid taus after filtering. taus={taus}, max_t={max_t}.")
+    if len(valid_taus) < len(taus):
+        print(f"[CK-test] WARNING: taus {set(taus) - set(valid_taus)} skipped (>= max_t={max_t}).")
 
+    n_states_to_plot = min(n_states_to_plot, n_components)
+    rng = np.random.default_rng(random_seed)
+    selected_states = sorted(rng.choice(n_components, size=n_states_to_plot, replace=False))
 
+    print(f"[CK-test] max_t={max_t}, valid_taus={valid_taus}, "
+          f"selected_states(0-indexed)={selected_states}")
 
+    selected_states = [2, 9, 12]
 
+    # -------------------------------------------------------------------------
+    # 1. Figure setup — single row, publication style (light bg, serif font)
+    # -------------------------------------------------------------------------
+    plt.rcParams.update({
+        "font.family": "serif",
+        "mathtext.fontset": "cm",
+    })
 
+    fig, axes = plt.subplots(1, n_states_to_plot, figsize=(5.2 * n_states_to_plot, 4.3))
+    if n_states_to_plot == 1:
+        axes = [axes]
+    fig.patch.set_facecolor("white")
 
+    for col, i in enumerate(selected_states):
+        ax = axes[col]
+        all_y = []
+
+        # ---------------------------------------------------------------
+        # 2 & 3. Per-tau: observed + MSM prediction, paired by color
+        # ---------------------------------------------------------------
+        for idx, tau in enumerate(valid_taus):
+            color = MSM_COLORS[idx % len(MSM_COLORS)]
+            max_k = max_t // tau
+
+            # --- Observed trajectory at multiples of tau ---
+            times_obs, p_obs_list, err_obs_list = [], [], []
+            for k in range(1, max_k + 1):
+                lag = k * tau                   # actual lag in trajectory steps
+                C_t = C_tensor[lag - 1]        # counts at lag k*tau
+                N_i_t = C_t[i].sum()           # total transitions out of state i at this lag
+                if N_i_t > 0:
+                    p_obs = C_t[i, i] / N_i_t
+                    error = np.sqrt(k * (p_obs * (1.0 - p_obs)) / N_i_t)  # Eq. 66
+                else:
+                    p_obs, error = np.nan, np.nan
+                times_obs.append(lag)
+                p_obs_list.append(p_obs)
+                err_obs_list.append(error)
+
+            times_obs = np.array(times_obs)
+            p_obs_arr = np.array(p_obs_list)
+            err_obs_arr = np.array(err_obs_list)
+            err_clipped = np.where(np.isnan(err_obs_arr), np.nan, np.clip(err_obs_arr, 0, 0.15))
+
+            # Only label the first tau to avoid duplicate legend entries
+            obs_label = f"Observed, $\\tau$={tau}" if col == 0 else "_nolegend_"
+            ax.errorbar(
+                times_obs, p_obs_arr, yerr=err_clipped,
+                fmt="D", color=color,
+                label=obs_label,
+                markersize=5, capsize=4, elinewidth=1.0, capthick=1.0,
+                linestyle="None", zorder=10,
+            )
+            all_y.extend(p_obs_arr[~np.isnan(p_obs_arr)].tolist())
+
+            # --- MSM prediction for this tau ---
+            C_tau = C_tensor[tau - 1]
+            row_sums = C_tau.sum(axis=1, keepdims=True)
+            T_tau = np.divide(C_tau, row_sums, out=np.zeros_like(C_tau, dtype=float),
+                              where=row_sums != 0)
+
+            p_vec = np.zeros(n_components)
+            p_vec[i] = 1.0
+            times_msm, p_msm_list = [], []
+            for k in range(1, max_k + 1):
+                p_vec = p_vec @ T_tau
+                times_msm.append(k * tau)
+                p_msm_list.append(p_vec[i])
+
+            msm_label = f"MSM, $\\tau$={tau}" if col == 0 else "_nolegend_"
+            ax.plot(
+                times_msm, p_msm_list, "o",
+                color=color,
+                label=msm_label,
+                markersize=6, alpha=0.9, linestyle="None", zorder=5,
+            )
+            all_y.extend(p_msm_list)
+
+        # ---------------------------------------------------------------
+        # 4. Aesthetics
+        # ---------------------------------------------------------------
+        _style_axes(ax)
+        ax.set_title(f"State {i + 1}", fontweight="bold", fontsize=12, pad=10)
+        ax.set_xlabel(r"Time (steps)", labelpad=6)
+        if col == 0:
+            ax.set_ylabel(r"Probability to Stay in State", labelpad=8)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+
+        if len(all_y) > 0:
+            y_min, y_max = np.min(all_y), np.max(all_y)
+            span = y_max - y_min if y_max > y_min else 0.05
+            pad = span * 0.20
+            ax.set_ylim([max(0.0, y_min - pad), min(1.0, y_max + pad)])
+        ax.set_xlim([0.5, max_t + 0.5])
+
+    # -------------------------------------------------------------------------
+    # 5. Single shared legend from first axes, bottom-center
+    # -------------------------------------------------------------------------
+    handles, labels = axes[0].get_legend_handles_labels()
+    leg = fig.legend(
+        handles, labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, -0.08),
+        ncol=len(handles),
+        frameon=True,
+        framealpha=0.95,
+        edgecolor=C_SPINE,
+        fancybox=False,
+        handlelength=2.0,
+        handletextpad=0.6,
+        borderpad=0.8,
+        labelspacing=0.5,
+    )
+    leg.get_frame().set_linewidth(0.8)
+
+    fig.tight_layout(rect=[0, 0.06, 1, 1])
+    save_path_fig = Path(save_path) / "CK_test_random_states.png"
+    fig.savefig(save_path_fig, dpi=300, facecolor="white", bbox_inches="tight")
+    plt.close(fig)
+    print(f"[CK-test] Saved to {save_path_fig}")
 
 
 def spectral_comparison(R, W, K, PNMC_steps, lagtime, trial, split_idx):

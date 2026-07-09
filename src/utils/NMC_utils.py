@@ -2242,7 +2242,7 @@ def simulate_random_walks_hyperwalk_fast_trajectories(W, R, V, K, N, p_stay, see
                 #p_keep = (s - 2.0) / s if s > 2.0 else 0.0
                 p_keep = p_stay
                 keep_edge = (rng.random() < p_keep)
-                #keep_edge = False
+                keep_edge = False
                 
     return trajectories
 
