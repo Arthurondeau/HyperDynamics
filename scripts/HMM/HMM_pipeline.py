@@ -2,30 +2,21 @@
 # Includes strict connectivity-preserving Em sampling and Ef validity checks
 
 from concurrent.futures import ProcessPoolExecutor
-from src.utils.utils import (
-    generate_connected_Em_Eo_split_from_H_list,
-)
-from src.utils.NMC_utils import generate_P_steps_fast_window, true_params_from_RW, generate_trajectories_from_STB
+from src.utils.NMC_utils import true_params_from_RW, generate_trajectories_from_STB
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from src.utils.HMM.condition_likehood_comparison import evaluate_trajectories, evaluate_temporal_emp_trajectories, run_hmm_pipeline
-from src.utils.socio_patterns.sp_utils import structural_hmm_impossibility, load_contacts_window, load_contacts, check_edge_multiplicity, extract_sociopatterns_trajectories, run_ck_test, check_hyperedge_persistence_sociopatterns_cohesion, extract_maximal_empirical_trajectories, build_temporal_hypergraph, get_transition_matrix, plot_temporal_edge_distribution, run_methodological_autopsy, build_temporal_hypergraph_truncated, extract_cohort_trajectories_by_index, extract_focal_person_trajectories, run_hmm_test
-from src.utils.messaging.m_utils import run_coauthorship_hmm_test, check_hyperedge_persistence_email_cohesion, check_hyperedge_persistence_email, extract_email_cohort_trajectories, load_benson_simplices, test_group_memory_new_emails, run_tags_hmm_test
-from src.utils.HMM.empirical_MLE import learn_transition_table, evaluate_with_learned_T, diagnose_hyperedge_routing_rule, run_sociopatterns_hmm_test, learn_T_from_trajectories, evaluate_sociopatterns_trajectories, run_coauthorship_hmm_test_causal
-from src.utils.transport_networks.london_tube import load_local_london_tube_data, build_tube_hypergraph, extract_train_trajectories
+from src.utils.socio_patterns.sp_utils import  get_transition_matrix, run_methodological_autopsy, build_temporal_hypergraph_truncated, extract_cohort_trajectories_by_index
+from src.utils.messaging.m_utils import check_hyperedge_persistence_email_cohesion, check_hyperedge_persistence_email, extract_email_cohort_trajectories
+from src.utils.HMM.empirical_MLE import diagnose_hyperedge_routing_rule, run_coauthorship_hmm_test_causal
 from src.utils.biology.biology_utils import run_kegg_hmm_test
 from src.utils.cables.cables import generate_causal_trajectories_from_cables, convert_traj
-#from src.utils.statsbomb.statsbomb_utils import run_full_pipeline, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_empirical_transition_matrices_per_team, extract_strict_trajectories, enforce_global_core_set, run_hyperedge_hmm_cv, run_full_cv_analysis, sanity_check
-from src.utils.statsbomb.statsbomb_faster_HMM_SB import plot_dual_compositions, train_and_visualize_hmm, train_and_visualize_hmm_gt, test_episodic_memory, run_meta_analysis_full_pipeline, concatenate_matches, get_team_events_from_json, run_full_pipeline, load_and_concatenate_matches, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_raw_traj,build_raw_traj_per_formation,generate_mc1_mixture, extract_strict_trajectories, enforce_global_core_set, get_team_trajectories
-from src.utils.statsbomb.plot_utils import plot_dual_half_with_hmm_flow, export_matrices_for_latex
+from src.utils.statsbomb.statsbomb_faster_HMM_SB import train_and_visualize_hmm, train_and_visualize_hmm_gt, run_full_pipeline,build_raw_traj_per_formation, get_team_trajectories
 from src.utils.MSM import generate_trajectories_fast, compute_clique_P
 from src.utils.utils import random_walk_P_from_hyperedges
-from src.utils.MSM import execute_vamp_ck_test, plot_and_label_ck_test, compute_vamp_timescales_analysis, compute_and_plot_implied_timescales, full_markovian_validation_pipeline
-from typing import List, Optional
 import numpy as np
 from pathlib import Path
 import pandas as pd
 from collections import Counter
-import xgi
 import json
 from omegaconf import OmegaConf
 
@@ -35,29 +26,6 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
     Unpacks the configuration here to prevent pickling complex DictConfigs.
     """
 
-    """
-    star_edge_list = [
-        [0, 1, 2, 3, 4],
-        [0, 5, 6, 7, 8],
-        [0, 9, 10, 11, 12],
-        [0, 13, 14, 15, 16],
-        [0, 17, 18, 19, 20],
-        [0, 21, 22, 23, 24],
-        [0, 25, 26, 27, 28],
-        [0, 29, 30, 31, 32],
-        [0, 33, 34, 35, 36],
-        [0, 37, 38, 39, 40],
-        [0, 41, 42, 43, 44]
-    ]
-    
-    
-
-    # Instantiate directly
-    H = xgi.Hypergraph(star_edge_list)
-    H = [H]
-    
-    print('DONE')
-    """
     raw_params = cfg.experiments[experiment_type]['params']
     params = OmegaConf.to_container(raw_params, resolve=True)
     

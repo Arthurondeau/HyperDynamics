@@ -331,7 +331,7 @@ HMM_MLE:
     folds_seeds: [66] # Number of seed to test 
     n_folds: 10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
-    K: 15 # For training and visualizing heatmaps
+    K: 30 # For training and visualizing heatmaps
     K_range: [1,25]
     K_step: 2
     n_iter_hmm: 10000
@@ -354,7 +354,7 @@ HMM_MLE:
     alpha: 0.5
     ratio_traj: 1 
     MAX_COMBOS_PER_EM: 10
-    N_walks: 200
+    N_walks: 2000
     walk_type: NMC
     walk_length: 30
     p_stay: 0
