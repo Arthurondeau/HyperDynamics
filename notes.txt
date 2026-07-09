@@ -1,0 +1,17 @@
+New SEARCH VECTORIZED =============== SUMMARY: Best K-combo (Preserved Hits -> AUC) ================
+
+Edges evaluated: 1290
+
+--- Hyperwalk Lazy ---
+
+Macro AUC=0.434109
+
+--- Clique ---
+
+Macro AUC=0.298320
+
+--- Random ---
+
+Macro AUC=0.979845
+
+No K-pairs found to plot. , OLD SEARCH NOT VECTORIZED 

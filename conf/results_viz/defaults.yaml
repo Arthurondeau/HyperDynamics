@@ -1,0 +1,15 @@
+PLOT_TYPE: markov_models
+
+
+markov_models:
+  markov_data_path: ${experiments.markov_models.output_path}
+  Figure4:
+    window_size: 10
+    cv_threshold: 1
+    logs_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/converged_timescales.csv
+    fig_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/converged_timescales.png
+    fig_path_split_vs_gap: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/split_vs_gap.png
+  Figure5: 
+    splits_map: {0: 'A',13: 'B' ,29: 'C'}
+    logs_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/specific_splits_timescales.csv
+    fig_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/specific_splits_timescales.png

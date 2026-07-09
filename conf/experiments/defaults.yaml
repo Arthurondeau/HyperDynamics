@@ -1,0 +1,403 @@
+experiment_type: Empirical_HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
+MC_convergence:
+  loading_NMC_RW: False
+  params:
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    num_folds: 1 # Number of trials for the experiment]
+    folds_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
+    tol: 1e-8 # Tolerance for the convergence to stationary distribution
+  output_dir:  ${hydra:runtime.cwd}/experiments/MC_convergence/${networks.dataset_name}/
+  non_markov_P_Path: ${hydra:runtime.cwd}/experiments/Transition_Matrix_Generation/hypergraph/${networks.dataset_name}/ #Path of the NMC RW to load if locading_NMC_RW is True
+
+MC_cut_off:
+  loading_NMC_RW: False
+  params:
+    ratio_split: 0.5 # Ratio of the hyperedges to split for Eo and Em 
+    num_folds: 2 # Number of trials for the experiment]
+    folds_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
+    tol: 1e-8 # Tolerance for the convergence to stationary distribution
+    max_mixing_steps: 100
+  output_dir:  ${hydra:runtime.cwd}/experiments/MC_convergence/${networks.dataset_name}/
+  non_markov_P_Path: ${hydra:runtime.cwd}/experiments/Transition_Matrix_Generation/hypergraph/${networks.dataset_name}/ #Path of the NMC RW to load if locading_NMC_RW is True
+
+
+MC_Reversibility:
+  architecture: clique # Architecture to use for the MC convergence experiment [clique, hypergraph]
+  walk_type: markov # Type of random walk to use for the MC convergence experiment [markov, non_markov]
+  load_matrix: False
+  params:
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    num_folds: 10 # Number of trials for the experiment
+    folds_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
+    tol: 1e-10
+    detailed_balance_tol: 1e-6 # Tolerance for detailed balance to be broken
+    N_walks: 1000 # Number of random walks to sample for each k length
+    walk_length: 50 # length random walk
+  non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean_City/
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.architecture}/${networks.dataset_name} #Output directory for the generated hypergraph
+
+Transition_Matrix_Generation:
+  architecture: hypergraph # Architecture to use for the MC convergence experiment [clique, hypergraph]
+  walk_type: non_markov_L # Type of random walk to use for the MC convergence experiment [markov, non_markov_NL, non_markov_L]
+  params:
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    num_folds: 1 # Number of folds for the experiment
+    folds_seeds: [42] #[42,43,44,45,46,47,48,49,50,51] #[42,43,44,45,46,47,48,49,50,51] # List of seeds for the folds, len should be equal to num_trials
+    EDVW_uniform_seed: 12345 # Seed for the EDVW uniform weights
+    tol: 1e-10
+    detailed_balance_tol: 1e-6 # Tolerance for detailed balance to be broken
+    N_walks: 10000 # Number of random walks to sample for each k              length
+    walk_length: 50 # length random walk
+    base_seed: 42 # Base seed for the random walks
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.architecture}/${networks.dataset_name} #Output directory for the generated hypergraph
+
+
+
+Edge_Prediction:
+  params:
+    k_range: [1,35]
+    k_step: 1
+    ratio_split: 0.1 # Ratio of the hyperedges to split for Eo and Em 
+    num_trials: 1 # Number of trials for the experiment
+    lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
+    num_auc_samples: 1000
+    precision_candidates: 100
+
+
+  negative_sampling_method: alpha_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
+  alpha_method:
+    param: 0.6 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 4 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+
+  score_methods: 
+    - similarity # For hypergraph # [js_generalized, js, similarity]
+    - similarity # For Pairwise
+
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/${networks.dataset_name}
+
+Edge_Prediction_intervals:
+  params:
+    alpha: 0.5 # Value of alpha for the alpha method
+    k_range: [1,5]
+    k_step: 1
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    hyperedges_intervals:
+      - [2, 2]
+      - [3, 6]
+      - [7, 10]
+      - [11, inf]
+    num_trials: 1 # Number of trials for the experiment
+    lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
+    num_auc_samples: 1000
+    precision_candidates: 400
+
+  negative_sampling_method: alpha_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
+  alpha_method:
+    param: 0.4 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 1 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+
+  score_methods: 
+    - js_generalized # For hypergraph # [js_generalized, js, similarity]
+    - js_generalized # For Pairwise
+
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/${networks.dataset_name}
+
+
+
+Intruders_Detection:
+  params:
+    trials_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
+    alpha: 0.5 # Value of alpha for the alpha method
+    K_max_range: 100 # Longuest walk length to consider
+    k_step: 1 # Step size for the k length walk to consider
+    N_walks: 10000 # Number of random walks to sample for each k length
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em
+    hyperedges_intervals:
+      #- [2, 2]
+      - [3, 6]
+      - [7, 10]
+      - [11, inf]
+      #- [3, inf]
+    num_trials: 10 # Number of trials for the experiment for edge prediction
+    lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
+    num_auc_samples: 1000 # Number of samples to use for AUC computation
+    precision_candidates: 400 # Number of candidates to use for precision computation
+
+  non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean_City/
+  negative_sampling_method: k_replace_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
+  alpha_method:
+    param: 0.5 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 10 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+  similarity_method : no_sum # Method to use for the similarity computation [no_sum, sum]
+
+  score_methods: # List of scoring methods, [js_generalized, js, similarity]
+    #- 'hyperedge'
+    #- similarity 
+    - js_generalized 
+    #- js
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/${networks.dataset_name}/
+  output_dir_rw: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/N_MC_RW/${networks.dataset_name} # Output directory for the random walks
+  summary_pattern: regression_summary_no_sum_k*.csv
+  trend_prefix: trend_
+
+Non_MC_RW_edge_prediction_intervals:
+  params:
+    trials_seeds: [42,43,44,45,46,47,48,49,50,51] #[42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61] # List of seeds for the trials, len should be equal to num_trials
+    alpha: 0.5 # Value of alpha for the alpha method
+    K_max_range: 50 # Longuest walk length to consider
+    k_step: 1 # Step size for the k length walk to consider
+    N_walks: 100000 # Number of random walks to sample for each k length
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em
+    hyperedges_intervals:
+      #- [2, 2]
+      - [3, 6]
+      - [7, 10]
+      - [11, inf]
+      #- [3, inf]
+    num_trials: 10 # Number of trials for the experiment for edge prediction
+    lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
+    num_auc_samples: 10000 # Number of samples to use for AUC computation
+    precision_candidates: 400 # Number of candidates to use for precision computation
+
+  non_markov_P_Path: /Users/arthurrondeau/Documents/Academic/Workspace/PhD Research/Hyper-Dynamics/experiments/Transition_Matrix_Generation/hypergraph/US_Cables_Clean_City/
+  negative_sampling_method: degree_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
+  alpha_method:
+    param: 0.5 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 2 # Value of k for the k_replace method
+  degree_method:
+    param: 2
+  similarity_method : no_sum # Method to use for the similarity computation [no_sum, sum]
+
+  score_methods: # List of scoring methods, [js_generalized, js, similarity]
+    #- 'hyperedge'
+    #- similarity 
+    - js_generalized 
+    #- js
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/${networks.dataset_name}
+  output_dir_rw: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/N_MC_RW/${networks.dataset_name} # Output directory for the random walks
+
+
+prediction_interactions_intervals:
+  params:
+    folds_seeds: [42,43,44,45,46,47,48,49,50,51] # List of seeds for the trials, len should be equal to num_trials
+    alpha: 0.5 # Value of alpha for the alpha method
+    K: 50 # Longuest walk length to consider (CAREFUL WITH LENGTH OF THE RANDOM WALKS IN TRANSITION MATRIX GENERATION)
+    N_walks: 1000 #10000 # Number of random walks to sample for each k length
+    ratio_split: 0.02 # Ratio of the hyperedges to split for Eo and Em
+    hyperedges_intervals:
+      #- [2, 2]
+      #- [3, 4]
+      #- [5,14]
+      #- [7,7]
+      #- [8,8] #email-eu
+      #- [3,14]
+      #- [5,14]
+      #- [5,14]
+      - [2,inf]
+      #- [22,22]
+      #- [33,33]
+      #- [33,inf]
+      #- [80, inf]
+    num_folds: 1 # Number of folds for the experiment for edge prediction
+    lambda: 1 # number of fake hyperedges to generate from one true missing hyperedge
+    jaccard_range: [0.0, 0.25] # Range of jaccard similarity to consider for the missing hyperedges
+    jaccard_bins: 10 # Number of jaccard similarity bins
+    MAX_NUMBER_EDGES_TO_GUESS: 20000
+    BATCH_SIZE: 16
+
+    Combo_K_search:
+      combo_sizes: 5 # Max combo sizes to consider for the best combination K walks
+      K_candidates: [1,50]
+      normalize: "no_normalization"     # {"minmax","rank",'no_normalization'}
+      agg: "mean"
+      search: "beam"          # or "exhaustive" if K small
+      beam_width: 5
+      N_top_mode: "missing"   # Top-|missing| per edge
+      seed: 42
+      MAX_COMBOS_PER_EM: 1
+    greedy_baseline:
+      include_greedy_baseline: False
+      K_greedy_hyperwalk: 1
+      K_greedy_clique: 1
+      greedy_passes: 5 
+      greedy_pivot: "cycle"         # {"cycle","first"}
+      greedy_early_stop: True
+      greedy_patience: 1
+      greedy_dedupe_by: "set"
+      n_passes: 10000
+
+
+  loading_NMC_RW: False #If True, loads transitions matrixes otherwise recomputed the NMC random walks
+  non_markov_P_Path: ${hydra:runtime.cwd}/experiments/Transition_Matrix_Generation/hypergraph/synthetic_heterogeneous_watts_strogatz_hypergraph_config24_NWalk10000/ #Path of the NMC RW to load
+  negative_sampling_method: alpha_method # For hypergraph # [degree_method, random_method, k_replace_method, alpha_method]
+  alpha_method:
+    param: 0.5 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 8 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+  similarity_type:  'similarity' # Type of similarity to use [similarity, propflow]
+  similarity_method : no_sum # Method to use for the similarity computation [no_sum, sum]
+  score_methods: # List of scoring methods, [js_generalized, js, similarity]
+    #- 'hyperedge'
+    #- similarity 
+    - js_generalized 
+    #- js
+  save_path: ${hydra:runtime.cwd}/results/TASK_2_Diagnostic/
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/${networks.dataset_name}
+  output_dir_rw: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.negative_sampling_method}/N_MC_RW/${networks.dataset_name} # Output directory for the random walks
+
+
+
+
+hypergraph_overview:
+  params:
+    folds_seeds: [42,43] # List of seeds for the trials, len should be equal to num_trials
+    alpha: 0.5 # Value of alpha for the alpha method
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em
+    num_folds: 2 # Number of folds for the experiment for edge prediction
+    MAX_COMBOS_PER_EM: 10
+
+  alpha_method:
+    param: 0.5 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 8 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+
+  output_dir: ${hydra:runtime.cwd}/experiments/hypergraph_overview/
+
+
+markov_models:
+  CK_test: False #True to compute the Chapmann Komolgorov test for the choosen markov model at tau=lagtime
+  params:
+    folds_seeds: [42] # List of seeds for the trials, len should be equal to num_trials
+    alpha: 0.5 # Value of alpha for the alpha method
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em
+    num_folds: 1 # Number of folds for the experiment for edge prediction
+    MAX_COMBOS_PER_EM: 10
+    N_walks: 10000
+    walk_type: L
+    walk_length: 150 #Length of the random walk (maximum lagtime)
+    lagtime: 
+    max_n: 5 #Number of iterations to conclude for the CK test
+  alpha_method:
+    param: 0.5 # Value of alpha for the alpha method
+  k_replace_method:
+    param: 8 # Value of k for the k_replace method
+  degree_method:
+    param: 1
+  output_path: ${hydra:runtime.cwd}/experiments/markov_models/${networks.dataset_name}/
+
+
+
+
+
+
+
+#### GENERATE RANDOM WALK OPERATORS 
+
+
+random_walk_propagators:
+  architecture: hypergraph # Architecture to use for the MC convergence experiment [clique, hypergraph]
+  walk_type: non_markov_L # Type of random walk to use for the MC convergence experiment [markov, non_markov_NL, non_markov_L]
+  params:
+    ratio_split: 0.2 # Ratio of the hyperedges to split for Eo and Em 
+    num_folds: 1 # Number of folds for the experiment
+    folds_seeds: [42] #[42,43,44,45,46,47,48,49,50,51] #[42,43,44,45,46,47,48,49,50,51] # List of seeds for the folds, len should be equal to num_trials
+    EDVW_uniform_seed: 12345 # Seed for the EDVW uniform weights
+    tol: 1e-10
+    detailed_balance_tol: 1e-6 # Tolerance for detailed balance to be broken
+    N_walks: 10000 # Number of random walks to sample for each k              length
+    walk_length: 50 # length random walk
+    base_seed: 42 # Base seed for the random walks
+  output_dir: ${hydra:runtime.cwd}/experiments/${experiments.experiment_type}/${experiments.${experiments.experiment_type}.architecture}/${networks.dataset_name} #Output directory for the generated hypergraph
+
+
+
+
+HMM_MLE:
+  params:
+    folds_seeds: [66] # Number of seed to test 
+    n_folds: 10 # Number of k-folds for each seed
+    # Model Architecture and Hyperparameters
+    K: 45 # For training and visualizing heatmaps
+    K_range: [45,46]
+    K_step: 1
+    n_iter_hmm: 10000
+    n_iter_sb: 10000
+    lr_T: 0.005
+    lr_S: 0.005
+    lam_S: 0
+    lam_T: 0
+    
+    # Split Ratios
+    test_ratio: 0.2
+    val_ratio: 0.1
+    hmm_eval_every: 5
+    hmm_patience: 10
+    hmm_val_tol: 0.001
+    sb_eval_every: 5
+    sb_patience: 10
+    sb_val_tol: 0.001
+    # Existing specific HMM parameters
+    alpha: 0.5
+    ratio_traj: 1 
+    MAX_COMBOS_PER_EM: 10
+    N_walks: 1500
+    walk_type: L
+    walk_length: 30
+    p_stay: 0.8
+
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/MC/
+
+Empirical_HMM_MLE:
+  type: football #{football,cables}
+  params:
+    events_folder_path: /home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/
+    folds_seeds: [66] # Number of seed to test 
+    n_folds: 10 # Number of k-folds for each seed
+    # Model Architecture and Hyperparameters
+    K: 3 # For training and visualizing heatmaps
+    K_range: [1,25] #[1,25]
+    K_step: 2
+    n_iter_hmm: 2
+    n_iter_sb: 2
+    lr_T: 0.005
+    lr_S: 0.005
+    lam_S: 0
+    lam_T: 0
+
+    # Split Ratios
+    test_ratio: 0.2
+    val_ratio: 0.1
+    hmm_eval_every: 5
+    hmm_patience: 10
+    hmm_val_tol: 0.0001
+    sb_eval_every: 5
+    sb_patience: 10
+    sb_val_tol: 0.0001
+
+    min_length: 3 #Minimum length for a trajectory
+    start_index: 0
+    max_length: 30
+    beam_width: 1
+    target_formation: 5
+    use_roles: True
+    max_matches: 4000
+    target_team_name: Chelsea FCW
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Chelsea_FCW_config_final/formation_size_5/
+
+
+
+

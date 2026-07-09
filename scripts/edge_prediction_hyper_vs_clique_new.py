@@ -1,0 +1,643 @@
+import os
+import hydra
+from omegaconf import DictConfig
+import networkx as nx
+import hypernetx as hnx
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch_geometric.nn import GCNConv, HypergraphConv
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score, average_precision_score
+import community as community_louvain  # python-louvain
+from xgi.linalg.hypergraph_matrix import incidence_matrix
+from src.networks import instantiate_network
+from src.dataset_generation import generate_dataset
+from src.hypergraph_generation import generate_hypergraph
+from tqdm import tqdm
+from torch_geometric.utils import from_networkx
+from torch_geometric.nn import GCNConv
+from itertools import combinations
+import xgi
+
+# Hyperedge Prediction Pipeline
+"""
+Script for the pipeline to generate hypergraph from dataset, perform hyperedge prediction
+using HyperGCN on both original hypergraph and hyper clique expansion approaches.
+"""
+
+class HyperGCN(nn.Module):
+    """
+    HyperGCN model using PyTorch Geometric's HypergraphConv layers.
+    """
+    def __init__(self, input_dim, hidden_dim, output_dim, num_layers=2, dropout=0.5):
+        super(HyperGCN, self).__init__()
+        self.num_layers = num_layers
+        self.dropout = dropout
+        
+        # Build layers using PyTorch Geometric's HypergraphConv
+        self.layers = nn.ModuleList()
+        
+        # First layer
+        self.layers.append(HypergraphConv(input_dim, hidden_dim, use_attention=False, heads=1, dropout=dropout))
+        
+        # Hidden layers
+        for _ in range(num_layers - 2):
+            self.layers.append(HypergraphConv(hidden_dim, hidden_dim, use_attention=False, heads=1, dropout=dropout))
+            
+        # Output layer
+        if num_layers > 1:
+            self.layers.append(HypergraphConv(hidden_dim, output_dim, use_attention=False, heads=1, dropout=dropout))
+        
+        # Batch normalization layers
+        self.batch_norms = nn.ModuleList()
+        for _ in range(num_layers):
+            self.batch_norms.append(nn.BatchNorm1d(hidden_dim if _ < num_layers - 1 else output_dim))
+        
+    def forward(self, x, hyperedge_index):
+        """
+        Forward pass through HypergraphConv layers.
+        
+        Args:
+            x: Node features (N x input_dim)
+            hyperedge_index: Hypergraph connectivity in COO format (2 x num_edges)
+                           - First row: node indices
+                           - Second row: hyperedge indices
+        """
+        for i, layer in enumerate(self.layers):
+            x = layer(x, hyperedge_index)
+            x = self.batch_norms[i](x)
+            if i < len(self.layers) - 1:  # Don't apply activation to final layer
+                x = F.relu(x)
+                x = F.dropout(x, p=self.dropout, training=self.training)
+        
+        return x
+
+class HyperedgePredictionModel(nn.Module):
+    """
+    Complete model for hyperedge prediction using PyTorch Geometric's HypergraphConv.
+    Fully parallelized version for CE mode with batch processing.
+    """
+    def __init__(self, input_dim, hidden_dim, embedding_dim, num_layers=2, dropout=0.5, CE=False):
+        super(HyperedgePredictionModel, self).__init__()
+        self.hypergcn = HyperGCN(input_dim, hidden_dim, embedding_dim, num_layers, dropout)
+        self.predictor = nn.Sequential(
+            nn.Linear(embedding_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid()
+        )
+        self.CE = CE
+        self.max_batch_size = 1000  # Configurable batch size for memory management
+             
+    def forward(self, x, hyperedge_index, hyperedge_candidates):
+        """
+        Predict scores for hyperedge candidates.
+                 
+        Args:
+            x: Node features
+            hyperedge_index: Hypergraph connectivity in COO format
+            hyperedge_candidates: List of hyperedge candidates (each is a list of nodes)
+        """
+        # Get node embeddings using HypergraphConv
+        node_embeddings = self.hypergcn(x, hyperedge_index)
+                 
+        if self.CE:
+            return self._forward_ce_parallel(node_embeddings, hyperedge_candidates)
+        else:
+            return self._forward_standard(node_embeddings, hyperedge_candidates)
+         
+    def _forward_ce_parallel(self, node_embeddings, hyperedge_candidates):
+        """
+        Fully parallelized version of CE computation with batch processing.
+        """
+        device = node_embeddings.device
+        
+        # Preprocess hyperedges: separate by size for efficient batching
+        hyperedges_by_size = self._group_hyperedges_by_size(hyperedge_candidates)
+        
+        # Process each size group in parallel
+        all_scores = [None] * len(hyperedge_candidates)
+        
+        for size, (indices, hyperedges) in hyperedges_by_size.items():
+            if size < 2:
+                # Handle degenerate cases
+                for idx in indices:
+                    all_scores[idx] = torch.tensor(0.0, device=device)
+            elif size == 2:
+                # Special case for size 2 (no combinations needed)
+                scores = self._process_size_2_batch(node_embeddings, hyperedges, device)
+                for i, idx in enumerate(indices):
+                    all_scores[idx] = scores[i]
+            else:
+                # General case for size > 2
+                scores = self._process_general_size_batch(node_embeddings, hyperedges, indices, device)
+                for i, idx in enumerate(indices):
+                    all_scores[idx] = scores[i]
+        
+        return torch.stack(all_scores)
+    
+    def _group_hyperedges_by_size(self, hyperedge_candidates):
+        """Group hyperedges by their size for efficient batch processing."""
+        hyperedges_by_size = {}
+        
+        for i, hyperedge in enumerate(hyperedge_candidates):
+            size = len(hyperedge)
+            if size not in hyperedges_by_size:
+                hyperedges_by_size[size] = ([], [])
+            hyperedges_by_size[size][0].append(i)  # original indices
+            hyperedges_by_size[size][1].append(hyperedge)  # hyperedges
+            
+        return hyperedges_by_size
+    
+    def _process_size_2_batch(self, node_embeddings, hyperedges, device):
+        """Process all size-2 hyperedges in a single batch."""
+        if not hyperedges:
+            return torch.empty(0, device=device)
+            
+        # Stack all hyperedge node indices
+        hyperedge_indices = torch.tensor(hyperedges, device=device)  # [batch_size, 2]
+        
+        # Get embeddings for all hyperedges at once
+        batch_embeddings = node_embeddings[hyperedge_indices]  # [batch_size, 2, embedding_dim]
+        
+        # Compute mean embeddings for all pairs
+        pair_embeddings = batch_embeddings.mean(dim=1)  # [batch_size, embedding_dim]
+        
+        # Process all pairs through predictor
+        scores = self.predictor(pair_embeddings).squeeze(-1)  # [batch_size]
+        
+        return scores
+    
+    def _process_general_size_batch(self, node_embeddings, hyperedges, indices, device):
+        """Process hyperedges of general size with optimized batching."""
+        scores = []
+        
+        # Process in batches to manage memory
+        for batch_start in range(0, len(hyperedges), self.max_batch_size):
+            batch_end = min(batch_start + self.max_batch_size, len(hyperedges))
+            batch_hyperedges = hyperedges[batch_start:batch_end]
+            
+            batch_scores = self._process_hyperedge_batch(node_embeddings, batch_hyperedges, device)
+            scores.extend(batch_scores)
+        
+        return scores
+    
+    def _process_hyperedge_batch(self, node_embeddings, hyperedges_batch, device):
+        """Process a batch of hyperedges simultaneously."""
+        batch_scores = []
+        
+        # Group by number of pairs for efficient processing
+        pairs_data = []
+        hyperedge_to_pairs_map = []
+        
+        for hyperedge in hyperedges_batch:
+            pairs_idx = list(combinations(range(len(hyperedge)), 2))
+            start_idx = len(pairs_data)
+            
+            for i, j in pairs_idx:
+                node_i, node_j = hyperedge[i], hyperedge[j]
+                pairs_data.append([node_i, node_j])
+            
+            hyperedge_to_pairs_map.append((start_idx, len(pairs_data)))
+        
+        if not pairs_data:
+            return [torch.tensor(0.0, device=device) for _ in hyperedges_batch]
+        
+        # Process all pairs in one go
+        pairs_tensor = torch.tensor(pairs_data, device=device)  # [total_pairs, 2]
+        pairs_embeddings = node_embeddings[pairs_tensor]  # [total_pairs, 2, embedding_dim]
+        pairs_mean = pairs_embeddings.mean(dim=1)  # [total_pairs, embedding_dim]
+        
+        # Get scores for all pairs
+        all_pair_scores = self.predictor(pairs_mean).squeeze(-1)  # [total_pairs]
+        
+        # Compute product for each hyperedge
+        for start_idx, end_idx in hyperedge_to_pairs_map:
+            if start_idx == end_idx:
+                batch_scores.append(torch.tensor(0.0, device=device))
+            else:
+                hyperedge_pair_scores = all_pair_scores[start_idx:end_idx]
+                score = torch.prod(hyperedge_pair_scores)
+                batch_scores.append(score)
+        
+        return batch_scores
+    
+    def _process_pairs_chunked(self, hyperedge_embeddings, pairs_idx, chunk_size=100):
+        """Process pairs in chunks for memory efficiency (fallback method)."""
+        all_scores = []
+        
+        for i in range(0, len(pairs_idx), chunk_size):
+            chunk_pairs = pairs_idx[i:i + chunk_size]
+            chunk_embeddings = torch.stack([
+                hyperedge_embeddings[[pair[0], pair[1]]].mean(dim=0)
+                for pair in chunk_pairs
+            ])
+            chunk_scores = self.predictor(chunk_embeddings).squeeze(-1)
+            all_scores.append(chunk_scores)
+        
+        return torch.cat(all_scores)
+    
+    def _forward_standard(self, node_embeddings, hyperedge_candidates):
+        """Standard forward pass for non-CE mode."""
+        scores = []
+        for hyperedge in hyperedge_candidates:
+            # Simple aggregation for standard mode (example)
+            if len(hyperedge) == 0:
+                scores.append(torch.tensor(0.0, device=node_embeddings.device))
+            else:
+                hyperedge_embedding = node_embeddings[hyperedge].mean(dim=0)
+                score = self.predictor(hyperedge_embedding.unsqueeze(0)).squeeze()
+                scores.append(score)
+        return torch.stack(scores)
+
+
+def create_negative_samples(existing_hyperedges, num_nodes, num_samples, min_size=2, max_size=5):
+    """
+    Create negative hyperedge samples that don't exist in the original hypergraph.
+    """
+    negative_samples = []
+    existing_set = set()
+    
+    # Convert existing hyperedges to set of frozensets for fast lookup
+    for hedge in existing_hyperedges:
+        existing_set.add(frozenset(hedge))
+    
+    while len(negative_samples) < num_samples:
+        # Random hyperedge size
+        hedge_size = np.random.randint(min_size, max_size + 1)
+        # Random nodes
+        nodes = np.random.choice(num_nodes, hedge_size, replace=False)
+        hedge = frozenset(nodes)
+        
+        # Check if this hyperedge doesn't exist
+        if hedge not in existing_set and len(hedge) >= min_size:
+            negative_samples.append(list(nodes))
+            
+    return negative_samples
+
+def incidence_to_hyperedge_index(incidence_matrix):
+    """
+    Convert incidence matrix to PyTorch Geometric hyperedge_index format.
+    
+    Args:
+        incidence_matrix: Binary matrix (N x E) where N=nodes, E=hyperedges
+        
+    Returns:
+        hyperedge_index: COO format tensor (2 x num_connections)
+                        - First row: node indices
+                        - Second row: hyperedge indices
+    """
+    # Find non-zero entries (node, hyperedge) pairs
+    nodes, hyperedges = torch.where(incidence_matrix == 1)
+    
+    # Stack to create hyperedge_index in COO format
+    hyperedge_index = torch.stack([nodes, hyperedges], dim=0)
+    return hyperedge_index
+
+def train_hyperedge_prediction(model, train_pos, train_neg, x, hyperedge_index, 
+                             epochs=10, lr=0.01):
+    """
+    Train the hyperedge prediction model using PyTorch Geometric's HypergraphConv.
+    """
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    criterion = nn.BCELoss()
+    
+    model.train()
+    print('hello')
+    for epoch in tqdm(range(epochs), desc="Training Progress"):
+        optimizer.zero_grad()
+        
+        # Positive samples
+        pos_scores = model(x, hyperedge_index, train_pos)
+        pos_labels = torch.ones(len(train_pos))
+        
+        # Negative samples  
+        neg_scores = model(x, hyperedge_index, train_neg)
+        neg_labels = torch.zeros(len(train_neg))
+        
+        # Combine scores and labels
+        all_scores = torch.cat([pos_scores.squeeze(), neg_scores.squeeze()])
+        all_labels = torch.cat([pos_labels, neg_labels])
+        
+        # Compute loss
+        loss = criterion(all_scores, all_labels)
+        loss.backward()
+        optimizer.step()
+        print(f"Hypergraph Epoch {epoch}, Loss: {loss.item():.4f}")
+
+def evaluate_hyperedge_prediction(model, test_pos, test_neg, x, hyperedge_index):
+    """
+    Evaluate the hyperedge prediction model using PyTorch Geometric's HypergraphConv.
+    """
+    model.eval()
+    with torch.no_grad():
+        # Positive samples
+        pos_scores = model(x, hyperedge_index, test_pos)
+        pos_labels = torch.ones(len(test_pos))
+        
+        # Negative samples
+        neg_scores = model(x, hyperedge_index, test_neg)  
+        neg_labels = torch.zeros(len(test_neg))
+        
+        # Combine
+        all_scores = torch.cat([pos_scores.squeeze(), neg_scores.squeeze()])
+        all_labels = torch.cat([pos_labels, neg_labels])
+        
+        # Compute metrics
+        auc = roc_auc_score(all_labels.numpy(), all_scores.numpy())
+        ap = average_precision_score(all_labels.numpy(), all_scores.numpy())
+        
+    return auc, ap
+
+def hypergraph_to_hyper_clique_graph(H, node_dict):
+    """
+    Convert hypergraph to hyper clique expansion graph.
+    This function creates a hyper clique expansion graph from the hypergraph H.
+    It iterates through the incidence matrix of the hypergraph and adds edges
+    between all pairs of nodes that belong to the same hyperedge.
+    
+    Args:
+        H (xgi.Hypergraph): The hypergraph to convert.
+        node_dict (dict): A dictionary mapping node indices to node names.
+        
+    Returns:
+        CE (xgi.Hypergraph): The hyper clique expansion hypergraph.
+    """
+    CE = xgi.Hypergraph()
+    matrix_incidence, _, _ = incidence_matrix(H, sparse=False, index=True)
+    unique_edges = set()
+    
+    for idx, hedge in enumerate(matrix_incidence.T):
+        nodes = [idx for idx, val in enumerate(hedge) if val == 1]
+        # Compute all pair combinations of nodes in the hyperedge
+        node_pairs = combinations(nodes, 2)
+        for pair in node_pairs:
+            unique_edges.add((node_dict[pair[0]], node_dict[pair[1]]))
+    
+    CE.add_edges_from(unique_edges)
+    print(f"Hyper Clique expansion graph - Nodes: {len(CE.nodes)}, Edges: {len(CE.edges)}")
+    return CE
+
+def hypergraph_to_2uniform_hypergraph(H, node_dict):
+    """
+    Convert hypergraph to 2-uniform hypergraph via clique expansion.
+    Each hyperedge becomes multiple 2-uniform hyperedges (one for each pair).
+    This maintains the hypergraph formalism while expanding higher-order edges.
+    """
+    import xgi
+    
+    H_2uniform = xgi.Hypergraph()
+    H_2uniform.add_nodes_from(node_dict.values())
+    
+    unique_pairs = set()  # Avoid duplicate pairs from different hyperedges
+    
+    for hedge_id in H.edges:
+        nodes = [node_dict[node] for node in H.edges.members(hedge_id)]
+        # Create 2-uniform hyperedges for all pairs
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                pair = tuple(sorted([nodes[i], nodes[j]]))
+                unique_pairs.add(pair)
+    
+    # Add all unique pairs as 2-uniform hyperedges
+    H_2uniform.add_edges_from(unique_pairs)
+    print(f"2-uniform hypergraph with - Nodes: {len(H_2uniform.nodes)}, Edges: {len(H_2uniform.edges)}")
+    return H_2uniform
+
+def run_hypergraph_prediction_pipeline(H, train_pos, train_neg, test_pos, test_neg, approach_name):
+    """
+    Run hyperedge prediction pipeline on a given hypergraph using HyperGCN.
+    
+    Args:
+        H: The hypergraph to run prediction on
+        train_pos, train_neg, test_pos, test_neg: Train/test splits
+        approach_name: Name for logging purposes
+        
+    Returns:
+        auc, ap: Evaluation metrics
+    """
+    print(f"\n" + "=" * 60)
+    print(f"{approach_name.upper()} APPROACH - PyTorch Geometric HypergraphConv")
+    print("=" * 60)
+    
+    # Get hypergraph properties
+    num_nodes = len(H.nodes)
+    hyperedges = H.edges
+    
+    # Create node mapping for consistent indexing
+    node_dict = {node: idx for idx, node in enumerate(H.nodes)}
+    
+    # Get incidence matrix and convert to PyTorch Geometric format
+    matrix_incidence, rowdict, coldict = incidence_matrix(H, sparse=False, index=True)
+    
+    # Convert to tensors and PyTorch Geometric format
+    incidence_tensor = torch.FloatTensor(matrix_incidence)
+    hyperedge_index = incidence_to_hyperedge_index(incidence_tensor)
+    node_features = torch.eye(num_nodes, dtype=torch.float)  # Identity features
+    
+    print(f"Hyperedge index shape: {hyperedge_index.shape}")
+    print(f"Number of node-hyperedge connections: {hyperedge_index.shape[1]}")
+    
+    if  approach_name == "Hyper Clique Expansion":
+        CE = True
+        # Initialize HypergraphConv model
+        hypergcn_model = HyperedgePredictionModel(
+            input_dim=num_nodes,
+            hidden_dim=64,
+            embedding_dim=32,
+            num_layers=2,
+            dropout=0.5,
+            CE=CE
+        )
+    else:
+        CE = False
+        # Initialize HypergraphConv model
+        hypergcn_model = HyperedgePredictionModel(
+            input_dim=num_nodes,
+            hidden_dim=64,
+            embedding_dim=32,
+            num_layers=2,
+            dropout=0.5,
+            CE=CE
+        )
+    print(f"\nTraining {approach_name} HypergraphConv model...")
+    train_hyperedge_prediction(
+        hypergcn_model, train_pos, train_neg, 
+        node_features, hyperedge_index, epochs=10
+    )
+    
+    # Evaluate HypergraphConv
+    auc, ap = evaluate_hyperedge_prediction(
+        hypergcn_model, test_pos, test_neg, node_features, hyperedge_index
+    )
+    
+    print(f"\n{approach_name} HypergraphConv Results:")
+    print(f"AUC: {auc:.4f}")
+    print(f"Average Precision: {ap:.4f}")
+    
+    return auc, ap
+
+def run_clique_hypergraph_prediction_pipeline(H, train_pos, train_neg, test_pos, test_neg, approach_name="Clique_Hypergraph"):
+    """
+    Run hyperedge prediction pipeline on a given clique hypergraph using HyperGCN.
+    
+    Args:
+        H: The hypergraph to run prediction on
+        train_pos, train_neg, test_pos, test_neg: Train/test splits
+        approach_name: Name for logging purposes
+        
+    Returns:
+        auc, ap: Evaluation metrics
+    """
+    print(f"\n" + "=" * 60)
+    print(f"{approach_name.upper()} APPROACH - PyTorch Geometric HypergraphConv")
+    print("=" * 60)
+    
+    # Get hypergraph properties
+    num_nodes = len(H.nodes)
+    hyperedges = H.edges
+    print(f"Number of nodes: {num_nodes}")
+    print(f"Number of hyperedges: {len(hyperedges)}")
+    
+    # Create node mapping for consistent indexing
+    node_dict = {node: idx for idx, node in enumerate(H.nodes)}
+    
+    # Get incidence matrix and convert to PyTorch Geometric format
+    matrix_incidence, rowdict, coldict = incidence_matrix(H, sparse=False, index=True)
+    print(f"Incidence matrix shape: {matrix_incidence.shape}")
+    
+    # Convert to tensors and PyTorch Geometric format
+    incidence_tensor = torch.FloatTensor(matrix_incidence)
+    hyperedge_index = incidence_to_hyperedge_index(incidence_tensor)
+    node_features = torch.eye(num_nodes, dtype=torch.float)  # Identity features
+    
+    print(f"Hyperedge index shape: {hyperedge_index.shape}")
+    print(f"Number of node-hyperedge connections: {hyperedge_index.shape[1]}")
+    
+    
+    # Initialize HypergraphConv model
+    hypergcn_model = HyperedgePredictionModel(
+        input_dim=num_nodes,
+        hidden_dim=64,
+        embedding_dim=32,
+        num_layers=2,
+        dropout=0.5
+    )
+    
+    print(f"\nTraining {approach_name} HypergraphConv model...")
+    train_hyperedge_prediction(
+        hypergcn_model, train_pos, train_neg, 
+        node_features, hyperedge_index, epochs=1
+    )
+    
+    # Evaluate HypergraphConv
+    auc, ap = evaluate_hyperedge_prediction(
+        hypergcn_model, test_pos, test_neg, node_features, hyperedge_index
+    )
+    
+    print(f"\n{approach_name} HypergraphConv Results:")
+    print(f"AUC: {auc:.4f}")
+    print(f"Average Precision: {ap:.4f}")
+    
+    return auc, ap
+
+@hydra.main(config_path="../conf", config_name="defaults", version_base="1.1")
+def main(cfg: DictConfig):
+    """
+    Complete hyperedge prediction pipeline using HyperGCN on both original hypergraph 
+    and hyper clique expansion approaches.
+    
+    Args:
+        cfg (DictConfig): Configuration object loaded by Hydra.
+    """
+    print("=" * 60)
+    print("HYPEREDGE PREDICTION PIPELINE")
+    print("=" * 60)
+    
+    ## Generate the original hypergraph
+    H = generate_hypergraph(cfg)
+    print(f"Hypergraph instantiated from dataset: {cfg.networks.dataset_name}")
+    print(f"Original Hypergraph: {H}")
+    
+    # Get original hypergraph properties
+    num_nodes = len(H.nodes)
+    hyperedges = H.edges
+    print(f"Number of nodes: {num_nodes}")
+    print(f"Number of hyperedges: {len(hyperedges)}")
+    
+    # ===================================================================
+    # PREPARE SHARED TRAIN/TEST SPLITS
+    # ===================================================================
+    print("\n" + "=" * 60)
+    print("PREPARING SHARED TRAIN/TEST SPLITS")
+    print("=" * 60)
+    
+    node_dict = {node: idx for idx, node in enumerate(H.nodes)}
+    node_dict_reverse = {idx: node for idx, node in enumerate(H.nodes)}
+
+
+    # Prepare positive samples (existing hyperedges)
+    pos_samples = [[node_dict[node] for node in H.edges.members(hedge)] for hedge in hyperedges if len(H.edges.members(hedge)) >= 2]
+
+    # Ratio used for training
+    ratio = 0.3
+    pos_samples = pos_samples[:int(len(pos_samples) * ratio)]
+    neg_samples = create_negative_samples(pos_samples, num_nodes, len(pos_samples))
+    
+    # Split data ONCE - these splits will be used by both approaches
+    train_pos, test_pos = train_test_split(pos_samples, test_size=0.2, random_state=42)
+    train_neg, test_neg = train_test_split(neg_samples, test_size=0.2, random_state=42)
+    
+    print(f"Training positive samples: {len(train_pos)}")
+    print(f"Training negative samples: {len(train_neg)}")
+    print(f"Test positive samples: {len(test_pos)}")
+    print(f"Test negative samples: {len(test_neg)}")
+    
+    # ===================================================================
+    # 1. ORIGINAL HYPERGRAPH APPROACH
+    # ===================================================================
+    original_auc, original_ap = run_hypergraph_prediction_pipeline(
+        H, train_pos, train_neg, test_pos, test_neg, "Original Hypergraph"
+    )
+    
+    # ===================================================================
+    # 2. HYPER CLIQUE EXPANSION APPROACH
+    # ===================================================================
+    print("\n" + "=" * 60)
+    print("CREATING HYPER CLIQUE EXPANSION HYPERGRAPH")
+    print("=" * 60)
+    
+    # Convert original hypergraph to hyper clique expansion hypergraph
+    CE = hypergraph_to_hyper_clique_graph(H, node_dict_reverse)
+    #H2 = hypergraph_to_2uniform_hypergraph(H, node_dict)
+    
+    # Run hypergraph prediction on hyper clique expansion
+    clique_auc, clique_ap = run_hypergraph_prediction_pipeline(
+        CE, train_pos, train_neg, test_pos, test_neg, 
+        "Hyper Clique Expansion"
+    )
+    
+    # ===================================================================
+    # COMPARISON RESULTS
+    # ===================================================================
+    print("\n" + "=" * 60)
+    print("COMPARISON RESULTS")
+    print("=" * 60)
+    print(f"Original Hypergraph           - AUC: {original_auc:.4f}, AP: {original_ap:.4f}")
+    print(f"Hyper Clique Expansion        - AUC: {clique_auc:.4f}, AP: {clique_ap:.4f}")
+    
+    improvement_auc = ((original_auc - clique_auc) / clique_auc) * 100 if clique_auc > 0 else 0
+    improvement_ap = ((original_ap - clique_ap) / clique_ap) * 100 if clique_ap > 0 else 0
+    
+    print(f"\nOriginal Hypergraph vs Hyper Clique Expansion:")
+    print(f"AUC Improvement: {improvement_auc:+.2f}%")
+    print(f"AP Improvement: {improvement_ap:+.2f}%")
+
+# ===================================================================
+
+# Entry point of the script
+if __name__ == "__main__":
+    main()

@@ -4,7 +4,11 @@ HyperDM/
 
 # Ignore Hydra configuration files
 outputs/
+/datasets/
+/networks/
+logfile
 *.pdf
+results/
 # Ignore Python cache files
 __pycache__/
 *.py[cod]
@@ -22,6 +26,9 @@ __pycache__/
 # Ignore log files
 *.log
 
+# Ignore Data files
+*.csv
+*.json
 # Ignore compiled files
 *.o
 *.so
@@ -42,3 +49,5 @@ dist/
 .vscode/
 .idea/
 
+# Ignore Experiments Outputs
+/experiments/

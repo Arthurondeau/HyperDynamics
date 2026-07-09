@@ -5,3 +5,8 @@
 defaults:
   - models: defaults
   - networks : defaults
+  - datasets: defaults
+  - edge_prediction: defaults
+  - experiments: defaults
+  - diagnostics: defaults
+  - results_viz: defaults
