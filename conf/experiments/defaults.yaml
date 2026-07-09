@@ -331,13 +331,13 @@ HMM_MLE:
     folds_seeds: [66] # Number of seed to test 
     n_folds: 10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
-    K: 45 # For training and visualizing heatmaps
-    K_range: [45,46]
-    K_step: 1
+    K: 15 # For training and visualizing heatmaps
+    K_range: [1,25]
+    K_step: 2
     n_iter_hmm: 10000
     n_iter_sb: 10000
-    lr_T: 0.005
-    lr_S: 0.005
+    lr_T: 0.05
+    lr_S: 0.05
     lam_S: 0
     lam_T: 0
     
@@ -346,35 +346,35 @@ HMM_MLE:
     val_ratio: 0.1
     hmm_eval_every: 5
     hmm_patience: 10
-    hmm_val_tol: 0.001
+    hmm_val_tol: 0.0001
     sb_eval_every: 5
     sb_patience: 10
-    sb_val_tol: 0.001
+    sb_val_tol: 0.0001
     # Existing specific HMM parameters
     alpha: 0.5
     ratio_traj: 1 
     MAX_COMBOS_PER_EM: 10
-    N_walks: 1500
-    walk_type: L
+    N_walks: 200
+    walk_type: NMC
     walk_length: 30
-    p_stay: 0.8
+    p_stay: 0
 
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/MC/
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/Final_Results/NMC/p_0/fixed_mc2
 
 Empirical_HMM_MLE:
   type: football #{football,cables}
   params:
     events_folder_path: /home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/
-    folds_seeds: [66] # Number of seed to test 
-    n_folds: 10 # Number of k-folds for each seed
+    folds_seeds: [70] # Number of seed to test 
+    n_folds: 10 #10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
     K: 3 # For training and visualizing heatmaps
-    K_range: [1,25] #[1,25]
+    K_range: [1,15] #[1,35] #[1,25]
     K_step: 2
-    n_iter_hmm: 2
-    n_iter_sb: 2
-    lr_T: 0.005
-    lr_S: 0.005
+    n_iter_hmm: 10000
+    n_iter_sb: 10000
+    lr_T: 0.05
+    lr_S: 0.05
     lam_S: 0
     lam_T: 0
 
@@ -392,11 +392,11 @@ Empirical_HMM_MLE:
     start_index: 0
     max_length: 30
     beam_width: 1
-    target_formation: 5
+    target_formation: [3421,3511]
     use_roles: True
     max_matches: 4000
-    target_team_name: Chelsea FCW
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Chelsea_FCW_config_final/formation_size_5/
+    target_team_name: Bayern Munich
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Bayern_Munich/formation_size_3421_3511
 
 
 

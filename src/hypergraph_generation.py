@@ -1,7 +1,7 @@
 import os
 import hydra
 from omegaconf import DictConfig
-from src.utils.hypergraph_utils import create_hypergraph
+from src.utils.hypergraph_utils import create_synthetic_hypergraph
 import xgi 
 
 
@@ -18,8 +18,7 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
     output_dir = cfg.networks.output_dir
 
     # Generate the hypergraph
-    dataset_name = cfg.networks.input_dir,cfg.networks.dataset_name
-    hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_hypergraph(
+    hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_synthetic_hypergraph(
         cfg.networks.input_dir, cfg.networks.dataset_name, cfg
     )
     

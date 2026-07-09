@@ -38,6 +38,34 @@ def filter_cables_by_year(cables, year_range_str):
             filtered.append(cable)
     return filtered
 
+
+def create_synthetic_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> tuple :
+    import xgi # Necessary because of Jobslist
+
+    # Params init
+    n = cfg["networks"][dataset_name]["n"]
+    min_order  = cfg["networks"][dataset_name]["min_order"]
+    max_order  = cfg["networks"][dataset_name]["max_order"]
+    order_step = cfg["networks"][dataset_name]["order_step"]        
+    k = cfg["networks"][dataset_name]["k"] # Number of edges of which a node is a part. Should be a multiple of 2.
+    l = cfg["networks"][dataset_name]["l"]# Overlap between edges
+    p_min = cfg["networks"][dataset_name]["p_min"] # The rewiring probability
+    p_max = cfg["networks"][dataset_name]["p_max"] # The rewiring probability
+    nb_p_values = cfg["networks"][dataset_name]["nb_p_values"]
+
+    
+    plist = np.logspace(np.log10(p_min), np.log10(p_max), num=nb_p_values)
+    orders_list = np.arange(min_order,max_order+1,step=order_step)
+
+    seed = cfg["networks"][dataset_name]["seed"]
+    Hlist = []
+    for p in plist:
+        H_union = xgi.Hypergraph()
+        for i, d in enumerate(orders_list):
+            H_union.add_edges_from(xgi.watts_strogatz_hypergraph(n=n,d=d,k=k,l=l,p=p,seed=seed).edges.members())
+        Hlist.append(H_union)
+    return Hlist, None, None, None, None, None
+
 def create_hypergraph(path_folder: str, dataset_name: str, cfg: DictConfig) -> xgi.Hypergraph:
     import xgi as xgi
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os 
+import pickle
 from tqdm import tqdm 
 import numpy as np
 from collections import defaultdict
@@ -29,6 +30,7 @@ from scipy import stats
 import matplotlib.patches as mpatches
 import matplotlib.lines as mlines
 import joblib
+from numba import njit, prange
 sns.set_context("poster", font_scale=0.7)
 ## CLEAR CACHE 
 import shutil, pathlib
@@ -39,6 +41,29 @@ for p in pathlib.Path('.').rglob('__pycache__'):
 
  
  #### UTILS ####
+def load_res(pkl_path):
+    """Robust loader — tries joblib, pickle, then torch."""
+    # Try joblib first (most likely if \x10 error appears)
+    try:
+        import joblib
+        return joblib.load(pkl_path)
+    except Exception:
+        pass
+    # Try standard pickle
+    try:
+        with open(pkl_path, "rb") as f:
+            return pickle.load(f)
+    except Exception:
+        pass
+    # Try torch
+    try:
+        import torch
+        res = torch.load(pkl_path, map_location="cpu", weights_only=False)
+        return {k: (v.detach().cpu().numpy() if hasattr(v, "detach") else v)
+                for k, v in res.items()}
+    except Exception as e:
+        raise RuntimeError(f"Could not load {pkl_path}: {e}")
+
 def get_team_trajectories(
     target_team_name,
     events_folder_path,
@@ -677,6 +702,7 @@ def build_raw_traj(trajectory_df, target_team, node_map):
             continue
             
         traj = row['player_trajectory']
+        formation = row['formation']
         
         # 2. Failsafe: Ensure the trajectory is a valid sequence, not NaN or empty
         if not isinstance(traj, (list, tuple, np.ndarray)) or len(traj) < 2:
@@ -695,6 +721,119 @@ def build_raw_traj(trajectory_df, target_team, node_map):
             team_raw_traj.append(int_traj)
 
     return team_raw_traj, max_length
+
+
+def generate_mc1_mixture(n_formations, V, n_trajs_per_formation, traj_length,
+                         seed=0, length_jitter=0.0, dirichlet_alpha=0.5,
+                         shared_start=True, return_matrices=False):
+    """
+    Generate a synthetic MIXTURE OF FIRST-ORDER MARKOV CHAINS.
+
+    Each "formation" is ONE first-order chain with its own random V×V transition
+    matrix. Trajectories within a formation are pure MC1 — NO higher-order memory.
+    Pooled across formations, the data is non-Markovian (mixture), but
+    within-formation it is exactly first-order. This is the negative control:
+    a correct pipeline should find within-formation CMI ≈ 0.
+
+    Args:
+        n_formations          : number of distinct first-order chains
+        V                     : alphabet size (number of zones/nodes)
+        n_trajs_per_formation : trajectories generated per formation
+        traj_length           : nominal trajectory length (steps)
+        seed                  : RNG seed
+        length_jitter         : if >0, lengths vary uniformly in
+                                [length*(1-jitter), length*(1+jitter)]
+        dirichlet_alpha       : controls how peaked each chain's rows are.
+                                small (0.1) → sharp, deterministic-ish chains
+                                (more distinguishable formations);
+                                large (1.0) → diffuse chains (harder to tell apart)
+        shared_start          : if True, all chains share the same start
+                                distribution (formations differ ONLY in dynamics,
+                                the cleanest design). If False, start also differs.
+        return_matrices       : if True, also return the true transition matrices
+
+    Returns:
+        traj_per_formation : dict {formation_label: [int32 arrays]}
+        (optional) matrices: dict {formation_label: V×V transition matrix}
+    """
+    rng = np.random.default_rng(seed)
+
+    # shared initial-state distribution (so formations differ only in transitions)
+    if shared_start:
+        pi0 = rng.dirichlet(np.ones(V))
+    # per-formation transition matrices
+    matrices = {}
+    for f in range(n_formations):
+        # each row of M is a Dirichlet draw → a valid probability distribution
+        M = rng.dirichlet(np.ones(V) * dirichlet_alpha, size=V)  # (V, V)
+        matrices[f"synth_form_{f}"] = M
+
+    traj_per_formation = defaultdict(list)
+
+    for form_label, M in matrices.items():
+        pi = pi0 if shared_start else rng.dirichlet(np.ones(V))
+        for _ in range(n_trajs_per_formation):
+            # trajectory length (optionally jittered)
+            if length_jitter > 0:
+                lo = int(traj_length * (1 - length_jitter))
+                hi = int(traj_length * (1 + length_jitter))
+                L = rng.integers(max(2, lo), max(3, hi + 1))
+            else:
+                L = traj_length
+
+            traj = np.empty(L, dtype=np.int32)
+            traj[0] = rng.choice(V, p=pi)            # start state
+            for t in range(1, L):
+                traj[t] = rng.choice(V, p=M[traj[t-1]])  # FIRST-ORDER step
+            traj_per_formation[form_label].append(traj)
+
+    if return_matrices:
+        return traj_per_formation, matrices
+    return traj_per_formation
+
+def build_raw_traj_per_formation(trajectory_df, target_team, node_map):
+    """
+    Build empirical tau-step transition matrices for a specific team.
+    
+    Args:
+        trajectory_df: DataFrame with columns 'team', 'player_trajectory'
+        target_team:   str, the specific team to extract trajectories for
+        node_map:      Dict mapping node names to integer IDs
+        
+    Returns:
+        team_raw_traj: list of 1D numpy arrays (dtype=int32)
+        max_length:    int, the maximum trajectory length found
+    """
+    max_length = 0
+    team_raw_traj_per_formation = defaultdict(list)
+
+    
+    for _, row in trajectory_df.iterrows():
+        # 1. Check if this row belongs to the team we are looking for
+        if row['team'] != target_team:
+            continue
+            
+        traj = row['player_trajectory']
+        formation = row['formation']
+        
+        # 2. Failsafe: Ensure the trajectory is a valid sequence, not NaN or empty
+        if not isinstance(traj, (list, tuple, np.ndarray)) or len(traj) < 2:
+            continue
+            
+        # 3. Build the integer array
+        int_traj = np.array(
+            [node_map[node] for node in traj if node in node_map],
+            dtype=np.int32
+        )
+        
+        # 4. Append if valid
+        if len(int_traj) >= 2:
+            if len(int_traj) > max_length:
+                max_length = len(int_traj)
+            team_raw_traj_per_formation[formation].append(int_traj)
+
+
+    return team_raw_traj_per_formation, max_length
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -918,17 +1057,42 @@ def _estep_sb(traj, S, B):
 
     return S_num, S_den, B_num, B_den, total_ll
 
+### DUMMY MODEL 
+
+def eval_dummy_uniform_model(
+    test_trajs: List[List[int]],
+    n_vertices: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Evaluates a completely random walk where P(v_t) = 1/V for all t.
+    Provides the absolute lower bound for log-likelihood.
+    """
+    V = n_vertices
+    valid_trajs = [t for t in test_trajs if len(t) >= 2]
+    n = len(valid_trajs)
+    
+    ll_all    = np.zeros(n, dtype=np.float64)
+    steps_all = np.zeros(n, dtype=np.int64)
+    
+    uniform_ll = np.log(1.0 / V)
+
+    for i, traj in enumerate(valid_trajs):
+        T_len = len(traj)
+        # Every step (from t=1 to T_len-1) incurs the exact same penalty
+        ll_all[i] = uniform_ll * (T_len - 1)
+        steps_all[i] = T_len - 1
+
+    return ll_all, steps_all
 
 ### NULL SECOND ORDER MARKOV 
-def train_markov2_model_clipped(
+def train_markov2_model(
     train_trajs: List[List[int]],
     n_vertices: int,
 ) -> Dict:
     V = n_vertices
-    counts_1 = np.zeros((V, V),    dtype=np.float64)
+    counts_1 = np.zeros((V, V), dtype=np.float64)
     counts_2 = np.zeros((V, V, V), dtype=np.float64)
 
-    # 1. Collect empirical counts
     for traj in train_trajs:
         arr = [int(x) for x in traj]
         if len(arr) < 2:
@@ -938,135 +1102,352 @@ def train_markov2_model_clipped(
         for t in range(len(arr) - 2):
             counts_2[arr[t], arr[t+1], arr[t+2]] += 1.0
 
-    # 2. Raw MLE with 1/V fallback for T1
+    # --- Good-Turing Epsilon Calculation ---
+    N1 = np.sum(counts_1 == 1.0)
+    N_total = counts_1.sum()
+    
+    if N_total > 0 and N1 > 0:
+        epsilon_gt = N1 / N_total
+    else:
+        # Fallback to Jeffrey's Prior if no singletons exist (rare, but safe)
+        epsilon_gt = (0.5 * V) / (N_total + 0.5 * V)
+    # ---------------------------------------
+
+    # T1: Pure MLE
     T1 = np.zeros((V, V), dtype=np.float64)
+    seen_1 = np.zeros(V, dtype=bool)
     for a in range(V):
         s = counts_1[a].sum()
         if s > 0:
             T1[a] = counts_1[a] / s
-        else:
-            T1[a] = np.ones(V) / V
+            seen_1[a] = True
 
-    # 3. Raw MLE with 1/V fallback for T2
+    # T2: Pure MLE
     T2 = np.zeros((V, V, V), dtype=np.float64)
+    seen_2 = np.zeros((V, V), dtype=bool)
     for a in range(V):
         for b in range(V):
             s = counts_2[a, b].sum()
             if s > 0:
                 T2[a, b] = counts_2[a, b] / s
-            else:
-                T2[a, b] = np.ones(V) / V
+                seen_2[a, b] = True
 
-    # 4. The Clipping Hack (To match SB exactly)
-    T1 = np.clip(T1, 1e-12, 1.0)
-    T1 = T1 / T1.sum(axis=1, keepdims=True)
+    return {
+        "T1": T1, 
+        "T2": T2, 
+        "seen_1": seen_1, 
+        "seen_2": seen_2, 
+        "epsilon": epsilon_gt  # Pass it out here!
+    }
 
-    T2 = np.clip(T2, 1e-12, 1.0)
-    T2 = T2 / T2.sum(axis=2, keepdims=True)
-
-    return {"T1": T1, "T2": T2}
-
-def eval_markov2_model_clipped(
-    test_trajs: List[List[int]],
-    mc2_res: Dict,
-) -> Tuple[np.ndarray, np.ndarray]:
-    T1, T2 = mc2_res["T1"], mc2_res["T2"]
-    
-    valid_trajs = [t for t in test_trajs if len(t) >= 2]
-    n = len(valid_trajs)
-    ll_all    = np.zeros(n, dtype=np.float64)
-    steps_all = np.zeros(n, dtype=np.int64)
-
-    for i, traj in enumerate(valid_trajs):
-        arr = [int(x) for x in traj]
-        T_len = len(arr)
-
-        # Initial step
-        a0, a1 = int(arr[0]), int(arr[1])
-        ll = np.log(T1[a0, a1]) 
-
-        # Subsequent steps
-        for t in range(1, T_len - 1):
-            a, b, c = int(arr[t-1]), int(arr[t]), int(arr[t+1])
-            p = T2[a, b, c]
-            ll += np.log(p) 
-
-        ll_all[i]    = ll
-        steps_all[i] = T_len - 1
-
-    return ll_all, steps_all
-
-def train_markov2_model(
-    train_trajs: List[List[int]],
-    n_vertices: int,
-    alpha: float = 0.01  # Laplace smoothing parameter
-) -> Dict:
-    V = n_vertices
-    counts_1 = np.zeros((V, V),    dtype=np.float64)
-    counts_2 = np.zeros((V, V, V), dtype=np.float64)
-
-    # 1. Collect empirical counts
-    for traj in train_trajs:
-        arr = [int(x) for x in traj]   # force pure Python ints
-        if len(arr) < 2:
-            continue
-        for t in range(len(arr) - 1):
-            counts_1[arr[t], arr[t+1]] += 1.0
-        for t in range(len(arr) - 2):
-            counts_2[arr[t], arr[t+1], arr[t+2]] += 1.0
-
-    # 2. Smooth and normalize T1 (First-order transitions)
-    T1 = np.zeros((V, V), dtype=np.float64)
-    for a in range(V):
-        # Add alpha to all V possible transitions to prevent zero-probability
-        smoothed = counts_1[a] + alpha
-        T1[a] = smoothed / smoothed.sum()
-
-    # 3. Smooth and normalize T2 (Second-order transitions)
-    T2 = np.zeros((V, V, V), dtype=np.float64)
-    for a in range(V):
-        for b in range(V):
-            # Add alpha to all V possible transitions to prevent zero-probability
-            smoothed = counts_2[a, b] + alpha
-            T2[a, b] = smoothed / smoothed.sum()
-
-    return {"T1": T1, "T2": T2}
 
 def eval_markov2_model(
     test_trajs: List[List[int]],
     mc2_res: Dict,
+    lambda2: float,
+    epsilon: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    T1, T2 = mc2_res["T1"], mc2_res["T2"]
+    """
+    Jelinek-Mercer interpolated MC2, entirely independent of the SB model.
     
+    P(c|a,b) = lambda2 * T2_MLE[a,b,c] + (1-lambda2) * P1_smoothed[b,c]
+    
+    The epsilon prior on the 1st-order model guarantees no log(0) crashes 
+    while keeping the baseline strictly chronological.
+    """
+    T1     = mc2_res["T1"]
+    T2     = mc2_res["T2"]
+    seen_1 = mc2_res["seen_1"]
+    seen_2 = mc2_res["seen_2"]
+    V      = T1.shape[0]
+
     valid_trajs = [t for t in test_trajs if len(t) >= 2]
     n = len(valid_trajs)
     ll_all    = np.zeros(n, dtype=np.float64)
     steps_all = np.zeros(n, dtype=np.int64)
 
     for i, traj in enumerate(valid_trajs):
-        arr = [int(x) for x in traj]
+        arr   = [int(x) for x in traj]
         T_len = len(arr)
-
-        # Initial first-order step
-        a0, a1 = int(arr[0]), int(arr[1])
-        # Because T1 is smoothed, p will never be 0. We evaluate exactly what the model learned.
-        ll = np.log(T1[a0, a1]) 
-
-        # Subsequent second-order steps
-        for t in range(1, T_len - 1):
-            a, b, c = int(arr[t-1]), int(arr[t]), int(arr[t+1])
-            p = T2[a, b, c]
+        
+        # Step 0: 1st-order only (no bigram context available)
+        b, c = arr[0], arr[1]
+        
+        # Consistent p1 formula guaranteeing sum to 1.0
+        if seen_1[b]:
+            p1 = (1 - epsilon) * T1[b, c] + (epsilon / V)
+        else:
+            p1 = 1.0 / V
             
-            # Because T2 is smoothed, p will never be 0. 
-            # The model is penalized correctly for low-probability transitions.
-            ll += np.log(p) 
+        ll = np.log(p1)
+
+        # Steps 1..T-2: Jelinek-Mercer interpolation
+        for t in range(1, T_len - 1):
+            a, b, c = arr[t-1], arr[t], arr[t+1]
+
+            # 1. Base 1st-order probability (safely smoothed)
+            if seen_1[b]:
+                p1 = (1 - epsilon) * T1[b, c] + (epsilon / V)
+            else:
+                p1 = 1.0 / V
+
+            # 2. Interpolate with 2nd-order (if history exists)
+            if seen_2[a, b]:
+                p2 = T2[a, b, c]
+                p = (lambda2 * p2) + ((1 - lambda2) * p1)
+            else:
+                p = p1  # 100% fallback to 1st-order
+                
+            ll += np.log(p)
 
         ll_all[i]    = ll
         steps_all[i] = T_len - 1
 
     return ll_all, steps_all
 
+def tune_mc2_parameters_good_turing(
+    train_trajs: List[List[int]],
+    val_trajs:   List[List[int]],
+    n_vertices:  int,
+    lambda2_grid: List[float] = None,
+) -> Tuple[Dict, float, float]:
+    """
+    Tunes the interpolation weight (lambda2) on the validation set.
+    The prior (epsilon) is mathematically derived from the training data 
+    using Good-Turing estimation, eliminating the need for a 2D grid search.
+    """
+    # Exclude 1.0 from lambda2 to prevent 100% pure MLE log(0) crashes on unseen targets
+    if lambda2_grid is None:
+        lambda2_grid = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99]
+
+    # Train counts once and extract the mathematically derived safety net
+    mc2_res = train_markov2_model(train_trajs, n_vertices)
+    
+    # Retrieve the Good-Turing epsilon generated during training
+    epsilon_gt = mc2_res["epsilon"]
+    
+    best_ll  = -np.inf
+    best_lam = 0.0
+
+    print(f"  Tuning MC2 Jelinek-Mercer \u03bb2 (Good-Turing \u03b5 = {epsilon_gt:.2e})...")
+    
+    for lam in lambda2_grid:
+        ll_val, steps_val = eval_markov2_model(
+            val_trajs, 
+            mc2_res, 
+            lambda2=lam, 
+            epsilon=epsilon_gt
+        )
+        val_ll = ll_val.sum() / max(steps_val.sum(), 1)
+        print(f"    \u03bb2={lam:.2f} | val_LL={val_ll:.4f}")
+        
+        if val_ll > best_ll:
+            best_ll  = val_ll
+            best_lam = lam
+
+    print(f"  MC2 Best Params: \u03bb2={best_lam:.2f}, \u03b5={epsilon_gt:.1e} | val_LL={best_ll:.4f}\n")
+    
+    return mc2_res, best_lam, epsilon_gt
+
+def eval_all_models_on_mc2_seen_steps(
+    test_trajs: List[List[int]],
+    mc2_res: Dict,
+    sb_res: Dict,
+    hmm_res: Dict,
+) -> Dict:
+    """
+    Evaluates ALL models on ONLY the steps where MC2 has
+    full 2nd-order MLE information (seen context AND nonzero transition).
+    
+    This is the only fair comparison:
+    - MC2 uses pure MLE (no backoff needed)
+    - SB uses P_SB on same steps
+    - HMM uses P_HMM on same steps
+    - All three score identical steps → perfectly symmetric
+    """
+    T2     = mc2_res["T2"]
+    seen_2 = mc2_res["seen_2"]
+    P_sb   = sb_res["S"] @ sb_res["B"]          # (V,V)
+    P_hmm  = hmm_res["S"] @ hmm_res["T"] @ hmm_res["B"]  # (V,V)
+
+    valid_trajs = [t for t in test_trajs if len(t) >= 2]
+    n = len(valid_trajs)
+
+    ll_mc2  = np.zeros(n, dtype=np.float64)
+    ll_sb   = np.zeros(n, dtype=np.float64)
+    ll_hmm  = np.zeros(n, dtype=np.float64)
+    steps   = np.zeros(n, dtype=np.int64)
+
+    skipped = 0
+    total   = 0
+
+    for i, traj in enumerate(valid_trajs):
+        arr   = [int(x) for x in traj]
+        T_len = len(arr)
+
+        for t in range(1, T_len - 1):
+            a, b, c = arr[t-1], arr[t], arr[t+1]
+            total += 1
+
+            # Only score steps where MC2 has full information
+            if not seen_2[a, b] or T2[a, b, c] == 0.0:
+                skipped += 1
+                continue
+
+            # All three models score the same step
+            ll_mc2[i] += np.log(T2[a, b, c])        # pure MLE, no backoff
+            ll_sb[i]  += np.log(P_sb[b, c])          # SB on same step
+            ll_hmm[i] += np.log(P_hmm[b, c])         # HMM on same step
+            steps[i]  += 1
+
+    covered = total - skipped
+    print(f"  Coverage: {covered}/{total} steps ({100*covered/max(total,1):.1f}%)")
+    print(f"  MC2  covered LL/step: {ll_mc2.sum()/max(steps.sum(),1):.4f}")
+    print(f"  SB   covered LL/step: {ll_sb.sum()/max(steps.sum(),1):.4f}")
+    print(f"  HMM  covered LL/step: {ll_hmm.sum()/max(steps.sum(),1):.4f}")
+
+    return {
+        "ll_mc2":  ll_mc2,  "ll_sb":  ll_sb,  "ll_hmm": ll_hmm,
+        "steps":   steps,
+        "ll_mc2_per_step": ll_mc2.sum() / max(steps.sum(), 1),
+        "ll_sb_per_step":  ll_sb.sum()  / max(steps.sum(), 1),
+        "ll_hmm_per_step": ll_hmm.sum() / max(steps.sum(), 1),
+        "coverage":        covered,
+        "total_steps":     total,
+    }
+
+
+def train_pure_mc2_laplace(train_trajs: List[List[int]], n_vertices: int) -> np.ndarray:
+    """
+    Returns only the raw 2nd-order transition counts. 
+    No probabilities are calculated yet.
+    """
+    V = n_vertices
+    counts_2 = np.zeros((V, V, V), dtype=np.float64)
+
+    for traj in train_trajs:
+        arr = [int(x) for x in traj]
+        for t in range(len(arr) - 2):
+            counts_2[arr[t], arr[t+1], arr[t+2]] += 1.0
+
+    return counts_2
+
+def eval_pure_mc2_laplace(test_trajs, counts_2, alpha=0.01):
+    V = counts_2.shape[0]
+    # Precompute 1st-order counts from the 2nd-order tensor
+    counts_1 = counts_2.sum(axis=0)  # (V,V): counts_1[b,c] = sum_a counts_2[a,b,c]
+
+    valid_trajs = [t for t in test_trajs if len(t) >= 2]
+    n = len(valid_trajs)
+    ll_all    = np.zeros(n, dtype=np.float64)
+    steps_all = np.zeros(n, dtype=np.int64)
+
+    for i, traj in enumerate(valid_trajs):
+        arr   = [int(x) for x in traj]
+        T_len = len(arr)
+        ll = 0.0
+
+        # Step 0: v_0 → v_1 via 1st-order marginal (Laplace smoothed)
+        b, c = arr[0], arr[1]
+        p1 = (counts_1[b, c] + alpha) / (counts_1[b].sum() + V * alpha)
+        ll += np.log(p1)
+
+        # Steps 1..T-2: full 2nd-order
+        for t in range(1, T_len - 1):
+            a, b, c = arr[t-1], arr[t], arr[t+1]
+            p = (counts_2[a, b, c] + alpha) / (counts_2[a, b].sum() + V * alpha)
+            ll += np.log(p)
+
+        ll_all[i]    = ll
+        steps_all[i] = T_len - 1   # ← now matches HMM/SB/GT
+    return ll_all, steps_all
+
+def eval_pure_mc2_laplace_biaised(
+    test_trajs: List[List[int]],
+    counts_2: np.ndarray,
+    alpha: float = 0.01,
+) -> Tuple[np.ndarray, np.ndarray]:
+    V = counts_2.shape[0]
+    valid_trajs = [t for t in test_trajs if len(t) >= 3]
+    n = len(valid_trajs)
+
+    ll_all    = np.zeros(n, dtype=np.float64)
+    steps_all = np.zeros(n, dtype=np.int64)
+
+    for i, traj in enumerate(valid_trajs):
+        arr   = [int(x) for x in traj]
+        T_len = len(arr)
+        ll = 0.0
+
+        for t in range(1, T_len - 1):
+            a, b, c = arr[t-1], arr[t], arr[t+1]
+            numerator   = counts_2[a, b, c] + alpha
+            denominator = counts_2[a, b].sum() + (V * alpha)
+            ll += np.log(numerator / denominator)
+
+        ll_all[i]    = ll
+        steps_all[i] = T_len - 2   # ← this is correct GIVEN the loop range above
+
+    return ll_all, steps_all
+
+
+def train_pure_mc1_laplace(train_trajs: List[List[int]], n_vertices: int) -> np.ndarray:
+    """
+    Returns only the raw 1st-order transition counts. 
+    No probabilities are calculated yet.
+    """
+    V = n_vertices
+    counts_1 = np.zeros((V, V), dtype=np.float64)
+
+    for traj in train_trajs:
+        arr = [int(x) for x in traj]
+        # Count pairs (a -> b)
+        for t in range(len(arr) - 1):
+            counts_1[arr[t], arr[t+1]] += 1.0
+
+    return counts_1
+
+def eval_pure_mc1_laplace(
+    test_trajs: List[List[int]],
+    counts_1: np.ndarray,
+    alpha: float = 0.01  # Standard Laplace prior
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Evaluates a strictly 1st-order Markov Chain.
+    Uses Additive (Laplace) smoothing to prevent log(0) crashes.
+    No tuning is required.
+    """
+    V = counts_1.shape[0]
+    valid_trajs = [t for t in test_trajs if len(t) >= 2]
+    n = len(valid_trajs)
+    ll_all    = np.zeros(n, dtype=np.float64)
+    steps_all = np.zeros(n, dtype=np.int64)
+
+    for i, traj in enumerate(valid_trajs):
+        arr   = [int(x) for x in traj]
+        T_len = len(arr)
+        
+        ll = 0.0
+
+        # Steps 0..T-2: Pure Laplace-smoothed MC1
+        for t in range(T_len - 1):
+            a, b = arr[t], arr[t+1]
+
+            # P(b|a) = (Count + alpha) / (Total_History_Count + V * alpha)
+            numerator = counts_1[a, b] + alpha
+            denominator = counts_1[a].sum() + (V * alpha)
+            
+            p = numerator / denominator
+            ll += np.log(p)
+
+        ll_all[i]    = ll
+        steps_all[i] = T_len - 1
+
+    return ll_all, steps_all
+
+
 ### NULL PAIRWISE 
+
 def train_null_sb_model(
     train_trajs: List[List[int]],
     n_vertices: int,
@@ -1138,31 +1519,17 @@ def train_null_sb_model(
         train_ll = total_ll / max(total_steps, 1)
 
         # ── Closed-form M-step ──
-        # S[v, e] = S_num[v,e] / S_den[v]
         for v in range(n_vertices):
-            if S_den_total[v] > 0:
-                for e in range(K):
-                    S[v, e] = (S_num_total[v, e]) / (S_den_total[v]) 
-            else:
-                raise ValueError("Careful Uniform Probability Used")
-                for e in range(K):
-                    S[v, e] = 1.0 / K
+                    for e in range(K):
+                        S[v, e] = (S_num_total[v, e]) / S_den_total[v]
 
-        # B[e, v] = B_num[e,v] / B_den[e]
         for e in range(K):
-            if B_den_total[e] > 0:
-                for v in range(n_vertices):
-                    B[e, v] = B_num_total[e, v] / B_den_total[e]
-            else:
-                raise ValueError("Careful Uniform Probability Used")
-                for v in range(n_vertices):
-                    B[e, v] = 1.0 / n_vertices
+                    for v in range(n_vertices):
+                        B[e, v] = (B_num_total[e, v]) / B_den_total[e] 
 
         # Ensure numerical stability to prevent s == 0 in the next E-step
-        S = np.clip(S, 1e-12, 1.0)
         S = S / S.sum(axis=1, keepdims=True)
         
-        B = np.clip(B, 1e-12, 1.0)
         B = B / B.sum(axis=1, keepdims=True)
         
 
@@ -1576,7 +1943,657 @@ def _parallel_estep_hmm(traj_arr, lengths, S, B, T):
 
 
 
+def random_search_hmm(
+    train_trajs, val_trajs, K, sb_res, n_vertices, seed,
+    n_trials=100,
+    n_iter_hmm=300,
+    eval_every=10,
+    patience=15,
+    val_tol=1e-4,
+):
+    """
+    Random search over HMM hyperparameters.
+    
+    Bergstra & Bengio (2012): random search is more efficient than
+    grid search for neural network hyperparameter optimization —
+    same principle applies here.
+    
+    n_trials=100 gives good coverage in ~reasonable time.
+    """
+    rng_search = np.random.default_rng(seed)
+
+    best_val_ll  = -np.inf
+    best_config  = None
+    best_hmm_res = None
+    results      = []
+
+    for trial in range(n_trials):
+
+        # ── Sample hyperparameters (log-uniform for lr, linear for others) ──
+        config = {
+            # Log-uniform: covers many orders of magnitude fairly
+            "lr_T":         float(10 ** rng_search.uniform(-3, 1)),
+            "lr_S":         float(10 ** rng_search.uniform(-3, 1)),
+            #"lam_T":        float(10 ** rng_search.uniform(-3, 1))
+            #                if rng_search.random() > 0.2 else 0.0,
+            #"lam_S":        float(10 ** rng_search.uniform(-3, 0))
+            #                if rng_search.random() > 0.3 else 0.0,
+            "lam_T": 0.0,
+            "lam_S": 0.0,
+            # Linear-uniform
+            "mix_ratio":    float(rng_search.uniform(0.0, 0.6)),
+            #"noise_std":    float(rng_search.uniform(0.01, 0.5)),
+            "noise_std": 1.0,
+            "anneal_start": float(rng_search.uniform(0.0, 0.3)),
+            "anneal_end":   float(rng_search.uniform(0.6, 1.0)),
+            "n_restarts":   int(rng_search.integers(2, 6)),
+        }
+
+        # Ensure valid anneal schedule
+        if config["anneal_start"] >= config["anneal_end"]:
+            config["anneal_end"] = config["anneal_start"] + 0.2
+
+        try:
+            hmm_res = baum_welch_warmstart_opti(
+                train_trajs, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,
+                lr_T=config["lr_T"],
+                lr_S=config["lr_S"],
+                lam_S=config["lam_S"],
+                lam_T=config["lam_T"],
+                eval_every=eval_every,
+                patience=patience,
+                val_tol=val_tol,
+                seed=seed + trial,
+                val_trajs=val_trajs,
+                n_restarts=config["n_restarts"],
+                mix_ratio_S=config["mix_ratio"],
+                mix_ratio_B=config["mix_ratio"],
+                noise_std=config["noise_std"],
+                anneal_start=config["anneal_start"],
+                anneal_end=config["anneal_end"],
+                verbose=False,
+            )
+
+            val_ll = hmm_res.get("best_val_ll", -np.inf)
+            if val_ll is None:
+                val_ll = -np.inf
+
+            results.append({**config, "val_ll": val_ll})
+
+            if val_ll > best_val_ll:
+                best_val_ll  = val_ll
+                best_config  = config
+                best_hmm_res = hmm_res
+                print(f"  Trial {trial+1:3d}/{n_trials} ★ val_LL={val_ll:.4f} | "
+                      f"lr_T={config['lr_T']:.4f} lr_S={config['lr_S']:.4f} "
+                      f"lam_T={config['lam_T']:.4f} lam_S={config['lam_S']:.4f} "
+                      f"mix={config['mix_ratio']:.2f} noise={config['noise_std']:.2f}")
+            else:
+                print(f"  Trial {trial+1:3d}/{n_trials} | val_LL={val_ll:.4f} "
+                      f"(best={best_val_ll:.4f})")
+
+        except Exception as ex:
+            print(f"  Trial {trial+1:3d}/{n_trials} FAILED: {ex}")
+            continue
+
+    df_results = pd.DataFrame(results).sort_values("val_ll", ascending=False)
+
+    print("\n" + "=" * 60)
+    print("TOP 10 CONFIGURATIONS")
+    print("=" * 60)
+    print(df_results.head(10).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print(f"\nBest val LL: {best_val_ll:.4f}")
+    print(f"Best config: {best_config}")
+
+    return best_hmm_res, best_config, df_results
+
+def baum_welch_warmstart_opti(
+    train_trajs, K, sb_res,
+    n_iter_hmm, lr_T, lr_S,
+    lam_S, lam_T,
+    eval_every, patience, val_tol, seed,
+    val_trajs=None,
+    beta1=0.9, beta2=0.999, eps=1e-8,
+    verbose=True,
+    # ── New optimization hyperparameters ──
+    n_restarts=5,           # number of random restarts
+    mix_ratio_S=0.3,        # 0=pure SB, 1=pure random — sweet spot 0.2-0.4
+    mix_ratio_B=0.3,
+    noise_std=1,          # logit-space noise for symmetry breaking
+    grad_clip=5.0,          # max gradient norm — prevents Adam explosion
+    anneal_start=0.2,       # fraction of iters before annealing kicks in
+    anneal_end=0.9,         # fraction of iters where lam reaches 0
+):
+    """
+    Joint HMM training via generalized-EM with Adam in logit space.
+    
+    Optimizations:
+    - Multiple random restarts with best val LL selection
+    - Controlled SB warmstart mixing (not pure random)
+    - Single clean perturbation in logit space
+    - Gradient clipping to prevent Adam explosion
+    - Delayed annealing (pure exploration first, then decay)
+    - Consistent gradient scaling by total_steps
+    - Fixed lam_T scaling (no double division)
+    """
+    n_vertices = sb_res["S"].shape[0]
+    frozen = lr_S is None
+
+    valid_trajs = [t for t in train_trajs if len(t) >= 2]
+    traj_arr, lengths = prepare_traj_array(valid_trajs)
+    n_total = len(valid_trajs)
+
+    use_early_stop = val_trajs is not None and len(val_trajs) > 0
+    if use_early_stop:
+        val_valid = [t for t in val_trajs if len(t) >= 2]
+        use_early_stop = len(val_valid) > 0
+        if use_early_stop:
+            val_arr, val_lengths = prepare_traj_array(val_valid)
+
+    # ── Run multiple restarts, keep best ──
+    global_best_val_ll = -np.inf
+    global_best_state  = None
+    global_best_hist   = None
+
+    for restart in range(n_restarts):
+        rng = np.random.default_rng(seed + restart * 1000)
+
+        if verbose:
+            print(f"\n  ── Restart {restart+1}/{n_restarts} ──")
+
+        # ── B: Controlled warm start ──
+        # mix_ratio=0 → pure SB (may be trapped)
+        # mix_ratio=1 → pure random (slow convergence)
+        # mix_ratio=0.3 → breaks symmetry while keeping SB structure
+        B_sbm  = sb_res["B"].copy()
+        B_rand = rng.dirichlet(np.ones(n_vertices), size=K)
+        B = (1.0 - mix_ratio_B) * B_sbm + mix_ratio_B * B_rand
+        B = np.clip(B, 1e-12, 1.0)
+        B = B / B.sum(axis=1, keepdims=True)
+
+        # ── S: Controlled warm start + single logit-space perturbation ──
+        if not frozen:
+            S_sbm  = sb_res["S"].copy()
+            S_rand = rng.dirichlet(np.ones(K), size=n_vertices)
+            S_mix  = (1.0 - mix_ratio_S) * S_sbm + mix_ratio_S * S_rand
+            # Single clean perturbation in logit space
+            L_S = np.log(S_mix + 1e-10) + rng.normal(0, noise_std, size=S_mix.shape)
+            S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+            S = np.clip(S, 1e-12, 1.0)
+            S = S / S.sum(axis=1, keepdims=True)
+            m_LS = np.zeros_like(S)
+            v_LS = np.zeros_like(S)
+        else:
+            S = sb_res["S"].copy()
+
+        # ── T: Symmetry breaking — single perturbation ──
+        # Generic diagonal-dominant init
+        alpha_diag = 5.0   # concentration on diagonal
+        T_init = np.eye(K) * alpha_diag + np.ones((K,K))
+        T_base = T_init / T_init.sum(axis=1, keepdims=True)
+        L_T = np.log(T_base + 1e-10) + rng.normal(0, noise_std, size=(K, K))
+        T = np.exp(L_T - L_T.max(axis=1, keepdims=True))
+        T = np.clip(T, 1e-12, 1.0)
+        T = T / T.sum(axis=1, keepdims=True)
+        m_LT = np.zeros((K, K))
+        v_LT = np.zeros((K, K))
+
+        hist = {"ll_hmm": [], "T_entropy": [], "val_ll": [], "val_iter": []}
+        best_val_ll    = -np.inf
+        best_state     = None
+        best_iter      = 0
+        no_improve_checks = 0
+
+        for iteration in range(n_iter_hmm):
+            t_adam = iteration + 1
+
+            # ── Delayed annealing ──
+            # Phase 1 [0, anneal_start]:     lam = lam_max  (exploration)
+            # Phase 2 [anneal_start, anneal_end]: lam decays linearly to 0
+            # Phase 3 [anneal_end, 1]:       lam = 0        (pure MLE)
+            progress = iteration / max(n_iter_hmm - 1, 1)
+            if progress < anneal_start:
+                anneal_factor = 1.0
+            elif progress < anneal_end:
+                anneal_factor = 1.0 - (progress - anneal_start) / (anneal_end - anneal_start)
+            else:
+                anneal_factor = 0.0
+
+            current_lam_T = lam_T * anneal_factor          # fixed: no /K here
+            current_lam_S = lam_S * anneal_factor if not frozen else 0.0
+
+            # ── E-step ──
+            B_num, B_den, S_grad, T_grad, total_ll, total_steps = \
+                _parallel_estep_hmm(traj_arr, lengths, S, B, T)
+            print(f"T_grad norm: {np.linalg.norm(T_grad):.6f}")
+            print(f"T_grad max:  {np.abs(T_grad).max():.6f}")
+            print(f"T_grad mean: {np.abs(T_grad).mean():.6f}")
+
+            ll_hmm = total_ll / max(total_steps, 1)
+
+            # ── B: Closed-form M-step ──
+            if not frozen:
+                for e in range(K):
+                    if B_den[e] > 0:
+                        B[e] = B_num[e] / B_den[e]
+                    else:
+                        B[e] = np.ones(n_vertices) / n_vertices
+                B = np.clip(B, 1e-12, 1.0)
+                B = B / B.sum(axis=1, keepdims=True)
+
+            # ── T: Gradient in logit space ──
+            g_T = T_grad / max(total_steps, 1)
+            g_LT = np.zeros((K, K))
+            for e in range(K):
+                weighted = np.sum(T[e] * g_T[e])
+                g_LT[e] = T[e] * (g_T[e] - weighted)
+
+            if current_lam_T > 0:
+                for e in range(K):
+                    H_e = -np.sum(T[e] * np.log(T[e] + 1e-10))
+                    g_LT[e] -= current_lam_T * T[e] * (-np.log(T[e] + 1e-10) - H_e)
+
+            # ── Gradient clipping ──
+            g_LT_norm = np.linalg.norm(g_LT, 'fro')
+            if g_LT_norm > grad_clip:
+                g_LT = g_LT * (grad_clip / g_LT_norm)
+
+            # ── Adam for T ──
+            m_LT = beta1 * m_LT + (1 - beta1) * g_LT
+            v_LT = beta2 * v_LT + (1 - beta2) * g_LT ** 2
+            m_LT_hat = m_LT / (1 - beta1 ** t_adam)
+            v_LT_hat = v_LT / (1 - beta2 ** t_adam)
+            L_T += lr_T * m_LT_hat / (np.sqrt(v_LT_hat) + eps)
+
+            T = np.exp(L_T - L_T.max(axis=1, keepdims=True))
+            T = np.clip(T, 1e-12, 1.0)
+            T = T / T.sum(axis=1, keepdims=True)
+
+            # ── S: Gradient in logit space ──
+            if not frozen:
+                g_S = S_grad / max(total_steps, 1)
+                g_LS = np.zeros_like(S)
+                for v in range(n_vertices):
+                    weighted = np.sum(S[v] * g_S[v])
+                    g_LS[v] = S[v] * (g_S[v] - weighted)
+
+                if current_lam_S > 0:
+                    for v in range(n_vertices):
+                        H_v = -np.sum(S[v] * np.log(S[v] + 1e-10))
+                        g_LS[v] -= current_lam_S * S[v] * (-np.log(S[v] + 1e-10) - H_v)
+
+                # ── Gradient clipping for S ──
+                g_LS_norm = np.linalg.norm(g_LS, 'fro')
+                if g_LS_norm > grad_clip:
+                    g_LS = g_LS * (grad_clip / g_LS_norm)
+
+                m_LS = beta1 * m_LS + (1 - beta1) * g_LS
+                v_LS = beta2 * v_LS + (1 - beta2) * g_LS ** 2
+                m_LS_hat = m_LS / (1 - beta1 ** t_adam)
+                v_LS_hat = v_LS / (1 - beta2 ** t_adam)
+                L_S += lr_S * m_LS_hat / (np.sqrt(v_LS_hat) + eps)
+
+                S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+                S = np.clip(S, 1e-12, 1.0)
+                S = S / S.sum(axis=1, keepdims=True)
+
+            # ── Diagnostics ──
+            T_ent = float(-np.mean(np.sum(T * np.log(T + 1e-10), axis=1)))
+            hist["ll_hmm"].append(ll_hmm)
+            hist["T_entropy"].append(T_ent)
+
+            # ── Validation & early stopping ──
+            if use_early_stop and (t_adam % eval_every == 0):
+                val_ll_raw, val_steps, _ = get_trajectory_likelihoods_with_tracking(
+                    val_arr, val_lengths, S=S, B=B, T=T
+                )
+                val_ll = val_ll_raw.sum() / max(val_steps.sum(), 1)
+                hist["val_ll"].append(float(val_ll))
+                hist["val_iter"].append(t_adam)
+
+                if val_ll > best_val_ll + val_tol:
+                    best_val_ll = float(val_ll)
+                    best_iter   = t_adam
+                    best_state  = {
+                        "S": S.copy(), "B": B.copy(), "T": T.copy(),
+                        "ll_hmm": ll_hmm,
+                    }
+                    no_improve_checks = 0
+                else:
+                    no_improve_checks += 1
+
+                if verbose:
+                    print(f"  Iter {t_adam:4d} | LL={ll_hmm:.4f} "
+                          f"T_ent={T_ent:.3f} lam={anneal_factor:.2f} "
+                          f"| val_LL={val_ll:.4f} (best={best_val_ll:.4f} "
+                          f"@{best_iter}, no_imp={no_improve_checks}/{patience})")
+
+                if no_improve_checks >= patience:
+                    if verbose:
+                        print(f"  Early stop at iter {t_adam} | "
+                              f"best val LL={best_val_ll:.4f} at iter {best_iter}")
+                    break
+
+        # ── Restore best state for this restart ──
+        if use_early_stop and best_state is not None:
+            S = best_state["S"]
+            B = best_state["B"]
+            T = best_state["T"]
+            if verbose:
+                print(f"  Restart {restart+1} final val LL: {best_val_ll:.4f}")
+
+        # ── Keep globally best restart ──
+        if best_val_ll > global_best_val_ll:
+            global_best_val_ll = best_val_ll
+            global_best_state  = {"S": S.copy(), "B": B.copy(), "T": T.copy(),
+                                  "ll_hmm": ll_hmm}
+            global_best_hist   = hist
+            if verbose:
+                print(f"  ★ New global best: val_LL={global_best_val_ll:.4f} "
+                      f"(restart {restart+1})")
+
+    # ── Final: use globally best parameters ──
+    if global_best_state is not None:
+        S = global_best_state["S"]
+        B = global_best_state["B"]
+        T = global_best_state["T"]
+        ll_hmm = global_best_state["ll_hmm"]
+
+    if verbose:
+        print(f"\n  ══ Final global best val LL = {global_best_val_ll:.4f} ══")
+
+    return {
+        "S": S, "B": B, "T": T,
+        "P_null_sb": S @ B,
+        "ll_hmm": ll_hmm,
+        "history": global_best_hist,
+        "best_val_ll":  global_best_val_ll,
+        "best_val_iter": best_iter if use_early_stop else None,
+    }
+
 def baum_welch_warmstart(train_trajs, K, sb_res,
+                         n_iter_hmm, lr_T, lr_S,
+                         lam_S, lam_T,
+                         eval_every, patience, val_tol, seed,
+                         val_trajs=None,
+                         beta1=0.9, beta2=0.999, eps=1e-8, verbose=True):
+    """
+    Highly Optimized Joint HMM training via generalized-EM.
+    Features: Symmetry breaking, Gradient Normalization, Deterministic Annealing.
+    """
+    n_vertices = sb_res["S"].shape[0]
+    frozen = lr_S is None
+    rng = np.random.default_rng(seed)
+
+    # ── Perturbation Hyperparameters ──
+    # mix_ratio controls how much we trust the SBM. 
+    # 0.0 = Pure SBM (trapped). 1.0 = Pure Random (slow). 
+    # 0.2 to 0.4 is the sweet spot for breaking out of local minima.
+    mix_ratio_S = 1
+    mix_ratio_B = 1
+
+    # ── B: Perturbed Warm Start ──
+    # Mix SBM emissions with a uniform prior to un-zero transition paths
+    B_sbm = sb_res["B"].copy()
+    B_rand = rng.dirichlet(np.ones(n_vertices), size=K)
+    B = (1.0 - mix_ratio_B) * B_sbm + mix_ratio_B * B_rand
+    
+    # Clip and normalize perfectly
+    B = np.clip(B, 1e-12, 1.0)
+    B = B / B.sum(axis=1, keepdims=True)
+
+    # ── S: Perturbed Warm Start (Logit Space) ──
+    S_sbm = sb_res["S"].copy()
+    if not frozen:
+        # Mix SBM state assignments with random uniform assignments
+        S_rand = rng.dirichlet(np.ones(K), size=n_vertices)
+        S = (1.0 - mix_ratio_S) * S_sbm + mix_ratio_S * S_rand
+        
+        # Move to logit space for Adam, injecting one final layer of Gaussian noise
+        # to break any lingering symmetries.
+        L_S = np.log(S + 1e-10) + rng.normal(0, 0.1, size=S.shape)
+        
+        # Softmax projection
+        S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+        S = np.clip(S, 1e-12, 1.0)
+        S = S / S.sum(axis=1, keepdims=True)
+        
+        m_LS = np.zeros_like(S)
+        v_LS = np.zeros_like(S)
+    else:
+        S = S_sbm
+
+    # ── T: Symmetry Breaking ──
+    T_init = np.ones((K, K)) / K
+    L_T = np.log(T_init + 1e-10) + rng.normal(0, 0.8, size=(K, K))
+    
+    T = np.exp(L_T - L_T.max(axis=1, keepdims=True))
+    T = np.clip(T, 1e-12, 1.0)
+    T = T / T.sum(axis=1, keepdims=True)
+    
+    lam_T = lam_T / K
+    m_LT = np.zeros((K, K))
+    v_LT = np.zeros((K, K))
+
+    if not frozen:
+        # Inject slight noise into S logits as well if unfrozen
+        L_S = np.log(S + 1e-10) + rng.normal(0, 0.05, size=S.shape)
+        S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+        S = np.clip(S, 1e-12, 1.0)
+        S = S / S.sum(axis=1, keepdims=True)
+        m_LS = np.zeros_like(S); v_LS = np.zeros_like(S)
+
+    # ── Data Prep ──
+    valid_trajs = [t for t in train_trajs if len(t) >= 2]
+    traj_arr, lengths = prepare_traj_array(valid_trajs)
+
+    use_early_stop = val_trajs is not None and len(val_trajs) > 0
+    if use_early_stop:
+        val_valid = [t for t in val_trajs if len(t) >= 2]
+        if len(val_valid) == 0:
+            use_early_stop = False
+        else:
+            val_arr, val_lengths = prepare_traj_array(val_valid)
+
+    hist = {"ll_hmm": [], "T_entropy": [], "val_ll": [], "val_iter": []}
+    best_val_ll = -np.inf
+    best_state = None
+    best_iter = 0
+    no_improve_checks = 0
+
+    for iteration in range(n_iter_hmm):
+        # ── Deterministic Annealing ──
+        # Linearly decay lambda to 0 over the first 80% of training.
+        # This forces exploration early, and pure MLE exploitation late.
+        decay_factor = max(0.0, 1.0 - (iteration / (0.8 * n_iter_hmm)))
+        current_lam_T = (lam_T / K) * decay_factor
+        current_lam_S = lam_S * decay_factor if not frozen else 0.0
+
+        # ── E-step ──
+        B_num, B_den, S_grad, T_grad, total_ll, total_steps = \
+            _parallel_estep_hmm(traj_arr, lengths, S, B, T)
+
+        ll_hmm = total_ll / max(total_steps, 1)
+
+        # ── B: Exact closed-form M-step ──
+        if not frozen:
+            for e in range(K):
+                if B_den[e] > 0:
+                    B[e] = B_num[e] / B_den[e]
+                else:
+                    B[e] = np.ones(n_vertices) / n_vertices
+            
+            B = np.clip(B, 1e-12, 1.0)
+            B = B / B.sum(axis=1, keepdims=True)
+
+        # Scale gradients by total_steps, not n_total trajectories
+        scale_factor = max(total_steps, 1)
+        g_T = T_grad / scale_factor
+
+        # ── T: Convert gradient to logit space ──
+        g_LT = np.zeros((K, K))
+        for e in range(K):
+            weighted = np.sum(T[e] * g_T[e])
+            g_LT[e] = T[e] * (g_T[e] - weighted)
+
+        # ── T: Entropy gradient in logit space ──
+        if current_lam_T > 0:
+            entropy_grad_LT = np.zeros((K, K))
+            for e in range(K):
+                H_e = -np.sum(T[e] * np.log(T[e] + 1e-10))
+                entropy_grad_LT[e] = T[e] * (-np.log(T[e] + 1e-10) - H_e)
+            g_LT = g_LT - current_lam_T * entropy_grad_LT
+
+        # ── Adam update for T ──
+        t_adam = iteration + 1
+        m_LT = beta1 * m_LT + (1 - beta1) * g_LT
+        v_LT = beta2 * v_LT + (1 - beta2) * g_LT ** 2
+        m_LT_hat = m_LT / (1 - beta1 ** t_adam)
+        v_LT_hat = v_LT / (1 - beta2 ** t_adam)
+        
+        L_T = L_T + lr_T * m_LT_hat / (np.sqrt(v_LT_hat) + eps)
+
+        # Fix: Clip FIRST, then normalize
+        T = np.exp(L_T - L_T.max(axis=1, keepdims=True))
+        T = np.clip(T, 1e-12, 1.0)
+        T = T / T.sum(axis=1, keepdims=True)
+
+        # ── S: Update if unfrozen ──
+        if not frozen:
+            g_S = S_grad / scale_factor
+
+            g_LS = np.zeros_like(S)
+            for v in range(n_vertices):
+                weighted = np.sum(S[v] * g_S[v])
+                g_LS[v] = S[v] * (g_S[v] - weighted)
+
+            if current_lam_S > 0:
+                entropy_grad_LS = np.zeros_like(S)
+                for v in range(n_vertices):
+                    H_v = -np.sum(S[v] * np.log(S[v] + 1e-10))
+                    entropy_grad_LS[v] = S[v] * (-np.log(S[v] + 1e-10) - H_v)
+                g_LS = g_LS - current_lam_S * entropy_grad_LS
+
+            m_LS = beta1 * m_LS + (1 - beta1) * g_LS
+            v_LS = beta2 * v_LS + (1 - beta2) * g_LS ** 2
+            m_LS_hat = m_LS / (1 - beta1 ** t_adam)
+            v_LS_hat = v_LS / (1 - beta2 ** t_adam)
+            
+            L_S = L_S + lr_S * m_LS_hat / (np.sqrt(v_LS_hat) + eps)
+
+            # Fix: Clip FIRST, then normalize
+            S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+            S = np.clip(S, 1e-12, 1.0)
+            S = S / S.sum(axis=1, keepdims=True)
+
+        # ── Diagnostics & Early Stopping ──
+        T_ent = float(-np.mean(np.sum(T * np.log(T + 1e-10), axis=1)))
+        hist["ll_hmm"].append(ll_hmm)
+        hist["T_entropy"].append(T_ent)
+
+        if use_early_stop and (t_adam % eval_every == 0):
+            val_ll_raw, val_steps, _ = get_trajectory_likelihoods_with_tracking(
+                val_arr, val_lengths, S=S, B=B, T=T
+            )
+            val_ll = val_ll_raw.sum() / max(val_steps.sum(), 1)
+            hist["val_ll"].append(float(val_ll))
+            hist["val_iter"].append(t_adam)
+
+            if val_ll > best_val_ll + val_tol:
+                best_val_ll = float(val_ll)
+                best_iter = t_adam
+                best_state = {
+                    "S": S.copy(), "B": B.copy(), "T": T.copy(),
+                    "ll_hmm": ll_hmm,
+                }
+                no_improve_checks = 0
+            else:
+                no_improve_checks += 1
+
+            if verbose:
+                print(f"  Iter {t_adam:4d} | LL={ll_hmm:.4f} "
+                      f"T_ent={T_ent:.3f} "
+                      f"| val_LL={val_ll:.4f} (best={best_val_ll:.4f} "
+                      f"@{best_iter}, no_imp={no_improve_checks}/{patience})")
+
+            if no_improve_checks >= patience:
+                if verbose:
+                    print(f"  Early stop at iter {t_adam} | "
+                          f"restoring best val params from iter {best_iter}")
+                break
+
+    if use_early_stop and best_state is not None:
+        S = best_state["S"]
+        B = best_state["B"]
+        T = best_state["T"]
+        ll_hmm = best_state["ll_hmm"]
+        if verbose:
+            print(f"  Final: best val LL = {best_val_ll:.4f} at iter {best_iter}")
+
+    return {"S": S, "B": B, "T": T,
+            "P_null_sb": S @ B,
+            "ll_hmm": ll_hmm,
+            "history": hist}
+
+def baum_welch_with_restarts(train_trajs, K, sb_res,
+                             n_restarts=5, 
+                             lr_grid=[0.005, 0.05, 0.01], # Provide a list of learning rates to test
+                             n_iter_hmm=100, 
+                             lam_S=0.01, lam_T=0.01,
+                             eval_every=5, patience=10, val_tol=1e-4, 
+                             seed=42, val_trajs=None, verbose=False):
+    """
+    Executes multiple random initializations across a grid of learning rates.
+    Selects the single model achieving the highest Training Set Log-Likelihood.
+    """
+    best_overall_train_ll = -np.inf
+    best_overall_res = None
+    best_lr = None
+    
+    if verbose:
+        print(f"  [Grid Search] K={K} | LRs={lr_grid} | Restarts={n_restarts} per LR")
+
+    for lr in lr_grid:
+        if verbose:
+            print(f"    -> Testing Learning Rate: {lr}")
+            
+        for r in range(n_restarts):
+            current_seed = seed + (r * 1000) + int(lr * 10000)
+            run_verbose = verbose and (r == 0) and (lr == lr_grid[0])
+            
+            try:
+                res = baum_welch_warmstart(
+                    train_trajs=train_trajs, K=K, sb_res=sb_res,
+                    n_iter_hmm=n_iter_hmm, 
+                    lr_T=lr, lr_S=lr, # Applying the grid learning rate to both
+                    lam_S=lam_S, lam_T=lam_T,
+                    eval_every=eval_every, patience=patience, val_tol=val_tol, 
+                    seed=current_seed,
+                    val_trajs=val_trajs,
+                    verbose=run_verbose
+                )
+                
+                # Selection strictly constrained to Training LL
+                current_train_ll = res["ll_hmm"]
+                
+                if current_train_ll > best_overall_train_ll:
+                    best_overall_train_ll = current_train_ll
+                    best_overall_res = res
+                    best_lr = lr
+                    
+            except Exception as e:
+                continue
+
+    if best_overall_res is None:
+        raise ValueError(f"All runs failed for K={K}. Check gradients and data.")
+
+    if verbose:
+        print(f"  [Champion] LR: {best_lr} | Train LL: {best_overall_train_ll:.4f}")
+
+    return best_overall_res
+
+def baum_welch_warmstart_old(train_trajs, K, sb_res,
                          n_iter_hmm, lr_T, lr_S,
                          lam_S, lam_T,
                          eval_every, patience, val_tol,seed,
@@ -1727,6 +2744,210 @@ def baum_welch_warmstart(train_trajs, K, sb_res,
 
         # ── Diagnostics ──
         T_ent = float(-np.mean(np.sum(T * np.log(T + 1e-10), axis=1)))
+        hist["ll_hmm"].append(ll_hmm)
+        hist["T_entropy"].append(T_ent)
+        hist["T_grad_norm"].append(float(np.linalg.norm(g_LT, 'fro')))
+
+        # ── Validation check ──
+        if use_early_stop and (t_adam % eval_every == 0):
+            val_ll_raw, val_steps = get_trajectory_likelihoods(
+                val_arr, val_lengths, S=S, B=B, T=T
+            )
+            val_ll = val_ll_raw.sum() / max(val_steps.sum(), 1)
+            hist["val_ll"].append(float(val_ll))
+            hist["val_iter"].append(t_adam)
+
+            if val_ll > best_val_ll + val_tol:
+                best_val_ll = float(val_ll)
+                best_iter = t_adam
+                best_state = {
+                    "S": S.copy(), "B": B.copy(), "T": T.copy(),
+                    "ll_hmm": ll_hmm,
+                }
+                no_improve_checks = 0
+            else:
+                no_improve_checks += 1
+
+            if verbose:
+                print(f"  Iter {t_adam:4d} | LL={ll_hmm:.4f} "
+                      f"T_ent={T_ent:.3f} "
+                      f"| val_LL={val_ll:.4f} (best={best_val_ll:.4f} "
+                      f"@{best_iter}, no_imp={no_improve_checks}/{patience})")
+
+            if no_improve_checks >= patience:
+                if verbose:
+                    print(f"  Early stop at iter {t_adam} | "
+                          f"restoring best val params from iter {best_iter}")
+                break
+
+        elif verbose and (t_adam % eval_every == 0):
+            print(f"  Iter {t_adam:4d} | LL={ll_hmm:.4f} "
+                  f"T_ent={T_ent:.3f}")
+
+    if use_early_stop and best_state is not None:
+        S = best_state["S"]
+        B = best_state["B"]
+        T = best_state["T"]
+        ll_hmm = best_state["ll_hmm"]
+        if verbose:
+            print(f"  Final: best val LL = {best_val_ll:.4f} at iter {best_iter}")
+
+
+
+
+    return {"S": S, "B": B, "T": T,
+            "P_null_sb": S @ B,
+            "ll_hmm": ll_hmm,
+            "history": hist,
+            "best_val_iter": best_iter if use_early_stop else None,
+            "best_val_ll": best_val_ll if use_early_stop else None}
+
+def baum_welch_warmstart_modified(train_trajs, K, sb_res,
+                         n_iter_hmm, lr_T, lr_S,
+                         lam_S, lam_T,
+                         eval_every, patience, val_tol,seed,
+                         val_trajs=None,
+                         beta1=0.9, beta2=0.999,eps=1e-10, verbose=True,
+                         ):
+    """
+    Joint HMM training via generalized-EM with Adam in logit space.
+
+    Early stopping (when val_trajs is provided):
+      Every `eval_every` iterations, computes validation LL via forward pass
+      on val_trajs (never used for gradient updates). If val LL hasn't improved
+      by val_tol per step for `patience` consecutive checks, training halts
+      and best-val parameters are restored.
+
+    val_trajs=None → no early stopping, runs the full n_iter_hmm.
+    """
+
+    n_vertices = sb_res["S"].shape[0]
+    S = sb_res["S"].copy()
+    B = sb_res["B"].copy()
+    frozen = lr_S is None
+
+    rng = np.random.default_rng(seed)
+
+    # ── T: initialize in logit space ──
+    #T_init = rng.dirichlet(np.ones(K), size=K)
+    T_init = np.ones((K,K))/K
+    L_T = np.log(T_init)  # logits — unconstrained
+    T = T_init.copy()
+    lam_T = lam_T / K
+    # Adam moments — in logit space for T
+    m_LT = np.zeros((K, K)); v_LT = np.zeros((K, K))
+
+    # Adam moments for S (constrained via row-softmax)
+    if not frozen:
+        L_S = np.log(S)
+        m_LS = np.zeros_like(S); v_LS = np.zeros_like(S)
+
+    # ── Train data ──
+    valid_trajs = [t for t in train_trajs if len(t) >= 2]
+    n_total = len(valid_trajs)
+    traj_arr, lengths = prepare_traj_array(valid_trajs)
+
+
+    # ── Validation data (forward pass only) ──
+    use_early_stop = val_trajs is not None and len(val_trajs) > 0
+    if use_early_stop:
+        val_valid = [t for t in val_trajs if len(t) >= 2]
+        if len(val_valid) == 0:
+            use_early_stop = False
+        else:
+            val_arr, val_lengths = prepare_traj_array(val_valid)
+
+    hist = {"ll_hmm": [], "T_entropy": [],
+            "T_grad_norm": [],
+            "val_ll": [], "val_iter": []}
+
+    best_val_ll = -np.inf
+    best_state = None
+    best_iter = 0
+    no_improve_checks = 0
+
+
+    for iteration in range(n_iter_hmm):
+        # ── E-step ──
+        B_num, B_den, S_grad, T_grad, total_ll, total_steps = \
+            _parallel_estep_hmm(traj_arr, lengths, S, B, T)
+
+        ll_hmm = total_ll / max(total_steps, 1)
+
+        # ── B: exact closed-form M-step ──
+        if not frozen:
+            for e in range(K):
+                B[e] = (B_num[e] ) / \
+                        (B_den[e])
+            B = B / B.sum(axis=1, keepdims=True)
+
+        g_T = T_grad / n_total
+
+        # ── T: convert gradient to logit space ──
+        # ∂LL/∂L_{e,ê} = T_{e,ê} * (g_T[e,ê] - sum_k T_{e,k}*g_T[e,k])
+        g_LT = np.zeros((K, K))
+        for e in range(K):
+            weighted = np.sum(T[e] * g_T[e])
+            g_LT[e] = T[e] * (g_T[e] - weighted)
+
+        # ── T entropy gradient in logit space ──
+        # ∂H/∂L_{e,ê} = T_{e,ê} * (-ln T_{e,ê} - H_e)  ← exact, not heuristic
+        entropy_grad_LT = np.zeros((K, K))
+        for e in range(K):
+            H_e = -np.sum(T[e] * np.log(T[e]))
+            entropy_grad_LT[e] = T[e] * (-np.log(T[e]) - H_e)
+
+        # Maximize LL + lam_T * H → add both gradients
+        g_LT = g_LT - lam_T * entropy_grad_LT
+
+        # ── Adam in logit space for T ──
+        t_adam = iteration + 1
+        m_LT = beta1 * m_LT + (1 - beta1) * g_LT
+        v_LT = beta2 * v_LT + (1 - beta2) * g_LT ** 2
+        m_LT_hat = m_LT / (1 - beta1 ** t_adam)
+        v_LT_hat = v_LT / (1 - beta2 ** t_adam)
+        L_T = L_T + lr_T * m_LT_hat / (np.sqrt(v_LT_hat) + eps)
+
+        # Softmax projection — exact, no clipping needed
+        T = np.exp(L_T - L_T.max(axis=1, keepdims=True))
+
+        T = T / (T.sum(axis=1, keepdims=True))
+        # ── S: same treatment if unfrozen ──
+        if not frozen:
+            g_S = S_grad / n_total
+
+            # S entropy gradient in logit space
+            # ∂H/∂L_{v,ê} = S_{v,ê} * (-ln S_{v,ê} - H_v)
+            entropy_grad_LS = np.zeros_like(S)
+            for v in range(n_vertices):
+                H_v = -np.sum(S[v] * np.log(S[v] ))
+                entropy_grad_LS[v] = S[v] * (-np.log(S[v]) - H_v)
+
+            # S LL gradient in logit space
+            g_LS = np.zeros_like(S)
+            for v in range(n_vertices):
+                weighted = np.sum(S[v] * g_S[v])
+                g_LS[v] = S[v] * (g_S[v] - weighted)
+
+            # Penalize peaked S (entropy regularization)
+            g_LS = g_LS - lam_S * entropy_grad_LS
+
+            # Adam in logit space for S
+            m_LS = beta1 * m_LS + (1 - beta1) * g_LS
+            v_LS = beta2 * v_LS + (1 - beta2) * g_LS ** 2
+            m_LS_hat = m_LS / (1 - beta1 ** t_adam)
+            v_LS_hat = v_LS / (1 - beta2 ** t_adam)
+            L_S = L_S + lr_S * m_LS_hat / (np.sqrt(v_LS_hat) + eps)
+
+            # Softmax projection for S
+            S = np.exp(L_S - L_S.max(axis=1, keepdims=True))
+
+            S = S / (S.sum(axis=1, keepdims=True))
+
+
+
+        # ── Diagnostics ──
+        T_ent = float(-np.mean(np.sum(T * np.log(T), axis=1)))
         hist["ll_hmm"].append(ll_hmm)
         hist["T_entropy"].append(T_ent)
         hist["T_grad_norm"].append(float(np.linalg.norm(g_LT, 'fro')))
@@ -2139,6 +3360,984 @@ def kfold_cv_hmm_parallel(R, node_map, trajectories, K_values,
 
 
 
+
+def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_heatmap, save_path):
+    """
+    Performs K-Fold Cross Validation to find the optimal number of hidden states (K).
+    Evaluates based on the held-out test log-likelihood per step.
+    """
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    results = []
+    
+    # Convert list to numpy array so we can easily index it with sklearn's KFold
+    flat_trajs, flat_forms = flatten_formations(traj_per_formation)
+    trajectories = np.array(flat_trajs, dtype=object)
+    formations   = np.array(flat_forms, dtype=object)   # parallel, same indexing
+    print(f"Starting {n_splits}-Fold CV for K values: {K_values}")
+    print("-" * 60)
+
+
+    cmi = cmi_permutation_null_per_formation(traj_per_formation)
+    # unpack combined once
+    cmi_all_obs, cmi_all_bias, _, cmi_all_p, cmi_all_n, cmi_all_V = cmi['ALL']
+    # mean within-formation debiased (confound-free hyperedge lower bound)
+    within_deb = [cmi[f][0] - cmi[f][1] for f in cmi if f != 'ALL']
+    cmi_within_mean_deb = float(np.nanmean(within_deb)) if within_deb else np.nan
+
+
+
+    for form, (obs, null_mean, null_std, p, n, V) in cmi.items():
+        if form == 'ALL': continue
+        sig = "***" if p < 0.05 else "ns"
+        print(f"{form}: CMI (unbiaised)={obs-null_mean:.4f} nats, p={p:.4f} {sig}, n={n}, V={V}")
+
+
+    for K in K_values:
+        print(f"\nEvaluating K = {K}...")
+        
+        # ── TEST LL Tracking ──
+        fold_test_dummy = []
+        fold_test_ll_joint = []
+        fold_test_ll_sb = []
+        fold_test_ll_mc1_per_formation = []   # alpha = 0.5, matches your headline MC1
+
+        fold_test_ll_mc1_a1_0 = []; fold_test_ll_mc1_a0_5 = []; fold_test_ll_mc1_a0_01 = []; fold_test_ll_mc1_a0_001 = []
+        fold_test_ll_mc2_a1_0 = []; fold_test_ll_mc2_a0_5 = []; fold_test_ll_mc2_a0_01 = []; fold_test_ll_mc2_a0_001 = []
+
+        # ── TRAIN LL Tracking (Theoretical Ceilings) ──
+        fold_train_ll_joint = []
+        fold_train_ll_sb = []
+        
+        fold_train_ll_mc1_a1_0 = []; fold_train_ll_mc1_a0_5 = []; fold_train_ll_mc1_a0_01 = []; fold_train_ll_mc1_a0_001 = []
+        fold_train_ll_mc2_a1_0 = []; fold_train_ll_mc2_a0_5 = []; fold_train_ll_mc2_a0_01 = []; fold_train_ll_mc2_a0_001 = []
+
+        # ── BIC Tracking ──
+        fold_bic_sb = []
+        fold_bic_hmm = []           
+        
+        fold_bic_mc1_a1_0 = []; fold_bic_mc1_a0_5 = []; fold_bic_mc1_a0_01 = []; fold_bic_mc1_a0_001 = []
+        fold_bic_mc2_a1_0 = []; fold_bic_mc2_a0_5 = []; fold_bic_mc2_a0_01 = []; fold_bic_mc2_a0_001 = []
+
+
+
+        for fold, (train_idx, test_idx) in enumerate(kf.split(trajectories)):
+            full_path = Path(save_path) / Path(str(fold))
+            full_path.mkdir(parents=True, exist_ok=True)
+
+            train_trajs_full = trajectories[train_idx].tolist()
+            test_trajs = trajectories[test_idx].tolist()
+            train_forms_full = formations[train_idx].tolist()
+            test_forms       = formations[test_idx].tolist()
+
+            val_rng = np.random.default_rng(seed + 1000 + fold)
+            n_val = max(1, int(round(len(train_trajs_full) * val_ratio)))
+            perm = val_rng.permutation(len(train_trajs_full))
+            train_subset = [train_trajs_full[i] for i in perm[n_val:]]
+            val_subset   = [train_trajs_full[i] for i in perm[:n_val]]
+            train_forms_subset = [train_forms_full[i] for i in perm[n_val:]]
+
+
+            
+            # 1. SB Training
+            sb_res = train_null_sb_model(
+                train_subset, n_vertices=n_vertices, K=K,
+                n_iter=n_iter_sb,
+                val_trajs=val_subset,
+                eval_every=sb_eval_every, patience=sb_patience, val_tol=sb_val_tol,
+                seed=seed, verbose=True,
+            )
+            
+            """
+            ### OPTIMIZED LEARNING ### 
+
+
+            # ── Step 1: Find best hyperparameters on ONE fold ──
+            print("Running hyperparameter search on fold 0...")
+            _, best_config, search_results = random_search_hmm(
+                train_subset, val_subset,
+                K=K, sb_res=sb_res,
+                n_vertices=n_vertices,
+                seed=seed,
+                n_trials=100,
+                n_iter_hmm=10000,   # shorter for search
+            )
+            
+            # ── Step 2: Retrain with best config + full iterations on all folds ──
+            hmm_res = baum_welch_warmstart_opti(
+                train_subset, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,   # full iterations now
+                lr_T=best_config["lr_T"],
+                lr_S=best_config["lr_S"],
+                lam_S=best_config["lam_S"],
+                lam_T=best_config["lam_T"],
+                mix_ratio_S=best_config["mix_ratio"],
+                mix_ratio_B=best_config["mix_ratio"],
+                noise_std=best_config["noise_std"],
+                anneal_start=best_config["anneal_start"],
+                anneal_end=best_config["anneal_end"],
+                n_restarts=best_config["n_restarts"],
+                val_trajs=val_subset,
+                eval_every=hmm_eval_every,
+                patience=hmm_patience,
+                val_tol=hmm_val_tol,
+                seed=seed,
+                verbose=True,
+            )
+
+            """
+
+            
+            # 2. HMM Training
+            hmm_res = baum_welch_warmstart(
+                train_subset, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,
+                lr_T=lr_T, lr_S=lr_S,
+                lam_S=lam_S, lam_T=lam_T,
+                val_trajs=val_subset,
+                eval_every=hmm_eval_every, patience=hmm_patience, val_tol=hmm_val_tol,
+                seed=seed, verbose=True,
+            )
+ 
+            # 3. Pure Markov Chains (MC1 & MC2)
+            print('Train Pure MC1 & MC2 baselines')
+            mc1_res = train_pure_mc1_laplace(train_subset, n_vertices)
+            mc2_res = train_pure_mc2_laplace(train_subset, n_vertices)
+            
+            # MC1 with formation known, same folds, same test set #
+            test_ll_mc1pf = eval_mc1_per_formation(
+                train_subset, train_forms_subset, test_trajs, test_forms,
+                n_vertices, alpha=0.5, pooled_fallback_res=mc1_res,
+            )
+            fold_test_ll_mc1_per_formation.append(test_ll_mc1pf)
+
+            ll_dummy_raw, steps_dummy = eval_dummy_uniform_model(test_trajs, n_vertices)                                                          
+            print('Eval dummy DONE') 
+
+            # Prepare TEST and TRAIN data for inference
+            test_arr, test_lengths = prepare_traj_array(test_trajs)
+            train_arr, train_lengths = prepare_traj_array(train_subset)
+
+            # ── 4a. Evaluate on TEST set (For Generalization / Lambda tracking) ──
+            ll_sb_test,  steps_sb_test,  _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=sb_res["S"], B=sb_res["B"], T=None
+            )
+            ll_hmm_test, steps_hmm_test, _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            )
+            ll_dummy_test, steps_dummy_test = eval_dummy_uniform_model(test_trajs, n_vertices)
+            
+            # Evaluate the 4 explicit Alpha models for BOTH MC1 and MC2 on TEST
+            mc_alphas = [1.0, 0.5, 0.01, 0.001]
+            
+            mc1_test_ll_raw = {}; mc1_test_steps = {}
+            mc2_test_ll_raw = {}; mc2_test_steps = {}
+            
+            for a in mc_alphas:
+                # MC1
+                ll_mc1, steps_mc1 = eval_pure_mc1_laplace(test_trajs, mc1_res, alpha=a)
+                mc1_test_ll_raw[a] = ll_mc1
+                mc1_test_steps[a] = steps_mc1
+                # MC2
+                ll_mc2, steps_mc2 = eval_pure_mc2_laplace(test_trajs, mc2_res, alpha=a)
+                mc2_test_ll_raw[a] = ll_mc2
+                mc2_test_steps[a] = steps_mc2
+
+            # Calculate Per-Step Test Likelihoods
+            test_ll_sb_per_step  = ll_sb_test.sum()  / max(steps_sb_test.sum(),  1)
+            test_ll_hmm_per_step = ll_hmm_test.sum() / max(steps_hmm_test.sum(), 1)
+            test_ll_dummy_per_step = ll_dummy_test.sum() / max(steps_dummy_test.sum(), 1)
+            
+            # MC1 Per-Step Test LLs
+            test_ll_mc1_per_step_a1_0   = mc1_test_ll_raw[1.0].sum()   / max(mc1_test_steps[1.0].sum(), 1)
+            test_ll_mc1_per_step_a0_5   = mc1_test_ll_raw[0.5].sum()   / max(mc1_test_steps[0.5].sum(), 1)
+            test_ll_mc1_per_step_a0_01  = mc1_test_ll_raw[0.01].sum()  / max(mc1_test_steps[0.01].sum(), 1)
+            test_ll_mc1_per_step_a0_001 = mc1_test_ll_raw[0.001].sum() / max(mc1_test_steps[0.001].sum(), 1)
+
+            # MC2 Per-Step Test LLs
+            test_ll_mc2_per_step_a1_0   = mc2_test_ll_raw[1.0].sum()   / max(mc2_test_steps[1.0].sum(), 1)
+            test_ll_mc2_per_step_a0_5   = mc2_test_ll_raw[0.5].sum()   / max(mc2_test_steps[0.5].sum(), 1)
+            test_ll_mc2_per_step_a0_01  = mc2_test_ll_raw[0.01].sum()  / max(mc2_test_steps[0.01].sum(), 1)
+            test_ll_mc2_per_step_a0_001 = mc2_test_ll_raw[0.001].sum() / max(mc2_test_steps[0.001].sum(), 1)
+
+            fold_test_dummy.append(test_ll_dummy_per_step)
+            fold_test_ll_joint.append(test_ll_hmm_per_step)
+            fold_test_ll_sb.append(test_ll_sb_per_step)
+            
+            fold_test_ll_mc1_a1_0.append(test_ll_mc1_per_step_a1_0)
+            fold_test_ll_mc1_a0_5.append(test_ll_mc1_per_step_a0_5)
+            fold_test_ll_mc1_a0_01.append(test_ll_mc1_per_step_a0_01)
+            fold_test_ll_mc1_a0_001.append(test_ll_mc1_per_step_a0_001)
+
+            fold_test_ll_mc2_a1_0.append(test_ll_mc2_per_step_a1_0)
+            fold_test_ll_mc2_a0_5.append(test_ll_mc2_per_step_a0_5)
+            fold_test_ll_mc2_a0_01.append(test_ll_mc2_per_step_a0_01)
+            fold_test_ll_mc2_a0_001.append(test_ll_mc2_per_step_a0_001)
+
+            # ── 4b. Evaluate on TRAIN set (For Theoretical Ceilings & BIC Calculation) ──
+            ll_sb_train,  steps_sb_train,  _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=sb_res["S"], B=sb_res["B"], T=None
+            )
+            ll_hmm_train, steps_hmm_train, _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            )
+            
+            mc1_train_ll_raw = {}
+            mc2_train_ll_raw = {}
+            for a in mc_alphas:
+                ll_mc1_tr, _ = eval_pure_mc1_laplace(train_subset, mc1_res, alpha=a)
+                mc1_train_ll_raw[a] = ll_mc1_tr
+                
+                ll_mc2_tr, _ = eval_pure_mc2_laplace(train_subset, mc2_res, alpha=a)
+                mc2_train_ll_raw[a] = ll_mc2_tr
+
+            n_obs_train  = max(steps_hmm_train.sum(), 1)
+
+            # Calculate Per-Step Train Likelihoods
+            train_ll_sb_per_step  = ll_sb_train.sum()  / n_obs_train
+            train_ll_hmm_per_step = ll_hmm_train.sum() / n_obs_train
+            
+            train_ll_mc1_per_step_a1_0   = mc1_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_5   = mc1_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_01  = mc1_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc1_per_step_a0_001 = mc1_train_ll_raw[0.001].sum() / n_obs_train
+
+            train_ll_mc2_per_step_a1_0   = mc2_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_5   = mc2_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_01  = mc2_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc2_per_step_a0_001 = mc2_train_ll_raw[0.001].sum() / n_obs_train
+
+            # Append to Train tracking
+            fold_train_ll_sb.append(train_ll_sb_per_step)
+            fold_train_ll_joint.append(train_ll_hmm_per_step)
+            
+            fold_train_ll_mc1_a1_0.append(train_ll_mc1_per_step_a1_0)
+            fold_train_ll_mc1_a0_5.append(train_ll_mc1_per_step_a0_5)
+            fold_train_ll_mc1_a0_01.append(train_ll_mc1_per_step_a0_01)
+            fold_train_ll_mc1_a0_001.append(train_ll_mc1_per_step_a0_001)
+
+            fold_train_ll_mc2_a1_0.append(train_ll_mc2_per_step_a1_0)
+            fold_train_ll_mc2_a0_5.append(train_ll_mc2_per_step_a0_5)
+            fold_train_ll_mc2_a0_01.append(train_ll_mc2_per_step_a0_01)
+            fold_train_ll_mc2_a0_001.append(train_ll_mc2_per_step_a0_001)
+
+            # BIC Parameters
+            n_params_sb  = n_vertices * (K - 1) + K * (n_vertices - 1)
+            n_params_HMM = n_params_sb + K * (K - 1) 
+            n_params_mc1 = n_vertices * (n_vertices - 1)
+            n_params_mc2 = n_vertices * n_vertices * (n_vertices - 1)
+
+            # Strictly correct in-sample BIC
+            bic_HMM = float(-2 * ll_hmm_train.sum() + n_params_HMM * np.log(n_obs_train))
+            bic_sb  = float(-2 * ll_sb_train.sum()  + n_params_sb  * np.log(n_obs_train))
+            
+            bic_mc1_a1_0   = float(-2 * mc1_train_ll_raw[1.0].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_5   = float(-2 * mc1_train_ll_raw[0.5].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_01  = float(-2 * mc1_train_ll_raw[0.01].sum()  + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_001 = float(-2 * mc1_train_ll_raw[0.001].sum() + n_params_mc1 * np.log(n_obs_train))
+
+            bic_mc2_a1_0   = float(-2 * mc2_train_ll_raw[1.0].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_5   = float(-2 * mc2_train_ll_raw[0.5].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_01  = float(-2 * mc2_train_ll_raw[0.01].sum()  + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_001 = float(-2 * mc2_train_ll_raw[0.001].sum() + n_params_mc2 * np.log(n_obs_train))
+
+            fold_bic_hmm.append(bic_HMM)
+            fold_bic_sb.append(bic_sb)
+            
+            fold_bic_mc1_a1_0.append(bic_mc1_a1_0)
+            fold_bic_mc1_a0_5.append(bic_mc1_a0_5)
+            fold_bic_mc1_a0_01.append(bic_mc1_a0_01)
+            fold_bic_mc1_a0_001.append(bic_mc1_a0_001)
+
+            fold_bic_mc2_a1_0.append(bic_mc2_a1_0)
+            fold_bic_mc2_a0_5.append(bic_mc2_a0_5)
+            fold_bic_mc2_a0_01.append(bic_mc2_a0_01)
+            fold_bic_mc2_a0_001.append(bic_mc2_a0_001)
+
+
+
+            if save_heatmap: 
+                print("\nGenerating Heatmaps...")
+                plot_hmm_heatmaps(hmm_res, node_map, save_path=full_path)
+                if R is not None:
+                    m = save_metrics(
+                        hmm_res["B"], R,
+                        out_path=full_path,
+                        seed=seed, config="WS_synth",
+                    )
+                save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
+
+        
+    
+        # Calculate Mean and Std over all folds
+        fold_lambdas = np.array(fold_test_ll_joint) - np.array(fold_test_ll_sb)
+        mean_test_lambda = np.mean(fold_lambdas)
+        std_test_lambda = np.std(fold_lambdas)
+
+        # ABLATION stats (once per K, on complete folds)
+        mc1pf = np.asarray(fold_test_ll_mc1_per_formation, dtype=float)
+        hmm   = np.asarray(fold_test_ll_joint, dtype=float)
+        diff  = hmm - mc1pf
+        mean_diff_hmm_vs_mc1pf = float(diff.mean())
+        w_pf, p_pf = np.nan, 1.0
+        if diff.size >= 1 and np.any(diff != 0):
+            try:
+                res_w = wilcoxon(hmm, mc1pf)
+                w_pf, p_pf = float(res_w.statistic), float(res_w.pvalue)
+            except Exception as e:
+                print(f"  [wilcoxon skipped K={K}]: {e}")
+
+        results.append({
+            "K": K,
+            # Test Metrics
+            "CV_Test_Dummy": fold_test_dummy,
+            "CV_Test_LL_Joint": fold_test_ll_joint,
+            "CV_Test_LL_Baseline": fold_test_ll_sb,
+            "CV_Test_LL_MC1_alpha_1_0": fold_test_ll_mc1_a1_0,
+            "CV_Test_LL_MC1_alpha_0_5": fold_test_ll_mc1_a0_5,
+            "CV_Test_LL_MC1_alpha_0_01": fold_test_ll_mc1_a0_01,
+            "CV_Test_LL_MC1_alpha_0_001": fold_test_ll_mc1_a0_001,
+            "CV_Test_LL_MC2_alpha_1_0": fold_test_ll_mc2_a1_0,
+            "CV_Test_LL_MC2_alpha_0_5": fold_test_ll_mc2_a0_5,
+            "CV_Test_LL_MC2_alpha_0_01": fold_test_ll_mc2_a0_01,
+            "CV_Test_LL_MC2_alpha_0_001": fold_test_ll_mc2_a0_001,
+
+
+            ## MC1 PER FORMATION 
+            "CV_Test_LL_MC1_per_formation": fold_test_ll_mc1_per_formation,
+            "Mean_Diff_HMM_vs_MC1pf": mean_diff_hmm_vs_mc1pf,
+            "W_Stat_vs_MC1pf": w_pf,
+            "p_Wilcoxon_vs_MC1pf": p_pf,
+            "Sig_Wilcoxon_vs_MC1pf": bool(p_pf < 0.05 and mean_diff_hmm_vs_mc1pf > 0),
+
+            ## CMI — COMBINED (within-formation strata, formation held fixed)
+            "CMI_ALL_obs":        cmi_all_obs,
+            "CMI_ALL_bias":       cmi_all_bias,
+            "CMI_ALL_debiased":   cmi_all_obs - cmi_all_bias,
+            "CMI_ALL_p":          cmi_all_p,
+            "CMI_ALL_n":          cmi_all_n,
+            "CMI_ALL_V_eff":      cmi_all_V,
+            "Sig_CMI_ALL":        bool(cmi_all_p < 0.05 and (cmi_all_obs - cmi_all_bias) > 0),
+
+            ## CMI — within-formation summary (the confound-free number)
+            "CMI_within_mean_debiased": cmi_within_mean_deb,
+
+            # Train Metrics (For Ceilings)
+            "CV_Train_LL_Joint": fold_train_ll_joint,
+            "CV_Train_LL_Baseline": fold_train_ll_sb,
+            "CV_Train_LL_MC1_alpha_1_0": fold_train_ll_mc1_a1_0,
+            "CV_Train_LL_MC1_alpha_0_5": fold_train_ll_mc1_a0_5,
+            "CV_Train_LL_MC1_alpha_0_01": fold_train_ll_mc1_a0_01,
+            "CV_Train_LL_MC1_alpha_0_001": fold_train_ll_mc1_a0_001,
+            "CV_Train_LL_MC2_alpha_1_0": fold_train_ll_mc2_a1_0,
+            "CV_Train_LL_MC2_alpha_0_5": fold_train_ll_mc2_a0_5,
+            "CV_Train_LL_MC2_alpha_0_01": fold_train_ll_mc2_a0_01,
+            "CV_Train_LL_MC2_alpha_0_001": fold_train_ll_mc2_a0_001,
+
+            "CV_Mean_Test_Lambda": mean_test_lambda,
+            "CV_Std_Test_Lambda": std_test_lambda,
+
+            # BIC Metrics
+            "CV_HMM_BIC": fold_bic_hmm,
+            "CV_SB_BIC": fold_bic_sb,
+            "CV_MC1_BIC_alpha_1_0": fold_bic_mc1_a1_0,
+            "CV_MC1_BIC_alpha_0_5": fold_bic_mc1_a0_5,
+            "CV_MC1_BIC_alpha_0_01": fold_bic_mc1_a0_01,
+            "CV_MC1_BIC_alpha_0_001": fold_bic_mc1_a0_001,
+            "CV_MC2_BIC_alpha_1_0": fold_bic_mc2_a1_0,
+            "CV_MC2_BIC_alpha_0_5": fold_bic_mc2_a0_5,
+            "CV_MC2_BIC_alpha_0_01": fold_bic_mc2_a0_01,
+            "CV_MC2_BIC_alpha_0_001": fold_bic_mc2_a0_001,
+            
+            "n_train": len(train_idx),
+            "n_test": len(test_idx),
+        })
+        
+        print(f"  ✓ K={K} | Test LL HMM: {np.mean(fold_test_ll_joint):.4f} | Train LL HMM: {np.mean(fold_train_ll_joint):.4f}")
+
+    # ==============================================================================
+    # FINAL ARCHITECTURAL DIAGNOSTIC (HMM vs MC1 vs MC2)
+    # ==============================================================================
+    print("\n\n" + "="*80)
+    print("FINAL ARCHITECTURAL DIAGNOSTIC (THEORETICAL CEILINGS & COMPRESSION)")
+    print("="*80)
+
+    # 1. Extract Peak Training Likelihoods (Theoretical ceilings)
+    # HMM Train peak across all K
+    all_train_hmm = [np.mean(r["CV_Train_LL_Joint"]) for r in results]
+    best_k_train_hmm = results[np.argmax(all_train_hmm)]["K"]
+    max_train_hmm = np.max(all_train_hmm)
+
+    # MC Baselines are K-invariant, extract from the first element
+    # Use alpha=0.001 to represent the empirical, un-smoothed matrix
+    max_train_mc1 = np.mean(results[0]["CV_Train_LL_MC1_alpha_0_001"])
+    max_train_mc2 = np.mean(results[0]["CV_Train_LL_MC2_alpha_0_001"])
+
+    print("\n--- 1. THEORETICAL CEILINGS (TRAINING SET LOG-LIKELIHOOD) ---")
+    print("This determines the absolute maximum memory capacity of the architecture.")
+    print(f"Max HMM Train LL: {max_train_hmm:.4f} (at K={best_k_train_hmm})")
+    print(f"Max MC1 Train LL: {max_train_mc1:.4f} (Empirical 1st-Order)")
+    print(f"Max MC2 Train LL: {max_train_mc2:.4f} (Empirical 2nd-Order)")
+
+    if max_train_hmm > max_train_mc1:
+        print("\n>> VERDICT: THEORETICAL POTENTIAL DETECTED.")
+        print("The HMM architecture is capable of memorizing structures beyond the 1st-order empirical matrix.")
+    else:
+        print("\n>> VERDICT: MATHEMATICAL BLOCKADE.")
+        print("The HMM is fundamentally bounded. It cannot surpass the 1st-order empirical transition matrix,")
+        print("even on the data it trained on. It mathematically cannot beat MC1 in raw predictive power.")
+
+    # 2. Extract BIC values
+    all_bics_hmm = [np.mean(r["CV_HMM_BIC"]) for r in results]
+    best_k_bic_hmm = results[np.argmin(all_bics_hmm)]["K"]
+    min_bic_hmm = np.min(all_bics_hmm)
+    
+    # Calculate best BIC among the alpha variations for MC1
+    min_bic_mc1 = min(
+        np.mean(results[0]["CV_MC1_BIC_alpha_1_0"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_5"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_01"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_001"])
+    )
+
+    print("\n--- 2. PARAMETER EFFICIENCY (BAYESIAN INFORMATION CRITERION) ---")
+    print(f"Optimal Latent Topology: K = {best_k_bic_hmm}")
+    print(f"HMM Minimum BIC: {min_bic_hmm:.2f}")
+    print(f"MC1 Minimum BIC: {min_bic_mc1:.2f}")
+    
+    if min_bic_hmm < min_bic_mc1:
+        print("\n>> VERDICT: TOPOLOGICAL COMPRESSION VALIDATED.")
+        print(f"The HMM at K={best_k_bic_hmm} mathematically outperforms the MC1 baseline by severely penalizing")
+        print(f"unnecessary parameters. The passing network is highly structured and rank-deficient.")
+    else:
+        print("\n>> VERDICT: 1ST-ORDER MARKOVIAN DOMINANCE.")
+        print("The HMM failed to beat the MC1 baseline even under strict parameter penalty.")
+        print("The network topology does not contain mathematically viable latent structure.")
+    print("="*80 + "\n") 
+
+    # Output Final Report
+    df_results = pd.DataFrame(results)
+    
+    print("\n" + "=" * 60)
+    print("🏆 CROSS-VALIDATION RESULTS (Ranked by Test Performance) 🏆")
+    print("=" * 60)
+    print(df_results.to_string(index=False))
+    
+
+    # Updated return statement to include MC1
+    return df_results, sb_res, hmm_res, mc1_res, mc2_res
+
+
+def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_heatmap, save_path):
+    """
+    Performs K-Fold Cross Validation to find the optimal number of hidden states (K).
+    Evaluates based on the held-out test log-likelihood per step.
+    """
+    traj_per_formation = {"synth_form_0": traj_per_formation}
+    
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    results = []
+    
+    # Convert list to numpy array so we can easily index it with sklearn's KFold
+    flat_trajs, flat_forms = flatten_formations(traj_per_formation)
+    trajectories = np.array(flat_trajs, dtype=object)
+    formations   = np.array(flat_forms, dtype=object)   # parallel, same indexing
+    print(f"Starting {n_splits}-Fold CV for K values: {K_values}")
+    print("-" * 60)
+
+
+    cmi = cmi_permutation_null_per_formation(traj_per_formation)
+    # unpack combined once
+    cmi_all_obs, cmi_all_bias, _, cmi_all_p, cmi_all_n, cmi_all_V = cmi['ALL']
+    # mean within-formation debiased (confound-free hyperedge lower bound)
+    within_deb = [cmi[f][0] - cmi[f][1] for f in cmi if f != 'ALL']
+    cmi_within_mean_deb = float(np.nanmean(within_deb)) if within_deb else np.nan
+
+
+    ## GROUND TRUTH 
+    S_gt, B_gt, T_gt = hmm_gt          # ground-truth generating params
+    # GT param count = same structural form as the HMM (for BIC)
+    n_params_gt = n_vertices * (S_gt.shape[1] - 1) + S_gt.shape[1] * (n_vertices - 1) + S_gt.shape[1] * (S_gt.shape[1] - 1)
+
+
+    folder_path = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous/Synth/Final_Results/NMC/p_0/84"
+    for K in K_values:
+        print(f"\nEvaluating K = {K}...")
+        
+        # GROUND TRUTH # 
+        fold_test_ll_gt  = []
+        fold_train_ll_gt = []
+        fold_bic_gt      = []
+        # ── TEST LL Tracking ──
+        fold_test_dummy = []
+        fold_test_ll_joint = []
+        fold_test_ll_sb = []
+        fold_test_ll_mc1_per_formation = []   # alpha = 0.5, matches your headline MC1
+
+        fold_test_ll_mc1_a1_0 = []; fold_test_ll_mc1_a0_5 = []; fold_test_ll_mc1_a0_01 = []; fold_test_ll_mc1_a0_001 = []
+        fold_test_ll_mc2_a1_0 = []; fold_test_ll_mc2_a0_5 = []; fold_test_ll_mc2_a0_01 = []; fold_test_ll_mc2_a0_001 = []
+
+        # ── TRAIN LL Tracking (Theoretical Ceilings) ──
+        fold_train_ll_joint = []
+        fold_train_ll_sb = []
+        
+        fold_train_ll_mc1_a1_0 = []; fold_train_ll_mc1_a0_5 = []; fold_train_ll_mc1_a0_01 = []; fold_train_ll_mc1_a0_001 = []
+        fold_train_ll_mc2_a1_0 = []; fold_train_ll_mc2_a0_5 = []; fold_train_ll_mc2_a0_01 = []; fold_train_ll_mc2_a0_001 = []
+
+        # ── BIC Tracking ──
+        fold_bic_sb = []
+        fold_bic_hmm = []           
+        
+        fold_bic_mc1_a1_0 = []; fold_bic_mc1_a0_5 = []; fold_bic_mc1_a0_01 = []; fold_bic_mc1_a0_001 = []
+        fold_bic_mc2_a1_0 = []; fold_bic_mc2_a0_5 = []; fold_bic_mc2_a0_01 = []; fold_bic_mc2_a0_001 = []
+
+
+
+        for fold, (train_idx, test_idx) in enumerate(kf.split(trajectories)):
+
+            full_path = Path(save_path) / Path(str(fold))
+            full_path.mkdir(parents=True, exist_ok=True)
+
+            train_trajs_full = trajectories[train_idx].tolist()
+            test_trajs = trajectories[test_idx].tolist()
+            train_forms_full = formations[train_idx].tolist()
+            test_forms       = formations[test_idx].tolist()
+
+            val_rng = np.random.default_rng(seed + 1000 + fold)
+            n_val = max(1, int(round(len(train_trajs_full) * val_ratio)))
+            perm = val_rng.permutation(len(train_trajs_full))
+            train_subset = [train_trajs_full[i] for i in perm[n_val:]]
+            val_subset   = [train_trajs_full[i] for i in perm[:n_val]]
+            train_forms_subset = [train_forms_full[i] for i in perm[n_val:]]
+
+
+
+            # 1. SB 
+            sb_res = train_null_sb_model(
+                train_subset, n_vertices=n_vertices, K=K,
+                n_iter=n_iter_sb,
+                val_trajs=val_subset,
+                eval_every=sb_eval_every, patience=sb_patience, val_tol=sb_val_tol,
+                seed=seed, verbose=True,
+            )
+            
+            """
+            ### OPTIMIZED TRAINING PARAMETERS EXPLORATION ###
+            # ── Step 1: Find best hyperparameters on ONE fold ──
+            print("Running hyperparameter search on fold 0...")
+            _, best_config, search_results = random_search_hmm(
+                train_subset, val_subset,
+                K=K, sb_res=sb_res,
+                n_vertices=n_vertices,
+                seed=seed,
+                n_trials=100,
+                n_iter_hmm=10000,   # shorter for search
+            )
+            
+            # ── Step 2: Retrain with best config + full iterations on all folds ──
+            hmm_res = baum_welch_warmstart_opti(
+                train_subset, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,   # full iterations now
+                lr_T=best_config["lr_T"],
+                lr_S=best_config["lr_S"],
+                lam_S=best_config["lam_S"],
+                lam_T=best_config["lam_T"],
+                mix_ratio_S=best_config["mix_ratio"],
+                mix_ratio_B=best_config["mix_ratio"],
+                noise_std=best_config["noise_std"],
+                anneal_start=best_config["anneal_start"],
+                anneal_end=best_config["anneal_end"],
+                n_restarts=best_config["n_restarts"],
+                val_trajs=val_subset,
+                eval_every=hmm_eval_every,
+                patience=hmm_patience,
+                val_tol=hmm_val_tol,
+                seed=seed,
+                verbose=True,
+            )
+
+            """
+
+            
+            # 2. HMM
+            hmm_res = baum_welch_warmstart(
+                train_subset, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,
+                lr_T=lr_T, lr_S=lr_S,
+                lam_S=lam_S, lam_T=lam_T,
+                val_trajs=val_subset,
+                eval_every=hmm_eval_every, patience=hmm_patience, val_tol=hmm_val_tol,
+                seed=seed, verbose=True,
+            )
+
+
+            # 3. Pure Markov Chains (MC1 & MC2)
+            print('Train Pure MC1 & MC2 baselines')
+            mc1_res = train_pure_mc1_laplace(train_subset, n_vertices)
+            mc2_res = train_pure_mc2_laplace(train_subset, n_vertices)
+            
+            # ── ABLATION: MC1 with formation known, same folds, same test set ──
+            test_ll_mc1pf = eval_mc1_per_formation(
+                train_subset, train_forms_subset, test_trajs, test_forms,
+                n_vertices, alpha=0.5, pooled_fallback_res=mc1_res,
+            )
+            fold_test_ll_mc1_per_formation.append(test_ll_mc1pf)
+
+            ll_dummy_raw, steps_dummy = eval_dummy_uniform_model(test_trajs, n_vertices)                                                          
+            print('Eval dummy DONE') 
+
+            # Prepare TEST and TRAIN data for inference
+            test_arr, test_lengths = prepare_traj_array(test_trajs)
+            train_arr, train_lengths = prepare_traj_array(train_subset)
+
+            # ── 4a. Evaluate on TEST set (For Generalization / Lambda tracking) ──
+            ll_sb_test,  steps_sb_test,  _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=sb_res["S"], B=sb_res["B"], T=None
+            )
+            ll_hmm_test, steps_hmm_test, _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            )
+            ll_dummy_test, steps_dummy_test = eval_dummy_uniform_model(test_trajs, n_vertices)
+            
+            # Evaluate the 4 explicit Alpha models for BOTH MC1 and MC2 on TEST
+            mc_alphas = [1.0, 0.5, 0.01, 0.001]
+            
+            mc1_test_ll_raw = {}; mc1_test_steps = {}
+            mc2_test_ll_raw = {}; mc2_test_steps = {}
+            
+            for a in mc_alphas:
+                # MC1
+                ll_mc1, steps_mc1 = eval_pure_mc1_laplace(test_trajs, mc1_res, alpha=a)
+                mc1_test_ll_raw[a] = ll_mc1
+                mc1_test_steps[a] = steps_mc1
+                # MC2
+                ll_mc2, steps_mc2 = eval_pure_mc2_laplace(test_trajs, mc2_res, alpha=a)
+                mc2_test_ll_raw[a] = ll_mc2
+                mc2_test_steps[a] = steps_mc2
+
+            # Calculate Per-Step Test Likelihoods
+            test_ll_sb_per_step  = ll_sb_test.sum()  / max(steps_sb_test.sum(),  1)
+            test_ll_hmm_per_step = ll_hmm_test.sum() / max(steps_hmm_test.sum(), 1)
+            test_ll_dummy_per_step = ll_dummy_test.sum() / max(steps_dummy_test.sum(), 1)
+            
+            # MC1 Per-Step Test LLs
+            test_ll_mc1_per_step_a1_0   = mc1_test_ll_raw[1.0].sum()   / max(mc1_test_steps[1.0].sum(), 1)
+            test_ll_mc1_per_step_a0_5   = mc1_test_ll_raw[0.5].sum()   / max(mc1_test_steps[0.5].sum(), 1)
+            test_ll_mc1_per_step_a0_01  = mc1_test_ll_raw[0.01].sum()  / max(mc1_test_steps[0.01].sum(), 1)
+            test_ll_mc1_per_step_a0_001 = mc1_test_ll_raw[0.001].sum() / max(mc1_test_steps[0.001].sum(), 1)
+
+            # MC2 Per-Step Test LLs
+            test_ll_mc2_per_step_a1_0   = mc2_test_ll_raw[1.0].sum()   / max(mc2_test_steps[1.0].sum(), 1)
+            test_ll_mc2_per_step_a0_5   = mc2_test_ll_raw[0.5].sum()   / max(mc2_test_steps[0.5].sum(), 1)
+            test_ll_mc2_per_step_a0_01  = mc2_test_ll_raw[0.01].sum()  / max(mc2_test_steps[0.01].sum(), 1)
+            test_ll_mc2_per_step_a0_001 = mc2_test_ll_raw[0.001].sum() / max(mc2_test_steps[0.001].sum(), 1)
+
+            fold_test_dummy.append(test_ll_dummy_per_step)
+            fold_test_ll_joint.append(test_ll_hmm_per_step)
+            fold_test_ll_sb.append(test_ll_sb_per_step)
+            
+            fold_test_ll_mc1_a1_0.append(test_ll_mc1_per_step_a1_0)
+            fold_test_ll_mc1_a0_5.append(test_ll_mc1_per_step_a0_5)
+            fold_test_ll_mc1_a0_01.append(test_ll_mc1_per_step_a0_01)
+            fold_test_ll_mc1_a0_001.append(test_ll_mc1_per_step_a0_001)
+
+            fold_test_ll_mc2_a1_0.append(test_ll_mc2_per_step_a1_0)
+            fold_test_ll_mc2_a0_5.append(test_ll_mc2_per_step_a0_5)
+            fold_test_ll_mc2_a0_01.append(test_ll_mc2_per_step_a0_01)
+            fold_test_ll_mc2_a0_001.append(test_ll_mc2_per_step_a0_001)
+
+            # ── 4b. Evaluate on TRAIN set (For Theoretical Ceilings & BIC Calculation) ──
+            ll_sb_train,  steps_sb_train,  _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=sb_res["S"], B=sb_res["B"], T=None
+            )
+            ll_hmm_train, steps_hmm_train, _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            )
+            
+            mc1_train_ll_raw = {}
+            mc2_train_ll_raw = {}
+            for a in mc_alphas:
+                ll_mc1_tr, _ = eval_pure_mc1_laplace(train_subset, mc1_res, alpha=a)
+                mc1_train_ll_raw[a] = ll_mc1_tr
+                
+                ll_mc2_tr, _ = eval_pure_mc2_laplace(train_subset, mc2_res, alpha=a)
+                mc2_train_ll_raw[a] = ll_mc2_tr
+
+            n_obs_train  = max(steps_hmm_train.sum(), 1)
+
+
+
+            # ── GROUND TRUTH model (fixed params, no fitting) ──
+            ll_gt_test, steps_gt_test, _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=S_gt, B=B_gt, T=T_gt
+            )
+            test_ll_gt_per_step = ll_gt_test.sum() / max(steps_gt_test.sum(), 1)
+            fold_test_ll_gt.append(test_ll_gt_per_step)
+
+            ll_gt_train, steps_gt_train, _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=S_gt, B=B_gt, T=T_gt
+            )
+            train_ll_gt_per_step = ll_gt_train.sum() / n_obs_train
+            fold_train_ll_gt.append(train_ll_gt_per_step)
+
+            bic_gt = float(-2 * ll_gt_train.sum() + n_params_gt * np.log(n_obs_train))
+            fold_bic_gt.append(bic_gt)
+
+
+            # Calculate Per-Step Train Likelihoods
+            train_ll_sb_per_step  = ll_sb_train.sum()  / n_obs_train
+            train_ll_hmm_per_step = ll_hmm_train.sum() / n_obs_train
+            
+            train_ll_mc1_per_step_a1_0   = mc1_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_5   = mc1_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_01  = mc1_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc1_per_step_a0_001 = mc1_train_ll_raw[0.001].sum() / n_obs_train
+
+            train_ll_mc2_per_step_a1_0   = mc2_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_5   = mc2_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_01  = mc2_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc2_per_step_a0_001 = mc2_train_ll_raw[0.001].sum() / n_obs_train
+
+            # Append to Train tracking
+            fold_train_ll_sb.append(train_ll_sb_per_step)
+            fold_train_ll_joint.append(train_ll_hmm_per_step)
+            
+            fold_train_ll_mc1_a1_0.append(train_ll_mc1_per_step_a1_0)
+            fold_train_ll_mc1_a0_5.append(train_ll_mc1_per_step_a0_5)
+            fold_train_ll_mc1_a0_01.append(train_ll_mc1_per_step_a0_01)
+            fold_train_ll_mc1_a0_001.append(train_ll_mc1_per_step_a0_001)
+
+            fold_train_ll_mc2_a1_0.append(train_ll_mc2_per_step_a1_0)
+            fold_train_ll_mc2_a0_5.append(train_ll_mc2_per_step_a0_5)
+            fold_train_ll_mc2_a0_01.append(train_ll_mc2_per_step_a0_01)
+            fold_train_ll_mc2_a0_001.append(train_ll_mc2_per_step_a0_001)
+
+            # BIC Parameters
+            n_params_sb  = n_vertices * (K - 1) + K * (n_vertices - 1)
+            n_params_HMM = n_params_sb + K * (K - 1) 
+            n_params_mc1 = n_vertices * (n_vertices - 1)
+            n_params_mc2 = n_vertices * n_vertices * (n_vertices - 1)
+
+            # Strictly correct in-sample BIC
+            bic_HMM = float(-2 * ll_hmm_train.sum() + n_params_HMM * np.log(n_obs_train))
+            bic_sb  = float(-2 * ll_sb_train.sum()  + n_params_sb  * np.log(n_obs_train))
+            
+            bic_mc1_a1_0   = float(-2 * mc1_train_ll_raw[1.0].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_5   = float(-2 * mc1_train_ll_raw[0.5].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_01  = float(-2 * mc1_train_ll_raw[0.01].sum()  + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_001 = float(-2 * mc1_train_ll_raw[0.001].sum() + n_params_mc1 * np.log(n_obs_train))
+
+            bic_mc2_a1_0   = float(-2 * mc2_train_ll_raw[1.0].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_5   = float(-2 * mc2_train_ll_raw[0.5].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_01  = float(-2 * mc2_train_ll_raw[0.01].sum()  + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_001 = float(-2 * mc2_train_ll_raw[0.001].sum() + n_params_mc2 * np.log(n_obs_train))
+
+
+            # Check the step counts
+            print(f"GT total steps:  {steps_gt_test.sum()}")   # sum of (T-1)
+            print(f"MC2 total steps: {steps_mc2.sum()}")         # sum of (T-2)
+            # If MC2 steps < GT steps, that's the smoking gun
+
+            fold_bic_hmm.append(bic_HMM)
+            fold_bic_sb.append(bic_sb)
+            
+            fold_bic_mc1_a1_0.append(bic_mc1_a1_0)
+            fold_bic_mc1_a0_5.append(bic_mc1_a0_5)
+            fold_bic_mc1_a0_01.append(bic_mc1_a0_01)
+            fold_bic_mc1_a0_001.append(bic_mc1_a0_001)
+
+            fold_bic_mc2_a1_0.append(bic_mc2_a1_0)
+            fold_bic_mc2_a0_5.append(bic_mc2_a0_5)
+            fold_bic_mc2_a0_01.append(bic_mc2_a0_01)
+            fold_bic_mc2_a0_001.append(bic_mc2_a0_001)
+
+
+
+
+
+            if save_heatmap: 
+                print("\nGenerating Heatmaps...")
+                plot_hmm_heatmaps(hmm_res, node_map, save_path=full_path)
+                if R is not None:
+                    m = save_metrics(
+                        hmm_res["B"], R,
+                        out_path=full_path,
+                        seed=seed, config="WS_synth",
+                    )
+                save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
+
+        
+    
+        # Calculate Mean and Std over all folds
+        fold_lambdas = np.array(fold_test_ll_joint) - np.array(fold_test_ll_sb)
+        mean_test_lambda = np.mean(fold_lambdas)
+        std_test_lambda = np.std(fold_lambdas)
+
+        # ABLATION stats (once per K, on complete folds)
+        mc1pf = np.asarray(fold_test_ll_mc1_per_formation, dtype=float)
+        hmm   = np.asarray(fold_test_ll_joint, dtype=float)
+        diff  = hmm - mc1pf
+        mean_diff_hmm_vs_mc1pf = float(diff.mean())
+        w_pf, p_pf = np.nan, 1.0
+        if diff.size >= 1 and np.any(diff != 0):
+            try:
+                res_w = wilcoxon(hmm, mc1pf)
+                w_pf, p_pf = float(res_w.statistic), float(res_w.pvalue)
+            except Exception as e:
+                print(f"  [wilcoxon skipped K={K}]: {e}")
+
+        results.append({
+            "K": K,
+
+            # Ground truth
+            "CV_Test_LL_GT":  fold_test_ll_gt,
+            "CV_Train_LL_GT": fold_train_ll_gt,
+            "CV_GT_BIC":      fold_bic_gt,
+            # GT gaps — the diagnostic numbers
+            "Mean_Diff_GT_HMM": float(np.mean(np.array(fold_test_ll_gt) - np.array(fold_test_ll_joint))),
+            "Mean_Diff_GT_MC2": float(np.mean(np.array(fold_test_ll_gt) - np.array(fold_test_ll_mc2_a0_5))),
+
+
+            # Test Metrics
+            "CV_Test_Dummy": fold_test_dummy,
+            "CV_Test_LL_Joint": fold_test_ll_joint,
+            "CV_Test_LL_Baseline": fold_test_ll_sb,
+            "CV_Test_LL_MC1_alpha_1_0": fold_test_ll_mc1_a1_0,
+            "CV_Test_LL_MC1_alpha_0_5": fold_test_ll_mc1_a0_5,
+            "CV_Test_LL_MC1_alpha_0_01": fold_test_ll_mc1_a0_01,
+            "CV_Test_LL_MC1_alpha_0_001": fold_test_ll_mc1_a0_001,
+            "CV_Test_LL_MC2_alpha_1_0": fold_test_ll_mc2_a1_0,
+            "CV_Test_LL_MC2_alpha_0_5": fold_test_ll_mc2_a0_5,
+            "CV_Test_LL_MC2_alpha_0_01": fold_test_ll_mc2_a0_01,
+            "CV_Test_LL_MC2_alpha_0_001": fold_test_ll_mc2_a0_001,
+
+
+            ## MC1 PER FORMATION 
+            "CV_Test_LL_MC1_per_formation": fold_test_ll_mc1_per_formation,
+            "Mean_Diff_HMM_vs_MC1pf": mean_diff_hmm_vs_mc1pf,
+            "W_Stat_vs_MC1pf": w_pf,
+            "p_Wilcoxon_vs_MC1pf": p_pf,
+            "Sig_Wilcoxon_vs_MC1pf": bool(p_pf < 0.05 and mean_diff_hmm_vs_mc1pf > 0),
+
+            ## CMI — COMBINED (within-formation strata, formation held fixed)
+            "CMI_ALL_obs":        cmi_all_obs,
+            "CMI_ALL_bias":       cmi_all_bias,
+            "CMI_ALL_debiased":   cmi_all_obs - cmi_all_bias,
+            "CMI_ALL_p":          cmi_all_p,
+            "CMI_ALL_n":          cmi_all_n,
+            "CMI_ALL_V_eff":      cmi_all_V,
+            "Sig_CMI_ALL":        bool(cmi_all_p < 0.05 and (cmi_all_obs - cmi_all_bias) > 0),
+
+            ## CMI — within-formation summary (the confound-free number)
+            "CMI_within_mean_debiased": cmi_within_mean_deb,
+
+            # Train Metrics (For Ceilings)
+            "CV_Train_LL_Joint": fold_train_ll_joint,
+            "CV_Train_LL_Baseline": fold_train_ll_sb,
+            "CV_Train_LL_MC1_alpha_1_0": fold_train_ll_mc1_a1_0,
+            "CV_Train_LL_MC1_alpha_0_5": fold_train_ll_mc1_a0_5,
+            "CV_Train_LL_MC1_alpha_0_01": fold_train_ll_mc1_a0_01,
+            "CV_Train_LL_MC1_alpha_0_001": fold_train_ll_mc1_a0_001,
+            "CV_Train_LL_MC2_alpha_1_0": fold_train_ll_mc2_a1_0,
+            "CV_Train_LL_MC2_alpha_0_5": fold_train_ll_mc2_a0_5,
+            "CV_Train_LL_MC2_alpha_0_01": fold_train_ll_mc2_a0_01,
+            "CV_Train_LL_MC2_alpha_0_001": fold_train_ll_mc2_a0_001,
+
+            "CV_Mean_Test_Lambda": mean_test_lambda,
+            "CV_Std_Test_Lambda": std_test_lambda,
+
+            # BIC Metrics
+            "CV_HMM_BIC": fold_bic_hmm,
+            "CV_SB_BIC": fold_bic_sb,
+            "CV_MC1_BIC_alpha_1_0": fold_bic_mc1_a1_0,
+            "CV_MC1_BIC_alpha_0_5": fold_bic_mc1_a0_5,
+            "CV_MC1_BIC_alpha_0_01": fold_bic_mc1_a0_01,
+            "CV_MC1_BIC_alpha_0_001": fold_bic_mc1_a0_001,
+            "CV_MC2_BIC_alpha_1_0": fold_bic_mc2_a1_0,
+            "CV_MC2_BIC_alpha_0_5": fold_bic_mc2_a0_5,
+            "CV_MC2_BIC_alpha_0_01": fold_bic_mc2_a0_01,
+            "CV_MC2_BIC_alpha_0_001": fold_bic_mc2_a0_001,
+            
+            "n_train": len(train_idx),
+            "n_test": len(test_idx),
+        })
+        
+        print(f"  ✓ K={K} | Test LL HMM: {np.mean(fold_test_ll_joint):.4f} | Train LL HMM: {np.mean(fold_train_ll_joint):.4f}")
+
+    # ==============================================================================
+    # FINAL ARCHITECTURAL DIAGNOSTIC (HMM vs MC1 vs MC2)
+    # ==============================================================================
+    print("\n\n" + "="*80)
+    print("FINAL ARCHITECTURAL DIAGNOSTIC (THEORETICAL CEILINGS & COMPRESSION)")
+    print("="*80)
+
+    # 1. Extract Peak Training Likelihoods (Theoretical ceilings)
+    # HMM Train peak across all K
+    all_train_hmm = [np.mean(r["CV_Train_LL_Joint"]) for r in results]
+    best_k_train_hmm = results[np.argmax(all_train_hmm)]["K"]
+    max_train_hmm = np.max(all_train_hmm)
+
+    # MC Baselines are K-invariant, extract from the first element
+    # Use alpha=0.001 to represent the empirical, un-smoothed matrix
+    max_train_mc1 = np.mean(results[0]["CV_Train_LL_MC1_alpha_0_001"])
+    max_train_mc2 = np.mean(results[0]["CV_Train_LL_MC2_alpha_0_001"])
+
+    print("\n--- 1. THEORETICAL CEILINGS (TRAINING SET LOG-LIKELIHOOD) ---")
+    print("This determines the absolute maximum memory capacity of the architecture.")
+    print(f"Max HMM Train LL: {max_train_hmm:.4f} (at K={best_k_train_hmm})")
+    print(f"Max MC1 Train LL: {max_train_mc1:.4f} (Empirical 1st-Order)")
+    print(f"Max MC2 Train LL: {max_train_mc2:.4f} (Empirical 2nd-Order)")
+
+    if max_train_hmm > max_train_mc1:
+        print("\n>> VERDICT: THEORETICAL POTENTIAL DETECTED.")
+        print("The HMM architecture is capable of memorizing structures beyond the 1st-order empirical matrix.")
+    else:
+        print("\n>> VERDICT: MATHEMATICAL BLOCKADE.")
+        print("The HMM is fundamentally bounded. It cannot surpass the 1st-order empirical transition matrix,")
+        print("even on the data it trained on. It mathematically cannot beat MC1 in raw predictive power.")
+
+    # 2. Extract BIC values
+    all_bics_hmm = [np.mean(r["CV_HMM_BIC"]) for r in results]
+    best_k_bic_hmm = results[np.argmin(all_bics_hmm)]["K"]
+    min_bic_hmm = np.min(all_bics_hmm)
+    
+    # Calculate best BIC among the alpha variations for MC1
+    min_bic_mc1 = min(
+        np.mean(results[0]["CV_MC1_BIC_alpha_1_0"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_5"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_01"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_001"])
+    )
+
+    print("\n--- 2. PARAMETER EFFICIENCY (BAYESIAN INFORMATION CRITERION) ---")
+    print(f"Optimal Latent Topology: K = {best_k_bic_hmm}")
+    print(f"HMM Minimum BIC: {min_bic_hmm:.2f}")
+    print(f"MC1 Minimum BIC: {min_bic_mc1:.2f}")
+    
+    if min_bic_hmm < min_bic_mc1:
+        print("\n>> VERDICT: TOPOLOGICAL COMPRESSION VALIDATED.")
+        print(f"The HMM at K={best_k_bic_hmm} mathematically outperforms the MC1 baseline by severely penalizing")
+        print(f"unnecessary parameters. The passing network is highly structured and rank-deficient.")
+    else:
+        print("\n>> VERDICT: 1ST-ORDER MARKOVIAN DOMINANCE.")
+        print("The HMM failed to beat the MC1 baseline even under strict parameter penalty.")
+        print("The network topology does not contain mathematically viable latent structure.")
+    print("="*80 + "\n") 
+
+    # Output Final Report
+    df_results = pd.DataFrame(results)
+    
+    print("\n" + "=" * 60)
+    print("🏆 CROSS-VALIDATION RESULTS (Ranked by Test Performance) 🏆")
+    print("=" * 60)
+    print(df_results.to_string(index=False))
+    
+
+    # Updated return statement to include MC1
+    return df_results, sb_res, hmm_res, mc1_res, mc2_res
+
+
+
+
 def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_heatmap, save_path):
     """
     Performs K-Fold Cross Validation to find the optimal number of hidden states (K).
@@ -2153,15 +4352,35 @@ def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_
     print(f"Starting {n_splits}-Fold CV for K values: {K_values}")
     print("-" * 60)
 
+
+    results = cmi_permutation_null(trajs=trajectories,V=len(node_map))
+    print('CMI',results)
     for K in K_values:
-        print(f"\n Evaluating K = {K}...")
+        print(f"\nEvaluating K = {K}...")
         
+        # ── TEST LL Tracking ──
+        fold_test_dummy = []
         fold_test_ll_joint = []
         fold_test_ll_sb = []
-        fold_test_ll_mc2 = []         
+        
+        fold_test_ll_mc1_a1_0 = []; fold_test_ll_mc1_a0_5 = []; fold_test_ll_mc1_a0_01 = []; fold_test_ll_mc1_a0_001 = []
+        fold_test_ll_mc2_a1_0 = []; fold_test_ll_mc2_a0_5 = []; fold_test_ll_mc2_a0_01 = []; fold_test_ll_mc2_a0_001 = []
+
+        # ── TRAIN LL Tracking (Theoretical Ceilings) ──
+        fold_train_ll_joint = []
+        fold_train_ll_sb = []
+        
+        fold_train_ll_mc1_a1_0 = []; fold_train_ll_mc1_a0_5 = []; fold_train_ll_mc1_a0_01 = []; fold_train_ll_mc1_a0_001 = []
+        fold_train_ll_mc2_a1_0 = []; fold_train_ll_mc2_a0_5 = []; fold_train_ll_mc2_a0_01 = []; fold_train_ll_mc2_a0_001 = []
+
+        # ── BIC Tracking ──
         fold_bic_sb = []
-        fold_bic_hmm = []
-        fold_bic_mc2 = []              
+        fold_bic_hmm = []           
+        
+        fold_bic_mc1_a1_0 = []; fold_bic_mc1_a0_5 = []; fold_bic_mc1_a0_01 = []; fold_bic_mc1_a0_001 = []
+        fold_bic_mc2_a1_0 = []; fold_bic_mc2_a0_5 = []; fold_bic_mc2_a0_01 = []; fold_bic_mc2_a0_001 = []
+
+
 
         for fold, (train_idx, test_idx) in enumerate(kf.split(trajectories)):
             full_path = Path(save_path) / Path(str(fold))
@@ -2170,9 +4389,7 @@ def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_
             train_trajs_full = trajectories[train_idx].tolist()
             test_trajs = trajectories[test_idx].tolist()
 
-
             val_rng = np.random.default_rng(seed + 1000 + fold)
-            val_ratio = val_ratio
             n_val = max(1, int(round(len(train_trajs_full) * val_ratio)))
             perm = val_rng.permutation(len(train_trajs_full))
             train_subset = [train_trajs_full[i] for i in perm[n_val:]]
@@ -2186,7 +4403,41 @@ def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_
                 eval_every=sb_eval_every, patience=sb_patience, val_tol=sb_val_tol,
                 seed=seed, verbose=True,
             )
+            """
+            # ── Step 1: Find best hyperparameters on ONE fold ──
+            print("Running hyperparameter search on fold 0...")
+            _, best_config, search_results = random_search_hmm(
+                train_subset, val_subset,
+                K=K, sb_res=sb_res,
+                n_vertices=n_vertices,
+                seed=seed,
+                n_trials=100,
+                n_iter_hmm=10000,   # shorter for search
+            )
+            
+            # ── Step 2: Retrain with best config + full iterations on all folds ──
+            hmm_res = baum_welch_warmstart_opti(
+                train_subset, K, sb_res=sb_res,
+                n_iter_hmm=n_iter_hmm,   # full iterations now
+                lr_T=best_config["lr_T"],
+                lr_S=best_config["lr_S"],
+                lam_S=best_config["lam_S"],
+                lam_T=best_config["lam_T"],
+                mix_ratio_S=best_config["mix_ratio"],
+                mix_ratio_B=best_config["mix_ratio"],
+                noise_std=best_config["noise_std"],
+                anneal_start=best_config["anneal_start"],
+                anneal_end=best_config["anneal_end"],
+                n_restarts=best_config["n_restarts"],
+                val_trajs=val_subset,
+                eval_every=hmm_eval_every,
+                patience=hmm_patience,
+                val_tol=hmm_val_tol,
+                seed=seed,
+                verbose=True,
+            )
 
+            """
             # 2. HMM
             hmm_res = baum_welch_warmstart(
                 train_subset, K, sb_res=sb_res,
@@ -2198,111 +4449,278 @@ def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_
                 seed=seed, verbose=True,
             )
             
-            # 3. MC2
-            print('train MC2')
-            mc2_res = train_markov2_model(train_subset, n_vertices=n_vertices) 
+            # 3. Pure Markov Chains (MC1 & MC2)
+            print('Train Pure MC1 & MC2 baselines')
+            mc1_res = train_pure_mc1_laplace(train_subset, n_vertices)
+            mc2_res = train_pure_mc2_laplace(train_subset, n_vertices)
+            
+            ll_dummy_raw, steps_dummy = eval_dummy_uniform_model(test_trajs, n_vertices)                                                          
+            print('Eval dummy DONE') 
 
-
-            # 4. Prepare TEST data for Numba Inference
+            # Prepare TEST and TRAIN data for inference
             test_arr, test_lengths = prepare_traj_array(test_trajs)
-            
-            # 5. Evaluate on TEST set (Pure Forward Pass, no training)
-            # Joint HMM Test LL
-            ll_joint_raw, steps_joint = get_trajectory_likelihoods(
-                test_arr, test_lengths, 
-                S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            train_arr, train_lengths = prepare_traj_array(train_subset)
+
+            # ── 4a. Evaluate on TEST set (For Generalization / Lambda tracking) ──
+            ll_sb_test,  steps_sb_test,  _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=sb_res["S"], B=sb_res["B"], T=None
             )
-            
-            # 6. Null Pairwise Baseline Test LL
-            ll_sb_raw, steps_sb = get_trajectory_likelihoods(
-                test_arr, test_lengths, 
-                S=sb_res["S"], B=sb_res["B"], T=None
+            ll_hmm_test, steps_hmm_test, _ = get_trajectory_likelihoods_with_tracking(
+                test_arr, test_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
             )
+            ll_dummy_test, steps_dummy_test = eval_dummy_uniform_model(test_trajs, n_vertices)
             
-            ll_mc2_raw, steps_mc2 = eval_markov2_model(              
-                test_trajs, mc2_res    
-            )                                                          
-            print('eval MC2 DONE')                              
+            # Evaluate the 4 explicit Alpha models for BOTH MC1 and MC2 on TEST
+            mc_alphas = [1.0, 0.5, 0.01, 0.001]
+            
+            mc1_test_ll_raw = {}; mc1_test_steps = {}
+            mc2_test_ll_raw = {}; mc2_test_steps = {}
+            
+            for a in mc_alphas:
+                # MC1
+                ll_mc1, steps_mc1 = eval_pure_mc1_laplace(test_trajs, mc1_res, alpha=a)
+                mc1_test_ll_raw[a] = ll_mc1
+                mc1_test_steps[a] = steps_mc1
+                # MC2
+                ll_mc2, steps_mc2 = eval_pure_mc2_laplace(test_trajs, mc2_res, alpha=a)
+                mc2_test_ll_raw[a] = ll_mc2
+                mc2_test_steps[a] = steps_mc2
 
+            # Calculate Per-Step Test Likelihoods
+            test_ll_sb_per_step  = ll_sb_test.sum()  / max(steps_sb_test.sum(),  1)
+            test_ll_hmm_per_step = ll_hmm_test.sum() / max(steps_hmm_test.sum(), 1)
+            test_ll_dummy_per_step = ll_dummy_test.sum() / max(steps_dummy_test.sum(), 1)
+            
+            # MC1 Per-Step Test LLs
+            test_ll_mc1_per_step_a1_0   = mc1_test_ll_raw[1.0].sum()   / max(mc1_test_steps[1.0].sum(), 1)
+            test_ll_mc1_per_step_a0_5   = mc1_test_ll_raw[0.5].sum()   / max(mc1_test_steps[0.5].sum(), 1)
+            test_ll_mc1_per_step_a0_01  = mc1_test_ll_raw[0.01].sum()  / max(mc1_test_steps[0.01].sum(), 1)
+            test_ll_mc1_per_step_a0_001 = mc1_test_ll_raw[0.001].sum() / max(mc1_test_steps[0.001].sum(), 1)
 
-            # All three divided the same way
-            test_ll_joint_per_step = ll_joint_raw.sum() / max(steps_joint.sum(), 1)
-            test_ll_sb_per_step    = ll_sb_raw.sum()    / max(steps_sb.sum(), 1)
-            test_ll_mc2_per_step = ll_mc2_raw / max(steps_mc2.sum(),1)
-            ll_mc2_train, steps_mc2_train = eval_markov2_model(train_subset, mc2_res)
-            ll_mc2_test,  steps_mc2_test  = eval_markov2_model(test_trajs,   mc2_res)
+            # MC2 Per-Step Test LLs
+            test_ll_mc2_per_step_a1_0   = mc2_test_ll_raw[1.0].sum()   / max(mc2_test_steps[1.0].sum(), 1)
+            test_ll_mc2_per_step_a0_5   = mc2_test_ll_raw[0.5].sum()   / max(mc2_test_steps[0.5].sum(), 1)
+            test_ll_mc2_per_step_a0_01  = mc2_test_ll_raw[0.01].sum()  / max(mc2_test_steps[0.01].sum(), 1)
+            test_ll_mc2_per_step_a0_001 = mc2_test_ll_raw[0.001].sum() / max(mc2_test_steps[0.001].sum(), 1)
 
-            print(f"  MC2  train LL/step: {ll_mc2_train.sum() / steps_mc2_train.sum():.4f}")
-            print(f"  MC2  test  LL/step: {ll_mc2_test.sum()  / steps_mc2_test.sum():.4f}")
-            print(f"  SB   test  LL/step: {test_ll_sb_per_step:.4f}")
-            print(f"  HMM  test  LL/step: {test_ll_joint_per_step:.4f}")
-
-
-            fold_test_ll_joint.append(test_ll_joint_per_step)
+            fold_test_dummy.append(test_ll_dummy_per_step)
+            fold_test_ll_joint.append(test_ll_hmm_per_step)
             fold_test_ll_sb.append(test_ll_sb_per_step)
-            fold_test_ll_mc2.append(test_ll_mc2_per_step)         
+            
+            fold_test_ll_mc1_a1_0.append(test_ll_mc1_per_step_a1_0)
+            fold_test_ll_mc1_a0_5.append(test_ll_mc1_per_step_a0_5)
+            fold_test_ll_mc1_a0_01.append(test_ll_mc1_per_step_a0_01)
+            fold_test_ll_mc1_a0_001.append(test_ll_mc1_per_step_a0_001)
 
-            # BIC: only S and B parameters
-            n_obs = max(steps_joint.sum(), 1)
-            n_params_HMM = (n_vertices * (K - 1) + K * (n_vertices - 1)) + K * K
-            n_params_sb  =  n_vertices * (K - 1) + K * (n_vertices - 1)
-            n_params_mc2 =  n_vertices * n_vertices * (n_vertices - 1)
+            fold_test_ll_mc2_a1_0.append(test_ll_mc2_per_step_a1_0)
+            fold_test_ll_mc2_a0_5.append(test_ll_mc2_per_step_a0_5)
+            fold_test_ll_mc2_a0_01.append(test_ll_mc2_per_step_a0_01)
+            fold_test_ll_mc2_a0_001.append(test_ll_mc2_per_step_a0_001)
 
-            bic_HMM = float(-2 * ll_joint_raw.sum() + n_params_HMM * np.log(n_obs))
-            bic_sb  = float(-2 * ll_sb_raw.sum()    + n_params_sb  * np.log(n_obs))
-            bic_mc2 = float(-2 * ll_mc2_raw.sum()   + n_params_mc2 * np.log(float(steps_mc2.sum())))
+            # ── 4b. Evaluate on TRAIN set (For Theoretical Ceilings & BIC Calculation) ──
+            ll_sb_train,  steps_sb_train,  _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=sb_res["S"], B=sb_res["B"], T=None
+            )
+            ll_hmm_train, steps_hmm_train, _ = get_trajectory_likelihoods_with_tracking(
+                train_arr, train_lengths, S=hmm_res["S"], B=hmm_res["B"], T=hmm_res["T"]
+            )
+            
+            mc1_train_ll_raw = {}
+            mc2_train_ll_raw = {}
+            for a in mc_alphas:
+                ll_mc1_tr, _ = eval_pure_mc1_laplace(train_subset, mc1_res, alpha=a)
+                mc1_train_ll_raw[a] = ll_mc1_tr
+                
+                ll_mc2_tr, _ = eval_pure_mc2_laplace(train_subset, mc2_res, alpha=a)
+                mc2_train_ll_raw[a] = ll_mc2_tr
+
+            n_obs_train  = max(steps_hmm_train.sum(), 1)
+
+            # Calculate Per-Step Train Likelihoods
+            train_ll_sb_per_step  = ll_sb_train.sum()  / n_obs_train
+            train_ll_hmm_per_step = ll_hmm_train.sum() / n_obs_train
+            
+            train_ll_mc1_per_step_a1_0   = mc1_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_5   = mc1_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc1_per_step_a0_01  = mc1_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc1_per_step_a0_001 = mc1_train_ll_raw[0.001].sum() / n_obs_train
+
+            train_ll_mc2_per_step_a1_0   = mc2_train_ll_raw[1.0].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_5   = mc2_train_ll_raw[0.5].sum()   / n_obs_train
+            train_ll_mc2_per_step_a0_01  = mc2_train_ll_raw[0.01].sum()  / n_obs_train
+            train_ll_mc2_per_step_a0_001 = mc2_train_ll_raw[0.001].sum() / n_obs_train
+
+            # Append to Train tracking
+            fold_train_ll_sb.append(train_ll_sb_per_step)
+            fold_train_ll_joint.append(train_ll_hmm_per_step)
+            
+            fold_train_ll_mc1_a1_0.append(train_ll_mc1_per_step_a1_0)
+            fold_train_ll_mc1_a0_5.append(train_ll_mc1_per_step_a0_5)
+            fold_train_ll_mc1_a0_01.append(train_ll_mc1_per_step_a0_01)
+            fold_train_ll_mc1_a0_001.append(train_ll_mc1_per_step_a0_001)
+
+            fold_train_ll_mc2_a1_0.append(train_ll_mc2_per_step_a1_0)
+            fold_train_ll_mc2_a0_5.append(train_ll_mc2_per_step_a0_5)
+            fold_train_ll_mc2_a0_01.append(train_ll_mc2_per_step_a0_01)
+            fold_train_ll_mc2_a0_001.append(train_ll_mc2_per_step_a0_001)
+
+            # BIC Parameters
+            n_params_sb  = n_vertices * (K - 1) + K * (n_vertices - 1)
+            n_params_HMM = n_params_sb + K * (K - 1) 
+            n_params_mc1 = n_vertices * (n_vertices - 1)
+            n_params_mc2 = n_vertices * n_vertices * (n_vertices - 1)
+
+            # Strictly correct in-sample BIC
+            bic_HMM = float(-2 * ll_hmm_train.sum() + n_params_HMM * np.log(n_obs_train))
+            bic_sb  = float(-2 * ll_sb_train.sum()  + n_params_sb  * np.log(n_obs_train))
+            
+            bic_mc1_a1_0   = float(-2 * mc1_train_ll_raw[1.0].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_5   = float(-2 * mc1_train_ll_raw[0.5].sum()   + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_01  = float(-2 * mc1_train_ll_raw[0.01].sum()  + n_params_mc1 * np.log(n_obs_train))
+            bic_mc1_a0_001 = float(-2 * mc1_train_ll_raw[0.001].sum() + n_params_mc1 * np.log(n_obs_train))
+
+            bic_mc2_a1_0   = float(-2 * mc2_train_ll_raw[1.0].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_5   = float(-2 * mc2_train_ll_raw[0.5].sum()   + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_01  = float(-2 * mc2_train_ll_raw[0.01].sum()  + n_params_mc2 * np.log(n_obs_train))
+            bic_mc2_a0_001 = float(-2 * mc2_train_ll_raw[0.001].sum() + n_params_mc2 * np.log(n_obs_train))
 
             fold_bic_hmm.append(bic_HMM)
             fold_bic_sb.append(bic_sb)
-            fold_bic_mc2.append(bic_mc2)   # ← one scalar per fold
+            
+            fold_bic_mc1_a1_0.append(bic_mc1_a1_0)
+            fold_bic_mc1_a0_5.append(bic_mc1_a0_5)
+            fold_bic_mc1_a0_01.append(bic_mc1_a0_01)
+            fold_bic_mc1_a0_001.append(bic_mc1_a0_001)
 
-            print(f"  Fold {fold+1}/{n_splits} | Test LL (Joint): {test_ll_joint_per_step:.4f}")
+            fold_bic_mc2_a1_0.append(bic_mc2_a1_0)
+            fold_bic_mc2_a0_5.append(bic_mc2_a0_5)
+            fold_bic_mc2_a0_01.append(bic_mc2_a0_01)
+            fold_bic_mc2_a0_001.append(bic_mc2_a0_001)
 
-
-            if save_heatmap : 
-                # ── 4. Visualize ──
+            if save_heatmap: 
                 print("\nGenerating Heatmaps...")
-                plot_hmm_heatmaps(hmm_res, node_map,save_path=full_path)
+                plot_hmm_heatmaps(hmm_res, node_map, save_path=full_path)
                 if R is not None:
                     m = save_metrics(
                         hmm_res["B"], R,
                         out_path=full_path,
                         seed=seed, config="WS_synth",
                     )
-
                 save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
 
-
+        
         # Calculate Mean and Std over all folds
         fold_lambdas = np.array(fold_test_ll_joint) - np.array(fold_test_ll_sb)
-        fold_lambdas_mc2  = np.array(fold_test_ll_joint) - np.array(fold_test_ll_mc2)
-
         mean_test_lambda = np.mean(fold_lambdas)
         std_test_lambda = np.std(fold_lambdas)
 
         results.append({
             "K": K,
+            # Test Metrics
+            "CV_Test_Dummy": fold_test_dummy,
             "CV_Test_LL_Joint": fold_test_ll_joint,
             "CV_Test_LL_Baseline": fold_test_ll_sb,
-            "CV_Test_LL_MC2":      fold_test_ll_mc2,
+            "CV_Test_LL_MC1_alpha_1_0": fold_test_ll_mc1_a1_0,
+            "CV_Test_LL_MC1_alpha_0_5": fold_test_ll_mc1_a0_5,
+            "CV_Test_LL_MC1_alpha_0_01": fold_test_ll_mc1_a0_01,
+            "CV_Test_LL_MC1_alpha_0_001": fold_test_ll_mc1_a0_001,
+            "CV_Test_LL_MC2_alpha_1_0": fold_test_ll_mc2_a1_0,
+            "CV_Test_LL_MC2_alpha_0_5": fold_test_ll_mc2_a0_5,
+            "CV_Test_LL_MC2_alpha_0_01": fold_test_ll_mc2_a0_01,
+            "CV_Test_LL_MC2_alpha_0_001": fold_test_ll_mc2_a0_001,
 
+            # Train Metrics (For Ceilings)
+            "CV_Train_LL_Joint": fold_train_ll_joint,
+            "CV_Train_LL_Baseline": fold_train_ll_sb,
+            "CV_Train_LL_MC1_alpha_1_0": fold_train_ll_mc1_a1_0,
+            "CV_Train_LL_MC1_alpha_0_5": fold_train_ll_mc1_a0_5,
+            "CV_Train_LL_MC1_alpha_0_01": fold_train_ll_mc1_a0_01,
+            "CV_Train_LL_MC1_alpha_0_001": fold_train_ll_mc1_a0_001,
+            "CV_Train_LL_MC2_alpha_1_0": fold_train_ll_mc2_a1_0,
+            "CV_Train_LL_MC2_alpha_0_5": fold_train_ll_mc2_a0_5,
+            "CV_Train_LL_MC2_alpha_0_01": fold_train_ll_mc2_a0_01,
+            "CV_Train_LL_MC2_alpha_0_001": fold_train_ll_mc2_a0_001,
 
             "CV_Mean_Test_Lambda": mean_test_lambda,
             "CV_Std_Test_Lambda": std_test_lambda,
-            "CV_Mean_Test_Lambda_MC2": np.mean(fold_lambdas_mc2),     
-            "CV_Std_Test_Lambda_MC2":  np.std(fold_lambdas_mc2),      
 
+            # BIC Metrics
             "CV_HMM_BIC": fold_bic_hmm,
             "CV_SB_BIC": fold_bic_sb,
-            "CV_MC2_BIC": fold_bic_mc2,
+            "CV_MC1_BIC_alpha_1_0": fold_bic_mc1_a1_0,
+            "CV_MC1_BIC_alpha_0_5": fold_bic_mc1_a0_5,
+            "CV_MC1_BIC_alpha_0_01": fold_bic_mc1_a0_01,
+            "CV_MC1_BIC_alpha_0_001": fold_bic_mc1_a0_001,
+            "CV_MC2_BIC_alpha_1_0": fold_bic_mc2_a1_0,
+            "CV_MC2_BIC_alpha_0_5": fold_bic_mc2_a0_5,
+            "CV_MC2_BIC_alpha_0_01": fold_bic_mc2_a0_01,
+            "CV_MC2_BIC_alpha_0_001": fold_bic_mc2_a0_001,
+            
             "n_train": len(train_idx),
             "n_test": len(test_idx),
         })
         
-        print(f"  ✓ K={K} | Mean LL (Joint): {np.mean(fold_test_ll_joint):.4f} ± {np.std(fold_test_ll_joint):.4f} "
-              f"| Mean LL (MC2): {np.mean(fold_test_ll_mc2):.4f} "   
-              f"| Mean Λ vs SB: {np.mean(fold_lambdas):.5f} "
-              f"| Mean Λ vs MC2: {np.mean(fold_lambdas_mc2):.5f}")    
+        print(f"  ✓ K={K} | Test LL HMM: {np.mean(fold_test_ll_joint):.4f} | Train LL HMM: {np.mean(fold_train_ll_joint):.4f}")
+
+    # ==============================================================================
+    # FINAL ARCHITECTURAL DIAGNOSTIC (HMM vs MC1 vs MC2)
+    # ==============================================================================
+    print("\n\n" + "="*80)
+    print("FINAL ARCHITECTURAL DIAGNOSTIC (THEORETICAL CEILINGS & COMPRESSION)")
+    print("="*80)
+
+    # 1. Extract Peak Training Likelihoods (Theoretical ceilings)
+    # HMM Train peak across all K
+    all_train_hmm = [np.mean(r["CV_Train_LL_Joint"]) for r in results]
+    best_k_train_hmm = results[np.argmax(all_train_hmm)]["K"]
+    max_train_hmm = np.max(all_train_hmm)
+
+    # MC Baselines are K-invariant, extract from the first element
+    # Use alpha=0.001 to represent the empirical, un-smoothed matrix
+    max_train_mc1 = np.mean(results[0]["CV_Train_LL_MC1_alpha_0_001"])
+    max_train_mc2 = np.mean(results[0]["CV_Train_LL_MC2_alpha_0_001"])
+
+    print("\n--- 1. THEORETICAL CEILINGS (TRAINING SET LOG-LIKELIHOOD) ---")
+    print("This determines the absolute maximum memory capacity of the architecture.")
+    print(f"Max HMM Train LL: {max_train_hmm:.4f} (at K={best_k_train_hmm})")
+    print(f"Max MC1 Train LL: {max_train_mc1:.4f} (Empirical 1st-Order)")
+    print(f"Max MC2 Train LL: {max_train_mc2:.4f} (Empirical 2nd-Order)")
+
+    if max_train_hmm > max_train_mc1:
+        print("\n>> VERDICT: THEORETICAL POTENTIAL DETECTED.")
+        print("The HMM architecture is capable of memorizing structures beyond the 1st-order empirical matrix.")
+    else:
+        print("\n>> VERDICT: MATHEMATICAL BLOCKADE.")
+        print("The HMM is fundamentally bounded. It cannot surpass the 1st-order empirical transition matrix,")
+        print("even on the data it trained on. It mathematically cannot beat MC1 in raw predictive power.")
+
+    # 2. Extract BIC values
+    all_bics_hmm = [np.mean(r["CV_HMM_BIC"]) for r in results]
+    best_k_bic_hmm = results[np.argmin(all_bics_hmm)]["K"]
+    min_bic_hmm = np.min(all_bics_hmm)
+    
+    # Calculate best BIC among the alpha variations for MC1
+    min_bic_mc1 = min(
+        np.mean(results[0]["CV_MC1_BIC_alpha_1_0"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_5"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_01"]),
+        np.mean(results[0]["CV_MC1_BIC_alpha_0_001"])
+    )
+
+    print("\n--- 2. PARAMETER EFFICIENCY (BAYESIAN INFORMATION CRITERION) ---")
+    print(f"Optimal Latent Topology: K = {best_k_bic_hmm}")
+    print(f"HMM Minimum BIC: {min_bic_hmm:.2f}")
+    print(f"MC1 Minimum BIC: {min_bic_mc1:.2f}")
+    
+    if min_bic_hmm < min_bic_mc1:
+        print("\n>> VERDICT: TOPOLOGICAL COMPRESSION VALIDATED.")
+        print(f"The HMM at K={best_k_bic_hmm} mathematically outperforms the MC1 baseline by severely penalizing")
+        print(f"unnecessary parameters. The passing network is highly structured and rank-deficient.")
+    else:
+        print("\n>> VERDICT: 1ST-ORDER MARKOVIAN DOMINANCE.")
+        print("The HMM failed to beat the MC1 baseline even under strict parameter penalty.")
+        print("The network topology does not contain mathematically viable latent structure.")
+    print("="*80 + "\n") 
 
     # Output Final Report
     df_results = pd.DataFrame(results)
@@ -2312,7 +4730,9 @@ def kfold_cv_hmm(R, node_map, trajectories, K_values, n_iter_sb, n_iter_hmm, lr_
     print("=" * 60)
     print(df_results.to_string(index=False))
     
-    return df_results, sb_res, hmm_res, mc2_res
+
+    # Updated return statement to include MC1
+    return df_results, sb_res, hmm_res, mc1_res, mc2_res
 
 def get_best_k_by_bic(df_results):
     """
@@ -2876,12 +5296,159 @@ def find_best_T(train_trajs, n_vertices, K, sb_res,
 
 
 
-import numpy as np
-import matplotlib.pyplot as plt
-from numba import njit, prange
+
+@njit(parallel=True, cache=True)
+def get_trajectory_likelihoods_with_tracking(traj_arr, lengths, S, B, T=None):
+    n_trajs = traj_arr.shape[0]
+    K = S.shape[1]
+    V = B.shape[1] 
+    
+    ll_all       = np.zeros(n_trajs, dtype=np.float64)
+    steps_all    = np.zeros(n_trajs, dtype=np.int64)
+    min_prob_all = np.ones(n_trajs, dtype=np.float64)  # <-- Track min scale per trajectory
+
+    for i in prange(n_trajs):
+        traj  = traj_arr[i, :lengths[i]]
+        T_len = lengths[i]
+        
+        alpha = np.zeros(K)
+        v0 = traj[0]
+        for e in range(K):
+            alpha[e] = S[v0, e]
+
+        ll_traj = 0.0
+        traj_min_prob = 1.0  # Start at max possible probability
+
+        for t in range(T_len - 1):
+            v_curr = traj[t]
+            v_next = traj[t + 1]
+            
+            alpha_next = np.zeros(K)
+            
+            if T is None:
+                # SB Null Model
+                for e in range(K):
+                    alpha_next[e] = S[v_curr, e] * B[e, v_next]
+            else:
+                # Joint HMM Model
+                phi_denom = np.zeros(K)
+                for ep in range(K):
+                    s = 0.0
+                    for ee in range(K):
+                        s += T[ep, ee] * S[v_curr, ee]
+                    phi_denom[ep] = s
+                    
+                for e in range(K):
+                    acc = 0.0
+                    for ep in range(K):
+                        if phi_denom[ep] > 0:
+                            phi_val = T[ep, e] * S[v_curr, e] / phi_denom[ep]
+                        else:
+                            phi_val = 1.0 / K
+                        acc += alpha[ep] * phi_val
+                    alpha_next[e] = B[e, v_next] * acc
+
+            # `scale` is the exact probability of P(v_next | history)
+            scale = 0.0
+            for e in range(K):
+                scale += alpha_next[e]
+                
+            # Track the lowest probability encountered in this trajectory
+            if scale < traj_min_prob:
+                traj_min_prob = scale
+                
+            if scale > 0:
+                ll_traj += np.log(scale)
+                for e in range(K):
+                    alpha[e] = alpha_next[e] / scale
+            else:
+                
+                if T is None :
+                    print ( 'Warning FALLBACK FOR HMM')
+                else : 
+                    print (' WARNING FALLBACK FOR SB')
+                
+                # If it hits absolute zero (rare with 1e-12 clipping)
+                ll_traj += np.log(1.0 / V)
+                for e in range(K):
+                    alpha[e] = 1.0 / K
+
+        ll_all[i]       = ll_traj
+        steps_all[i]    = T_len - 1
+        min_prob_all[i] = traj_min_prob
+        
+    return ll_all, steps_all, min_prob_all
 
 @njit(parallel=True, cache=True)
 def get_trajectory_likelihoods(traj_arr, lengths, S, B, T=None):
+    n_trajs = traj_arr.shape[0]
+    K = S.shape[1]
+    V = B.shape[1]  # ← number of vertices, for the 1/V floor
+    
+    ll_all    = np.zeros(n_trajs)
+    steps_all = np.zeros(n_trajs, dtype=np.int64)
+
+    for i in prange(n_trajs):
+        traj  = traj_arr[i, :lengths[i]]
+        T_len = lengths[i]
+        
+        alpha = np.zeros(K)
+        v0 = traj[0]
+        for e in range(K):
+            alpha[e] = S[v0, e]
+
+        ll_traj = 0.0
+
+        for t in range(T_len - 1):
+            v_curr = traj[t]
+            v_next = traj[t + 1]
+            
+            alpha_next = np.zeros(K)
+            
+            if T is None:
+                for e in range(K):
+                    alpha_next[e] = S[v_curr, e] * B[e, v_next]
+            else:
+                phi_denom = np.zeros(K)
+                for ep in range(K):
+                    s = 0.0
+                    for ee in range(K):
+                        s += T[ep, ee] * S[v_curr, ee]
+                    phi_denom[ep] = s
+                    
+                for e in range(K):
+                    acc = 0.0
+                    for ep in range(K):
+                        if phi_denom[ep] > 0:
+                            phi_val = T[ep, e] * S[v_curr, e] / phi_denom[ep]
+                        else:
+                            phi_val = 1.0 / K
+                        acc += alpha[ep] * phi_val
+                    alpha_next[e] = B[e, v_next] * acc
+
+            scale = 0.0
+            for e in range(K):
+                scale += alpha_next[e]
+                
+            if scale > 0:
+                ll_traj += np.log(scale)
+                for e in range(K):
+                    alpha[e] = alpha_next[e] / scale
+            else:
+
+                #print('USING FLOORING FOR HMM AND/OR SB : CAREFUL')
+                # ← same 1/V floor as MC2 Laplace smoothing
+                ll_traj += np.log(1.0 / V)
+                for e in range(K):
+                    alpha[e] = 1.0 / K  # reset to uniform, best we can do
+
+        ll_all[i]    = ll_traj
+        steps_all[i] = T_len - 1
+        
+    return ll_all, steps_all
+
+@njit(parallel=True, cache=True)
+def get_trajectory_likelihoods_old(traj_arr, lengths, S, B, T=None):
     """
     Runs ONLY the forward pass to get the per-trajectory log-likelihoods.
     If T is None, it computes the Null SB baseline.
@@ -3144,12 +5711,27 @@ def analyze_cv_report_old(df_results, save_path):
 
 
 def analyze_cv_report(df_results, save_path, node_map):
+    def _wilcoxon(a, b):
+        try:
+            s, p = wilcoxon(a, b, alternative='greater')
+            return s, p, bool(p < 0.05)
+        except ValueError:
+            return np.nan, 1.0, False
+
+    def _nb_ttest(diffs):
+        t, p = nadeau_bengio_ttest(
+            diffs, n_train=n_train_mean, n_test=n_test_mean, alternative='greater'
+        )
+        return t, p, (bool(p < 0.05) if not np.isnan(p) else False)
+    
+
     """
     Parses the Cross-Validation report, identifies the optimal K,
     runs paired statistical tests (Wilcoxon signed-rank AND
     Nadeau-Bengio corrected resampled t-test), and generates plots.
 
-    Now includes MC2 (2nd-order Markov chain) as an additional baseline.
+    Now explicitly handles multiple Laplace-smoothed MC1 and MC2 baselines
+    for sensitivity analysis, using alpha=0.5 as the representative baseline for plots.
     """
     df_sorted = df_results.sort_values(by="K", ascending=True).reset_index(drop=True)
 
@@ -3160,17 +5742,36 @@ def analyze_cv_report(df_results, save_path, node_map):
     df_sorted['CV_Mean_Test_LL_Baseline'] = df_sorted['CV_Test_LL_Baseline'].apply(np.mean)
     df_sorted['CV_Std_Test_LL_Baseline']  = df_sorted['CV_Test_LL_Baseline'].apply(lambda x: np.std(x, ddof=1))
 
-    df_sorted['CV_Mean_Test_LL_MC2']      = df_sorted['CV_Test_LL_MC2'].apply(np.mean)
-    df_sorted['CV_Std_Test_LL_MC2']       = df_sorted['CV_Test_LL_MC2'].apply(lambda x: np.std(x, ddof=1))
+    # Extract all 4 MC1 Test LLs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_Test_LL_MC1_alpha_{a_str}'
+        df_sorted[f'CV_Mean_Test_LL_MC1_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_Test_LL_MC1_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
 
+    # Extract all 4 MC2 Test LLs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_Test_LL_MC2_alpha_{a_str}'
+        df_sorted[f'CV_Mean_Test_LL_MC2_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_Test_LL_MC2_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # BICs
     df_sorted['CV_Mean_HMM_BIC']          = df_sorted['CV_HMM_BIC'].apply(np.mean)
     df_sorted['CV_Std_HMM_BIC']           = df_sorted['CV_HMM_BIC'].apply(lambda x: np.std(x, ddof=1))
 
     df_sorted['CV_Mean_SB_BIC']           = df_sorted['CV_SB_BIC'].apply(np.mean)
     df_sorted['CV_Std_SB_BIC']            = df_sorted['CV_SB_BIC'].apply(lambda x: np.std(x, ddof=1))
 
-    df_sorted['CV_Mean_MC2_BIC']          = df_sorted['CV_MC2_BIC'].apply(np.mean)
-    df_sorted['CV_Std_MC2_BIC']           = df_sorted['CV_MC2_BIC'].apply(lambda x: np.std(x, ddof=1))
+    # Extract all 4 MC1 BICs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_MC1_BIC_alpha_{a_str}'
+        df_sorted[f'CV_Mean_MC1_BIC_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_MC1_BIC_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # Extract all 4 MC2 BICs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_MC2_BIC_alpha_{a_str}'
+        df_sorted[f'CV_Mean_MC2_BIC_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_MC2_BIC_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
 
     # ── Optimal K ──
     best_row_ll  = df_sorted.loc[df_sorted['CV_Mean_Test_LL_Joint'].idxmax()]
@@ -3179,100 +5780,196 @@ def analyze_cv_report(df_results, save_path, node_map):
     best_K_bic   = int(best_row_bic['K'])
 
     # =========================================================================
-    # STATISTICAL TESTING — HMM vs SB  AND  HMM vs MC2
+    # STATISTICAL TESTING — HMM vs SB | HMM vs MC1 | HMM vs MC2 (a=0.5 reps)
     # =========================================================================
     stats_results = []
 
     for _, row in df_sorted.iterrows():
-        k_val    = int(row['K'])
-        fold_hmm = np.array(row['CV_Test_LL_Joint'])
-        fold_sb  = np.array(row['CV_Test_LL_Baseline'])
-        fold_mc2 = np.array(row['CV_Test_LL_MC2'])
-
-        diffs_sb  = fold_hmm - fold_sb
-        diffs_mc2 = fold_hmm - fold_mc2
-
         n_train_mean = float(np.mean(row['n_train']))
         n_test_mean  = float(np.mean(row['n_test']))
+        k_val    = int(row['K'])
+        fold_dummy = np.array(row["CV_Test_Dummy"])
+        fold_hmm = np.array(row['CV_Test_LL_Joint'])
+        fold_sb  = np.array(row['CV_Test_LL_Baseline'])
+        fold_mc1pf = np.array(row['CV_Test_LL_MC1_per_formation'])
+        diffs_mc1pf = fold_hmm - fold_mc1pf
+        w_stat_mc1pf, w_pval_mc1pf, is_sig_w_mc1pf = _wilcoxon(fold_hmm, fold_mc1pf)
+        t_stat_mc1pf, t_pval_mc1pf, is_sig_nb_mc1pf = _nb_ttest(diffs_mc1pf)
 
-        def _wilcoxon(a, b):
-            try:
-                s, p = wilcoxon(a, b, alternative='greater')
-                return s, p, bool(p < 0.05)
-            except ValueError:
-                return np.nan, 1.0, False
+        # Use Jeffrey's Prior (alpha=0.5) as the representative MCs for statistical diffs
+        fold_mc1_rep = np.array(row['CV_Test_LL_MC1_alpha_0_5'])
+        fold_mc2_rep = np.array(row['CV_Test_LL_MC2_alpha_0_5'])
+        fold_mc1_1_0 = np.array(row['CV_Test_LL_MC1_alpha_1_0'])
+        fold_mc2_1_0 = np.array(row['CV_Test_LL_MC2_alpha_1_0'])
+        fold_mc1_0_01 = np.array(row['CV_Test_LL_MC1_alpha_0_01'])
+        fold_mc2_0_01 = np.array(row['CV_Test_LL_MC2_alpha_0_01'])
+        fold_mc1_0_001 = np.array(row['CV_Test_LL_MC1_alpha_0_001'])
+        fold_mc2_0_001 = np.array(row['CV_Test_LL_MC2_alpha_0_001'])
+        diffs_sb  = fold_hmm - fold_sb
+        diffs_mc1 = fold_hmm - fold_mc1_rep
+        diffs_mc2 = fold_hmm - fold_mc2_rep
 
-        def _nb_ttest(diffs):
-            t, p = nadeau_bengio_ttest(
-                diffs, n_train=n_train_mean, n_test=n_test_mean, alternative='greater'
-            )
-            return t, p, (bool(p < 0.05) if not np.isnan(p) else False)
+
+        # CMI 
+        fold_mc1pf = np.array(row['CV_Test_LL_MC1_per_formation'])
+
+        cmi_all_obs      = row.get('CMI_ALL_obs', np.nan)
+        cmi_all_bias     = row.get('CMI_ALL_bias', np.nan)
+        cmi_all_deb      = row.get('CMI_ALL_debiased', np.nan)
+        cmi_all_p        = row.get('CMI_ALL_p', np.nan)
+        cmi_all_n        = row.get('CMI_ALL_n', np.nan)
+        cmi_all_V        = row.get('CMI_ALL_V_eff', np.nan)
+        cmi_sig_all      = row.get('Sig_CMI_ALL', False)
+        cmi_within_mean  = row.get('CMI_within_mean_debiased', np.nan)
+
+        # per-formation CMI columns have dynamic names → pass through whatever exists
+        cmi_passthrough = {c: row[c] for c in row.index
+                           if c.startswith('CMI_') and c not in (
+                               'CMI_ALL_obs','CMI_ALL_bias','CMI_ALL_debiased',
+                               'CMI_ALL_p','CMI_ALL_n','CMI_ALL_V_eff',
+                               'CMI_within_mean_debiased')}
+        cmi_sig_passthrough = {c: row[c] for c in row.index
+                               if c.startswith('Sig_CMI_') and c != 'Sig_CMI_ALL'}
+
+
+
 
         w_stat_sb,  w_pval_sb,  is_sig_w_sb  = _wilcoxon(fold_hmm, fold_sb)
-        w_stat_mc2, w_pval_mc2, is_sig_w_mc2 = _wilcoxon(fold_hmm, fold_mc2)
+        w_stat_mc1, w_pval_mc1, is_sig_w_mc1 = _wilcoxon(fold_hmm, fold_mc1_rep)
+        w_stat_mc2, w_pval_mc2, is_sig_w_mc2 = _wilcoxon(fold_hmm, fold_mc2_rep)
 
         t_stat_sb,  t_pval_sb,  is_sig_nb_sb  = _nb_ttest(diffs_sb)
+        t_stat_mc1, t_pval_mc1, is_sig_nb_mc1 = _nb_ttest(diffs_mc1)
         t_stat_mc2, t_pval_mc2, is_sig_nb_mc2 = _nb_ttest(diffs_mc2)
 
         stats_results.append({
-            # Raw fold arrays
             "K":                  k_val,
-            "CV_Test_LL_HMM":     json.dumps(fold_hmm.tolist()),
-            "CV_Test_LL_SB":      json.dumps(fold_sb.tolist()),
-            "CV_Test_LL_MC2":     json.dumps(fold_mc2.tolist()),
+            "CV_Test_Dummy": fold_dummy,
+            # HMM & SB
+            "CV_Test_LL_Joint": fold_hmm,
+            "CV_Test_LL_Baseline": fold_sb,
+            # MC1 and MC2 
+            "CV_Test_LL_MC1_alpha_0_5": fold_mc1_rep,
+            "CV_Test_LL_MC2_alpha_0_5": fold_mc2_rep,
+            "CV_Test_LL_MC1_alpha_1_0": fold_mc1_1_0,
+            "CV_Test_LL_MC2_alpha_1_0": fold_mc2_1_0,
+            "CV_Test_LL_MC1_alpha_0_01": fold_mc1_0_01,
+            "CV_Test_LL_MC2_alpha_0_01": fold_mc2_0_01,
+            "CV_Test_LL_MC1_alpha_0_001": fold_mc1_0_001,
+            "CV_Test_LL_MC2_alpha_0_001": fold_mc2_0_001,
 
-            # HMM
+
+            # ── ABLATION: HMM vs formation-known MC1 ──
+            "CV_Test_LL_MC1_per_formation": fold_mc1pf,
+            "Mean_LL_MC1_per_formation":    np.mean(fold_mc1pf),
+            "Std_LL_MC1_per_formation":     np.std(fold_mc1pf, ddof=1) if len(fold_mc1pf) > 1 else np.nan,
+            "Mean_Diff_HMM_MC1pf":          np.mean(diffs_mc1pf),
+
+            "W_Stat_vs_MC1pf":       w_stat_mc1pf,
+            "p_Wilcoxon_vs_MC1pf":   w_pval_mc1pf,
+            "Sig_Wilcoxon_vs_MC1pf": is_sig_w_mc1pf,
+            "t_Stat_NB_vs_MC1pf":    t_stat_mc1pf,
+            "p_NB_vs_MC1pf":         t_pval_mc1pf,
+            "Sig_NB_vs_MC1pf":       is_sig_nb_mc1pf,
+
+            
+            # ── CMI: combined (within-formation strata) ──
+            "CMI_ALL_obs":              cmi_all_obs,
+            "CMI_ALL_bias":             cmi_all_bias,
+            "CMI_ALL_debiased":         cmi_all_deb,
+            "CMI_ALL_p":                cmi_all_p,
+            "CMI_ALL_n":                cmi_all_n,
+            "CMI_ALL_V_eff":            cmi_all_V,
+            "Sig_CMI_ALL":              cmi_sig_all,
+            # confound-free headline number
+            "CMI_within_mean_debiased": cmi_within_mean,
+            # per-formation breakdown (dynamic columns)
+            **cmi_passthrough,
+            **cmi_sig_passthrough,
+
             "Mean_LL_HMM":        np.mean(fold_hmm),
             "Std_LL_HMM":         np.std(fold_hmm, ddof=1) if len(fold_hmm) > 1 else np.nan,
-
-            # SB baseline
             "Mean_LL_SB":         np.mean(fold_sb),
             "Std_LL_SB":          np.std(fold_sb, ddof=1) if len(fold_sb) > 1 else np.nan,
 
-            # MC2 baseline
-            "Mean_LL_MC2":        np.mean(fold_mc2),
-            "Std_LL_MC2":         np.std(fold_mc2, ddof=1) if len(fold_mc2) > 1 else np.nan,
+            # Explicit MC1 LLs
+            "Mean_LL_MC1_a1_0":   row['CV_Mean_Test_LL_MC1_a1_0'],
+            "Std_LL_MC1_a1_0":    row['CV_Std_Test_LL_MC1_a1_0'],
+            "Mean_LL_MC1_a0_5":   row['CV_Mean_Test_LL_MC1_a0_5'],
+            "Std_LL_MC1_a0_5":    row['CV_Std_Test_LL_MC1_a0_5'],
+            "Mean_LL_MC1_a0_01":  row['CV_Mean_Test_LL_MC1_a0_01'],
+            "Std_LL_MC1_a0_01":   row['CV_Std_Test_LL_MC1_a0_01'],
+            "Mean_LL_MC1_a0_001": row['CV_Mean_Test_LL_MC1_a0_001'],
+            "Std_LL_MC1_a0_001":  row['CV_Std_Test_LL_MC1_a0_001'],
 
-            # Differences HMM - SB
+            # Explicit MC2 LLs
+            "Mean_LL_MC2_a1_0":   row['CV_Mean_Test_LL_MC2_a1_0'],
+            "Std_LL_MC2_a1_0":    row['CV_Std_Test_LL_MC2_a1_0'],
+            "Mean_LL_MC2_a0_5":   row['CV_Mean_Test_LL_MC2_a0_5'],
+            "Std_LL_MC2_a0_5":    row['CV_Std_Test_LL_MC2_a0_5'],
+            "Mean_LL_MC2_a0_01":  row['CV_Mean_Test_LL_MC2_a0_01'],
+            "Std_LL_MC2_a0_01":   row['CV_Std_Test_LL_MC2_a0_01'],
+            "Mean_LL_MC2_a0_001": row['CV_Mean_Test_LL_MC2_a0_001'],
+            "Std_LL_MC2_a0_001":  row['CV_Std_Test_LL_MC2_a0_001'],
+
+            # Differences HMM vs representatives
             "Mean_Diff_HMM_SB":   np.mean(diffs_sb),
-            "Std_Diff_HMM_SB":    np.std(diffs_sb, ddof=1) if len(diffs_sb) > 1 else np.nan,
-
-            # Differences HMM - MC2
+            "Mean_Diff_HMM_MC1":  np.mean(diffs_mc1),
             "Mean_Diff_HMM_MC2":  np.mean(diffs_mc2),
-            "Std_Diff_HMM_MC2":   np.std(diffs_mc2, ddof=1) if len(diffs_mc2) > 1 else np.nan,
 
-            # Lambda fields (pre-computed in kfold_cv_hmm)
-            "Mean_Lambda_vs_SB":  row.get('CV_Mean_Test_Lambda',     np.nan),
-            "Std_Lambda_vs_SB":   row.get('CV_Std_Test_Lambda',      np.nan),
-            "Mean_Lambda_vs_MC2": row.get('CV_Mean_Test_Lambda_MC2', np.nan),
-            "Std_Lambda_vs_MC2":  row.get('CV_Std_Test_Lambda_MC2',  np.nan),
+            # Lambda fields
+            "Mean_Lambda_vs_SB":  row.get('CV_Mean_Test_Lambda', np.nan),
 
-            # BIC
+            # HMM & SB BIC
             "Mean_BIC_HMM":       np.mean(row['CV_HMM_BIC']),
             "Std_BIC_HMM":        np.std(row['CV_HMM_BIC'], ddof=1) if len(row['CV_HMM_BIC']) > 1 else np.nan,
             "Mean_BIC_SB":        np.mean(row['CV_SB_BIC']),
             "Std_BIC_SB":         np.std(row['CV_SB_BIC'], ddof=1) if len(row['CV_SB_BIC']) > 1 else np.nan,
-            "Mean_BIC_MC2":       np.mean(row['CV_MC2_BIC']),
-            "Std_BIC_MC2":        np.std(row['CV_MC2_BIC'], ddof=1) if len(row['CV_MC2_BIC']) > 1 else np.nan,
+            
+            # Explicit MC1 BICs
+            "Mean_BIC_MC1_a1_0":   row['CV_Mean_MC1_BIC_a1_0'],
+            "Std_BIC_MC1_a1_0":    row['CV_Std_MC1_BIC_a1_0'],
+            "Mean_BIC_MC1_a0_5":   row['CV_Mean_MC1_BIC_a0_5'],
+            "Std_BIC_MC1_a0_5":    row['CV_Std_MC1_BIC_a0_5'],
+            "Mean_BIC_MC1_a0_01":  row['CV_Mean_MC1_BIC_a0_01'],
+            "Std_BIC_MC1_a0_01":   row['CV_Std_MC1_BIC_a0_01'],
+            "Mean_BIC_MC1_a0_001": row['CV_Mean_MC1_BIC_a0_001'],
+            "Std_BIC_MC1_a0_001":  row['CV_Std_MC1_BIC_a0_001'],
+
+            # Explicit MC2 BICs
+            "Mean_BIC_MC2_a1_0":   row['CV_Mean_MC2_BIC_a1_0'],
+            "Std_BIC_MC2_a1_0":    row['CV_Std_MC2_BIC_a1_0'],
+            "Mean_BIC_MC2_a0_5":   row['CV_Mean_MC2_BIC_a0_5'],
+            "Std_BIC_MC2_a0_5":    row['CV_Std_MC2_BIC_a0_5'],
+            "Mean_BIC_MC2_a0_01":  row['CV_Mean_MC2_BIC_a0_01'],
+            "Std_BIC_MC2_a0_01":   row['CV_Std_MC2_BIC_a0_01'],
+            "Mean_BIC_MC2_a0_001": row['CV_Mean_MC2_BIC_a0_001'],
+            "Std_BIC_MC2_a0_001":  row['CV_Std_MC2_BIC_a0_001'],
 
             "n_train_mean": n_train_mean,
             "n_test_mean":  n_test_mean,
 
-            # HMM vs SB tests
-            "W_Stat_vs_SB":           w_stat_sb,
-            "p_Wilcoxon_vs_SB":       w_pval_sb,
-            "Sig_Wilcoxon_vs_SB":     is_sig_w_sb,
-            "t_Stat_NB_vs_SB":        t_stat_sb,
-            "p_NB_vs_SB":             t_pval_sb,
-            "Sig_NB_vs_SB":           is_sig_nb_sb,
+            # Stats tests
+            "W_Stat_vs_SB":       w_stat_sb,
+            "p_Wilcoxon_vs_SB":   w_pval_sb,
+            "Sig_Wilcoxon_vs_SB": is_sig_w_sb,
+            "t_Stat_NB_vs_SB":    t_stat_sb,
+            "p_NB_vs_SB":         t_pval_sb,
+            "Sig_NB_vs_SB":       is_sig_nb_sb,
 
-            # HMM vs MC2 tests
-            "W_Stat_vs_MC2":          w_stat_mc2,
-            "p_Wilcoxon_vs_MC2":      w_pval_mc2,
-            "Sig_Wilcoxon_vs_MC2":    is_sig_w_mc2,
-            "t_Stat_NB_vs_MC2":       t_stat_mc2,
-            "p_NB_vs_MC2":            t_pval_mc2,
-            "Sig_NB_vs_MC2":          is_sig_nb_mc2,
+            "W_Stat_vs_MC1":       w_stat_mc1,
+            "p_Wilcoxon_vs_MC1":   w_pval_mc1,
+            "Sig_Wilcoxon_vs_MC1": is_sig_w_mc1,
+            "t_Stat_NB_vs_MC1":    t_stat_mc1,
+            "p_NB_vs_MC1":         t_pval_mc1,
+            "Sig_NB_vs_MC1":       is_sig_nb_mc1,
+
+            "W_Stat_vs_MC2":       w_stat_mc2,
+            "p_Wilcoxon_vs_MC2":   w_pval_mc2,
+            "Sig_Wilcoxon_vs_MC2": is_sig_w_mc2,
+            "t_Stat_NB_vs_MC2":    t_stat_mc2,
+            "p_NB_vs_MC2":         t_pval_mc2,
+            "Sig_NB_vs_MC2":       is_sig_nb_mc2,
         })
 
     df_stats = pd.DataFrame(stats_results)
@@ -3281,18 +5978,24 @@ def analyze_cv_report(df_results, save_path, node_map):
     stats_csv_path = f"{base_path}_statistics.csv"
     df_stats.to_csv(stats_csv_path, index=False)
 
-    print("\n" + "=" * 80)
-    print(" PAIRED STATISTICAL TESTS: HMM vs SB  |  HMM vs MC2")
-    print("=" * 80)
-    print(df_stats.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-    print(f"\n-> Saved exhaustive statistical report to: {stats_csv_path}\n")
+    print("\n" + "=" * 90)
+    print(" PAIRED STATISTICAL TESTS: HMM vs SB | HMM vs MC1 (a=0.5) | HMM vs MC2 (a=0.5)")
+    print("=" * 90)
+    
+    # Print subset to terminal so it doesn't flood screen
+    cols_to_print = [
+        'K', 'Mean_LL_HMM', 'Mean_LL_SB', 'Mean_LL_MC1_a0_5', 'Mean_LL_MC2_a0_5',
+        'Mean_BIC_HMM', 'p_NB_vs_SB', 'p_NB_vs_MC1', 'p_NB_vs_MC2'
+    ]
+    print(df_stats[cols_to_print].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print(f"\n-> Saved exhaustive statistical report (all alphas) to: {stats_csv_path}\n")
 
     if len(df_sorted) == 1:
         print("WARNING: Only ONE value of K — line plots are invalid. "
               "Figures will show single-point error bars instead.")
 
     # =========================================================================
-    # FIGURE 1: LOG-LIKELIHOOD (HMM vs SB vs MC2) + LAMBDA on twin axis
+    # FIGURE 1: LOG-LIKELIHOOD (HMM vs SB vs MC1_a0.5 vs MC2_a0.5)
     # =========================================================================
     fig1, ax1 = plt.subplots(figsize=(11, 6))
     K_vals = df_sorted['K'].values
@@ -3309,12 +6012,17 @@ def analyze_cv_report(df_results, save_path, node_map):
     std_joint = df_sorted['CV_Std_Test_LL_Joint'].values
     ll_base   = df_sorted['CV_Mean_Test_LL_Baseline'].values
     std_sb    = df_sorted['CV_Std_Test_LL_Baseline'].values
-    ll_mc2    = df_sorted['CV_Mean_Test_LL_MC2'].values
-    std_mc2   = df_sorted['CV_Std_Test_LL_MC2'].values
+    
+    # Representative MCs for plotting
+    ll_mc1_rep  = df_sorted['CV_Mean_Test_LL_MC1_a0_5'].values
+    std_mc1_rep = df_sorted['CV_Std_Test_LL_MC1_a0_5'].values
+    ll_mc2_rep  = df_sorted['CV_Mean_Test_LL_MC2_a0_5'].values
+    std_mc2_rep = df_sorted['CV_Std_Test_LL_MC2_a0_5'].values
 
     _plot_line(ax1, K_vals, ll_joint, std_joint, 'royalblue',  'o', 'solid',  'Joint HMM')
     _plot_line(ax1, K_vals, ll_base,  std_sb,    'gray',       's', 'dashed', 'SB Null Model')
-    _plot_line(ax1, K_vals, ll_mc2,   std_mc2,   'darkorange', 'D', 'dotted', '2nd-Order Markov (MC2)')
+    _plot_line(ax1, K_vals, ll_mc1_rep, std_mc1_rep, 'teal', 'v', 'dashdot', 'MC1 (Laplace a=0.5)')
+    _plot_line(ax1, K_vals, ll_mc2_rep, std_mc2_rep, 'darkorange', 'D', 'dotted', 'MC2 (Laplace a=0.5)')
 
     ax1.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
     ax1.set_ylabel("Test Set Log-Likelihood (per step)",   fontsize=12, fontweight='bold')
@@ -3323,19 +6031,14 @@ def analyze_cv_report(df_results, save_path, node_map):
     ax1.axvline(x=best_K_ll, color='red', linestyle='dotted', linewidth=2,
                 label=f'Optimal K by LL ({best_K_ll})')
 
-    # Lambda twin axis — show both Λ vs SB and Λ vs MC2
     ax2 = ax1.twinx()
     lambda_sb   = df_sorted['CV_Mean_Test_Lambda'].values
     lambda_sb_s = df_sorted['CV_Std_Test_Lambda'].values
-    lambda_mc2  = df_sorted['CV_Mean_Test_Lambda_MC2'].values
-    lambda_mc2_s = df_sorted['CV_Std_Test_Lambda_MC2'].values
-
     _plot_line(ax2, K_vals, lambda_sb,  lambda_sb_s,  'forestgreen', '^', 'solid',  'Λ (HMM − SB)')
-    _plot_line(ax2, K_vals, lambda_mc2, lambda_mc2_s, 'sienna',      'v', 'dashed', 'Λ (HMM − MC2)')
 
     ax2.set_ylabel("Information Gain Λ (Nats)", fontsize=12, fontweight='bold', color='forestgreen')
     ax2.tick_params(axis='y', labelcolor='forestgreen')
-    ax2.axhline(y=0, color='black', linestyle=':', linewidth=1, alpha=0.5)  # zero line — if Λ < 0, HMM loses to MC2
+    ax2.axhline(y=0, color='black', linestyle=':', linewidth=1, alpha=0.5)
 
     lines1, labels1 = ax1.get_legend_handles_labels()
     lines2, labels2 = ax2.get_legend_handles_labels()
@@ -3347,17 +6050,19 @@ def analyze_cv_report(df_results, save_path, node_map):
     plt.close(fig1)
 
     # =========================================================================
-    # FIGURE 2: BIC (HMM vs SB vs MC2)
+    # FIGURE 2: BIC (HMM vs SB vs MC1_a0.5 vs MC2_a0.5)
     # =========================================================================
     fig2, ax_bic = plt.subplots(figsize=(11, 6))
 
     bic_hmm   = df_sorted['CV_Mean_HMM_BIC'].values;  std_bic_hmm  = df_sorted['CV_Std_HMM_BIC'].values
     bic_sb    = df_sorted['CV_Mean_SB_BIC'].values;   std_bic_sb   = df_sorted['CV_Std_SB_BIC'].values
-    bic_mc2   = df_sorted['CV_Mean_MC2_BIC'].values;  std_bic_mc2  = df_sorted['CV_Std_MC2_BIC'].values
+    bic_mc1_rep = df_sorted['CV_Mean_MC1_BIC_a0_5'].values; std_bic_mc1_rep = df_sorted['CV_Std_MC1_BIC_a0_5'].values
+    bic_mc2_rep = df_sorted['CV_Mean_MC2_BIC_a0_5'].values; std_bic_mc2_rep = df_sorted['CV_Std_MC2_BIC_a0_5'].values
 
     _plot_line(ax_bic, K_vals, bic_hmm,  std_bic_hmm,  'purple',     'o', 'solid',  'Joint HMM BIC')
     _plot_line(ax_bic, K_vals, bic_sb,   std_bic_sb,   'orange',     's', 'dashed', 'SB Null Model BIC')
-    _plot_line(ax_bic, K_vals, bic_mc2,  std_bic_mc2,  'darkorange', 'D', 'dotted', 'MC2 BIC')
+    _plot_line(ax_bic, K_vals, bic_mc1_rep, std_bic_mc1_rep, 'teal', 'v', 'dashdot', 'MC1 BIC (a=0.5)')
+    _plot_line(ax_bic, K_vals, bic_mc2_rep, std_bic_mc2_rep, 'darkorange', 'D', 'dotted', 'MC2 BIC (a=0.5)')
 
     ax_bic.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
     ax_bic.set_ylabel("BIC (Lower is Better)",                fontsize=12, fontweight='bold')
@@ -3589,6 +6294,633 @@ def analyze_cv_report_old(df_results, save_path, node_map):
     plt.close(fig2)
 
     return best_K_bic, best_K_ll
+
+
+
+
+
+def analyze_cv_report_gt(df_results, save_path, node_map):
+    def _wilcoxon(a, b):
+        try:
+            s, p = wilcoxon(a, b, alternative='greater')
+            return s, p, bool(p < 0.05)
+        except ValueError:
+            return np.nan, 1.0, False
+
+    def _nb_ttest(diffs):
+        t, p = nadeau_bengio_ttest(
+            diffs, n_train=n_train_mean, n_test=n_test_mean, alternative='greater'
+        )
+        return t, p, (bool(p < 0.05) if not np.isnan(p) else False)
+    
+
+    """
+    Parses the Cross-Validation report, identifies the optimal K,
+    runs paired statistical tests (Wilcoxon signed-rank AND
+    Nadeau-Bengio corrected resampled t-test), and generates plots.
+
+    Now explicitly handles multiple Laplace-smoothed MC1 and MC2 baselines
+    for sensitivity analysis, using alpha=0.5 as the representative baseline for plots.
+    """
+    df_sorted = df_results.sort_values(by="K", ascending=True).reset_index(drop=True)
+
+    # ── Means & sample stds (ddof=1) ──
+    df_sorted['CV_Mean_Test_LL_Joint']    = df_sorted['CV_Test_LL_Joint'].apply(np.mean)
+    df_sorted['CV_Std_Test_LL_Joint']     = df_sorted['CV_Test_LL_Joint'].apply(lambda x: np.std(x, ddof=1))
+
+    df_sorted['CV_Mean_Test_LL_Baseline'] = df_sorted['CV_Test_LL_Baseline'].apply(np.mean)
+    df_sorted['CV_Std_Test_LL_Baseline']  = df_sorted['CV_Test_LL_Baseline'].apply(lambda x: np.std(x, ddof=1))
+
+    # Extract all 4 MC1 Test LLs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_Test_LL_MC1_alpha_{a_str}'
+        df_sorted[f'CV_Mean_Test_LL_MC1_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_Test_LL_MC1_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # Extract all 4 MC2 Test LLs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_Test_LL_MC2_alpha_{a_str}'
+        df_sorted[f'CV_Mean_Test_LL_MC2_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_Test_LL_MC2_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # Ground truth (fixed model — single value per K, but stored per-fold)
+    df_sorted['CV_Mean_Test_LL_GT'] = df_sorted['CV_Test_LL_GT'].apply(np.mean)
+    df_sorted['CV_Std_Test_LL_GT']  = df_sorted['CV_Test_LL_GT'].apply(lambda x: np.std(x, ddof=1))
+    df_sorted['CV_Mean_GT_BIC']     = df_sorted['CV_GT_BIC'].apply(np.mean)
+    df_sorted['CV_Std_GT_BIC']      = df_sorted['CV_GT_BIC'].apply(lambda x: np.std(x, ddof=1))
+
+    # BICs
+    df_sorted['CV_Mean_HMM_BIC']          = df_sorted['CV_HMM_BIC'].apply(np.mean)
+    df_sorted['CV_Std_HMM_BIC']           = df_sorted['CV_HMM_BIC'].apply(lambda x: np.std(x, ddof=1))
+
+    df_sorted['CV_Mean_SB_BIC']           = df_sorted['CV_SB_BIC'].apply(np.mean)
+    df_sorted['CV_Std_SB_BIC']            = df_sorted['CV_SB_BIC'].apply(lambda x: np.std(x, ddof=1))
+
+    # Extract all 4 MC1 BICs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_MC1_BIC_alpha_{a_str}'
+        df_sorted[f'CV_Mean_MC1_BIC_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_MC1_BIC_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # Extract all 4 MC2 BICs
+    for a_str in ["1_0", "0_5", "0_01", "0_001"]:
+        col = f'CV_MC2_BIC_alpha_{a_str}'
+        df_sorted[f'CV_Mean_MC2_BIC_a{a_str}'] = df_sorted[col].apply(np.mean)
+        df_sorted[f'CV_Std_MC2_BIC_a{a_str}']  = df_sorted[col].apply(lambda x: np.std(x, ddof=1))
+
+    # ── Optimal K ──
+    best_row_ll  = df_sorted.loc[df_sorted['CV_Mean_Test_LL_Joint'].idxmax()]
+    best_K_ll    = int(best_row_ll['K'])
+    best_row_bic = df_sorted.loc[df_sorted['CV_Mean_HMM_BIC'].idxmin()]
+    best_K_bic   = int(best_row_bic['K'])
+
+    # =========================================================================
+    # STATISTICAL TESTING — HMM vs SB | HMM vs MC1 | HMM vs MC2 (a=0.5 reps)
+    # =========================================================================
+    stats_results = []
+
+    for _, row in df_sorted.iterrows():
+        n_train_mean = float(np.mean(row['n_train']))
+        n_test_mean  = float(np.mean(row['n_test']))
+        k_val    = int(row['K'])
+        fold_dummy = np.array(row["CV_Test_Dummy"])
+        fold_hmm = np.array(row['CV_Test_LL_Joint'])
+        fold_sb  = np.array(row['CV_Test_LL_Baseline'])
+        fold_mc1pf = np.array(row['CV_Test_LL_MC1_per_formation'])
+        diffs_mc1pf = fold_hmm - fold_mc1pf
+        w_stat_mc1pf, w_pval_mc1pf, is_sig_w_mc1pf = _wilcoxon(fold_hmm, fold_mc1pf)
+        t_stat_mc1pf, t_pval_mc1pf, is_sig_nb_mc1pf = _nb_ttest(diffs_mc1pf)
+
+
+        fold_gt = np.array(row['CV_Test_LL_GT'])
+        diffs_gt_hmm = fold_gt - fold_hmm          # >0 means GT beats HMM (HMM under-optimized)
+        w_stat_gt, w_pval_gt, is_sig_w_gt = _wilcoxon(fold_gt, fold_hmm)
+        t_stat_gt, t_pval_gt, is_sig_nb_gt = _nb_ttest(diffs_gt_hmm)
+
+        # Use Jeffrey's Prior (alpha=0.5) as the representative MCs for statistical diffs
+        fold_mc1_rep = np.array(row['CV_Test_LL_MC1_alpha_0_5'])
+        fold_mc2_rep = np.array(row['CV_Test_LL_MC2_alpha_0_5'])
+        fold_mc1_1_0 = np.array(row['CV_Test_LL_MC1_alpha_1_0'])
+        fold_mc2_1_0 = np.array(row['CV_Test_LL_MC2_alpha_1_0'])
+        fold_mc1_0_01 = np.array(row['CV_Test_LL_MC1_alpha_0_01'])
+        fold_mc2_0_01 = np.array(row['CV_Test_LL_MC2_alpha_0_01'])
+        fold_mc1_0_001 = np.array(row['CV_Test_LL_MC1_alpha_0_001'])
+        fold_mc2_0_001 = np.array(row['CV_Test_LL_MC2_alpha_0_001'])
+        diffs_sb  = fold_hmm - fold_sb
+        diffs_mc1 = fold_hmm - fold_mc1_rep
+        diffs_mc2 = fold_hmm - fold_mc2_rep
+
+
+        # CMI 
+        fold_mc1pf = np.array(row['CV_Test_LL_MC1_per_formation'])
+
+        cmi_all_obs      = row.get('CMI_ALL_obs', np.nan)
+        cmi_all_bias     = row.get('CMI_ALL_bias', np.nan)
+        cmi_all_deb      = row.get('CMI_ALL_debiased', np.nan)
+        cmi_all_p        = row.get('CMI_ALL_p', np.nan)
+        cmi_all_n        = row.get('CMI_ALL_n', np.nan)
+        cmi_all_V        = row.get('CMI_ALL_V_eff', np.nan)
+        cmi_sig_all      = row.get('Sig_CMI_ALL', False)
+        cmi_within_mean  = row.get('CMI_within_mean_debiased', np.nan)
+
+        # per-formation CMI columns have dynamic names → pass through whatever exists
+        cmi_passthrough = {c: row[c] for c in row.index
+                           if c.startswith('CMI_') and c not in (
+                               'CMI_ALL_obs','CMI_ALL_bias','CMI_ALL_debiased',
+                               'CMI_ALL_p','CMI_ALL_n','CMI_ALL_V_eff',
+                               'CMI_within_mean_debiased')}
+        cmi_sig_passthrough = {c: row[c] for c in row.index
+                               if c.startswith('Sig_CMI_') and c != 'Sig_CMI_ALL'}
+
+
+
+
+        w_stat_sb,  w_pval_sb,  is_sig_w_sb  = _wilcoxon(fold_hmm, fold_sb)
+        w_stat_mc1, w_pval_mc1, is_sig_w_mc1 = _wilcoxon(fold_hmm, fold_mc1_rep)
+        w_stat_mc2, w_pval_mc2, is_sig_w_mc2 = _wilcoxon(fold_hmm, fold_mc2_rep)
+
+        t_stat_sb,  t_pval_sb,  is_sig_nb_sb  = _nb_ttest(diffs_sb)
+        t_stat_mc1, t_pval_mc1, is_sig_nb_mc1 = _nb_ttest(diffs_mc1)
+        t_stat_mc2, t_pval_mc2, is_sig_nb_mc2 = _nb_ttest(diffs_mc2)
+
+        stats_results.append({
+            "K":                  k_val,
+            "CV_Test_Dummy": fold_dummy,
+            # HMM & SB
+            "CV_Test_LL_Joint": fold_hmm,
+            "CV_Test_LL_Baseline": fold_sb,
+            # MC1 and MC2 
+            "CV_Test_LL_MC1_alpha_0_5": fold_mc1_rep,
+            "CV_Test_LL_MC2_alpha_0_5": fold_mc2_rep,
+            "CV_Test_LL_MC1_alpha_1_0": fold_mc1_1_0,
+            "CV_Test_LL_MC2_alpha_1_0": fold_mc2_1_0,
+            "CV_Test_LL_MC1_alpha_0_01": fold_mc1_0_01,
+            "CV_Test_LL_MC2_alpha_0_01": fold_mc2_0_01,
+            "CV_Test_LL_MC1_alpha_0_001": fold_mc1_0_001,
+            "CV_Test_LL_MC2_alpha_0_001": fold_mc2_0_001,
+
+
+            # ── GROUND TRUTH ──
+            "CV_Test_LL_GT":   fold_gt,
+            "Mean_LL_GT":      np.mean(fold_gt),
+            "Std_LL_GT":       np.std(fold_gt, ddof=1) if len(fold_gt) > 1 else np.nan,
+            "Mean_BIC_GT":     np.mean(row['CV_GT_BIC']),
+            "Std_BIC_GT":      np.std(row['CV_GT_BIC'], ddof=1) if len(row['CV_GT_BIC']) > 1 else np.nan,
+            # GT vs HMM — the under-optimization diagnostic
+            "Mean_Diff_GT_HMM":   np.mean(diffs_gt_hmm),
+            "W_Stat_GT_vs_HMM":   w_stat_gt,
+            "p_Wilcoxon_GT_vs_HMM": w_pval_gt,
+            "Sig_GT_beats_HMM":   is_sig_w_gt,
+            "t_Stat_NB_GT_vs_HMM": t_stat_gt,
+            "p_NB_GT_vs_HMM":     t_pval_gt,
+            "Sig_NB_GT_beats_HMM": is_sig_nb_gt,
+            # GT vs MC2 — does the TRUE model beat dense second-order?
+            "Mean_Diff_GT_MC2":   np.mean(fold_gt - fold_mc2_rep),
+
+
+
+            # ── ABLATION: HMM vs formation-known MC1 ──
+            "CV_Test_LL_MC1_per_formation": fold_mc1pf,
+            "Mean_LL_MC1_per_formation":    np.mean(fold_mc1pf),
+            "Std_LL_MC1_per_formation":     np.std(fold_mc1pf, ddof=1) if len(fold_mc1pf) > 1 else np.nan,
+            "Mean_Diff_HMM_MC1pf":          np.mean(diffs_mc1pf),
+
+            "W_Stat_vs_MC1pf":       w_stat_mc1pf,
+            "p_Wilcoxon_vs_MC1pf":   w_pval_mc1pf,
+            "Sig_Wilcoxon_vs_MC1pf": is_sig_w_mc1pf,
+            "t_Stat_NB_vs_MC1pf":    t_stat_mc1pf,
+            "p_NB_vs_MC1pf":         t_pval_mc1pf,
+            "Sig_NB_vs_MC1pf":       is_sig_nb_mc1pf,
+
+            
+            # ── CMI: combined (within-formation strata) ──
+            "CMI_ALL_obs":              cmi_all_obs,
+            "CMI_ALL_bias":             cmi_all_bias,
+            "CMI_ALL_debiased":         cmi_all_deb,
+            "CMI_ALL_p":                cmi_all_p,
+            "CMI_ALL_n":                cmi_all_n,
+            "CMI_ALL_V_eff":            cmi_all_V,
+            "Sig_CMI_ALL":              cmi_sig_all,
+            # confound-free headline number
+            "CMI_within_mean_debiased": cmi_within_mean,
+            # per-formation breakdown (dynamic columns)
+            **cmi_passthrough,
+            **cmi_sig_passthrough,
+
+            "Mean_LL_HMM":        np.mean(fold_hmm),
+            "Std_LL_HMM":         np.std(fold_hmm, ddof=1) if len(fold_hmm) > 1 else np.nan,
+            "Mean_LL_SB":         np.mean(fold_sb),
+            "Std_LL_SB":          np.std(fold_sb, ddof=1) if len(fold_sb) > 1 else np.nan,
+
+            # Explicit MC1 LLs
+            "Mean_LL_MC1_a1_0":   row['CV_Mean_Test_LL_MC1_a1_0'],
+            "Std_LL_MC1_a1_0":    row['CV_Std_Test_LL_MC1_a1_0'],
+            "Mean_LL_MC1_a0_5":   row['CV_Mean_Test_LL_MC1_a0_5'],
+            "Std_LL_MC1_a0_5":    row['CV_Std_Test_LL_MC1_a0_5'],
+            "Mean_LL_MC1_a0_01":  row['CV_Mean_Test_LL_MC1_a0_01'],
+            "Std_LL_MC1_a0_01":   row['CV_Std_Test_LL_MC1_a0_01'],
+            "Mean_LL_MC1_a0_001": row['CV_Mean_Test_LL_MC1_a0_001'],
+            "Std_LL_MC1_a0_001":  row['CV_Std_Test_LL_MC1_a0_001'],
+
+            # Explicit MC2 LLs
+            "Mean_LL_MC2_a1_0":   row['CV_Mean_Test_LL_MC2_a1_0'],
+            "Std_LL_MC2_a1_0":    row['CV_Std_Test_LL_MC2_a1_0'],
+            "Mean_LL_MC2_a0_5":   row['CV_Mean_Test_LL_MC2_a0_5'],
+            "Std_LL_MC2_a0_5":    row['CV_Std_Test_LL_MC2_a0_5'],
+            "Mean_LL_MC2_a0_01":  row['CV_Mean_Test_LL_MC2_a0_01'],
+            "Std_LL_MC2_a0_01":   row['CV_Std_Test_LL_MC2_a0_01'],
+            "Mean_LL_MC2_a0_001": row['CV_Mean_Test_LL_MC2_a0_001'],
+            "Std_LL_MC2_a0_001":  row['CV_Std_Test_LL_MC2_a0_001'],
+
+            # Differences HMM vs representatives
+            "Mean_Diff_HMM_SB":   np.mean(diffs_sb),
+            "Mean_Diff_HMM_MC1":  np.mean(diffs_mc1),
+            "Mean_Diff_HMM_MC2":  np.mean(diffs_mc2),
+
+            # Lambda fields
+            "Mean_Lambda_vs_SB":  row.get('CV_Mean_Test_Lambda', np.nan),
+
+            # HMM & SB BIC
+            "Mean_BIC_HMM":       np.mean(row['CV_HMM_BIC']),
+            "Std_BIC_HMM":        np.std(row['CV_HMM_BIC'], ddof=1) if len(row['CV_HMM_BIC']) > 1 else np.nan,
+            "Mean_BIC_SB":        np.mean(row['CV_SB_BIC']),
+            "Std_BIC_SB":         np.std(row['CV_SB_BIC'], ddof=1) if len(row['CV_SB_BIC']) > 1 else np.nan,
+            
+            # Explicit MC1 BICs
+            "Mean_BIC_MC1_a1_0":   row['CV_Mean_MC1_BIC_a1_0'],
+            "Std_BIC_MC1_a1_0":    row['CV_Std_MC1_BIC_a1_0'],
+            "Mean_BIC_MC1_a0_5":   row['CV_Mean_MC1_BIC_a0_5'],
+            "Std_BIC_MC1_a0_5":    row['CV_Std_MC1_BIC_a0_5'],
+            "Mean_BIC_MC1_a0_01":  row['CV_Mean_MC1_BIC_a0_01'],
+            "Std_BIC_MC1_a0_01":   row['CV_Std_MC1_BIC_a0_01'],
+            "Mean_BIC_MC1_a0_001": row['CV_Mean_MC1_BIC_a0_001'],
+            "Std_BIC_MC1_a0_001":  row['CV_Std_MC1_BIC_a0_001'],
+
+            # Explicit MC2 BICs
+            "Mean_BIC_MC2_a1_0":   row['CV_Mean_MC2_BIC_a1_0'],
+            "Std_BIC_MC2_a1_0":    row['CV_Std_MC2_BIC_a1_0'],
+            "Mean_BIC_MC2_a0_5":   row['CV_Mean_MC2_BIC_a0_5'],
+            "Std_BIC_MC2_a0_5":    row['CV_Std_MC2_BIC_a0_5'],
+            "Mean_BIC_MC2_a0_01":  row['CV_Mean_MC2_BIC_a0_01'],
+            "Std_BIC_MC2_a0_01":   row['CV_Std_MC2_BIC_a0_01'],
+            "Mean_BIC_MC2_a0_001": row['CV_Mean_MC2_BIC_a0_001'],
+            "Std_BIC_MC2_a0_001":  row['CV_Std_MC2_BIC_a0_001'],
+
+            "n_train_mean": n_train_mean,
+            "n_test_mean":  n_test_mean,
+
+            # Stats tests
+            "W_Stat_vs_SB":       w_stat_sb,
+            "p_Wilcoxon_vs_SB":   w_pval_sb,
+            "Sig_Wilcoxon_vs_SB": is_sig_w_sb,
+            "t_Stat_NB_vs_SB":    t_stat_sb,
+            "p_NB_vs_SB":         t_pval_sb,
+            "Sig_NB_vs_SB":       is_sig_nb_sb,
+
+            "W_Stat_vs_MC1":       w_stat_mc1,
+            "p_Wilcoxon_vs_MC1":   w_pval_mc1,
+            "Sig_Wilcoxon_vs_MC1": is_sig_w_mc1,
+            "t_Stat_NB_vs_MC1":    t_stat_mc1,
+            "p_NB_vs_MC1":         t_pval_mc1,
+            "Sig_NB_vs_MC1":       is_sig_nb_mc1,
+
+            "W_Stat_vs_MC2":       w_stat_mc2,
+            "p_Wilcoxon_vs_MC2":   w_pval_mc2,
+            "Sig_Wilcoxon_vs_MC2": is_sig_w_mc2,
+            "t_Stat_NB_vs_MC2":    t_stat_mc2,
+            "p_NB_vs_MC2":         t_pval_mc2,
+            "Sig_NB_vs_MC2":       is_sig_nb_mc2,
+        })
+
+    df_stats = pd.DataFrame(stats_results)
+
+    base_path, ext = os.path.splitext(save_path)
+    stats_csv_path = f"{base_path}_statistics.csv"
+    df_stats.to_csv(stats_csv_path, index=False)
+
+    print("\n" + "=" * 90)
+    print(" PAIRED STATISTICAL TESTS: HMM vs SB | HMM vs MC1 (a=0.5) | HMM vs MC2 (a=0.5)")
+    print("=" * 90)
+    
+    # Print subset to terminal so it doesn't flood screen
+    cols_to_print = [
+        'K', 'Mean_LL_GT', 'Mean_LL_HMM', 'Mean_LL_SB', 'Mean_LL_MC1_a0_5', 'Mean_LL_MC2_a0_5',
+        'Mean_BIC_HMM', 'Mean_Diff_GT_HMM', 'p_NB_vs_SB', 'p_NB_vs_MC2'
+    ]
+    print(df_stats[cols_to_print].to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print(f"\n-> Saved exhaustive statistical report (all alphas) to: {stats_csv_path}\n")
+
+    if len(df_sorted) == 1:
+        print("WARNING: Only ONE value of K — line plots are invalid. "
+              "Figures will show single-point error bars instead.")
+
+    # =========================================================================
+    # FIGURE 1: LOG-LIKELIHOOD (HMM vs SB vs MC1_a0.5 vs MC2_a0.5)
+    # =========================================================================
+    fig1, ax1 = plt.subplots(figsize=(11, 6))
+    K_vals = df_sorted['K'].values
+
+    def _plot_line(ax, x, y, std, color, marker, linestyle, label):
+        ax.plot(x, y, marker=marker, color=color, linestyle=linestyle,
+                linewidth=2, label=label)
+        if len(x) > 1:
+            ax.fill_between(x, y - std, y + std, color=color, alpha=0.15)
+        else:
+            ax.errorbar(x, y, yerr=std, color=color, fmt=marker, capsize=5)
+
+    ll_joint = df_sorted['CV_Mean_Test_LL_Joint'].values
+    std_joint = df_sorted['CV_Std_Test_LL_Joint'].values
+    ll_base   = df_sorted['CV_Mean_Test_LL_Baseline'].values
+    std_sb    = df_sorted['CV_Std_Test_LL_Baseline'].values
+    
+    # Representative MCs for plotting
+    ll_mc1_rep  = df_sorted['CV_Mean_Test_LL_MC1_a0_5'].values
+    std_mc1_rep = df_sorted['CV_Std_Test_LL_MC1_a0_5'].values
+    ll_mc2_rep  = df_sorted['CV_Mean_Test_LL_MC2_a0_5'].values
+    std_mc2_rep = df_sorted['CV_Std_Test_LL_MC2_a0_5'].values
+
+    ll_gt  = df_sorted['CV_Mean_Test_LL_GT'].values
+    std_gt = df_sorted['CV_Std_Test_LL_GT'].values
+
+    _plot_line(ax1, K_vals, ll_joint, std_joint, 'royalblue',  'o', 'solid',  'Joint HMM')
+    _plot_line(ax1, K_vals, ll_base,  std_sb,    'gray',       's', 'dashed', 'SB Null Model')
+    _plot_line(ax1, K_vals, ll_mc1_rep, std_mc1_rep, 'teal', 'v', 'dashdot', 'MC1 (Laplace a=0.5)')
+    _plot_line(ax1, K_vals, ll_mc2_rep, std_mc2_rep, 'darkorange', 'D', 'dotted', 'MC2 (Laplace a=0.5)')
+    _plot_line(ax1, K_vals, ll_gt, std_gt, 'black', '*', 'solid', 'Ground Truth')
+
+    ax1.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
+    ax1.set_ylabel("Test Set Log-Likelihood (per step)",   fontsize=12, fontweight='bold')
+    ax1.set_xticks(K_vals)
+    ax1.grid(True, alpha=0.3)
+    ax1.axvline(x=best_K_ll, color='red', linestyle='dotted', linewidth=2,
+                label=f'Optimal K by LL ({best_K_ll})')
+
+    ax2 = ax1.twinx()
+    lambda_sb   = df_sorted['CV_Mean_Test_Lambda'].values
+    lambda_sb_s = df_sorted['CV_Std_Test_Lambda'].values
+    _plot_line(ax2, K_vals, lambda_sb,  lambda_sb_s,  'forestgreen', '^', 'solid',  'Λ (HMM − SB)')
+
+    ax2.set_ylabel("Information Gain Λ (Nats)", fontsize=12, fontweight='bold', color='forestgreen')
+    ax2.tick_params(axis='y', labelcolor='forestgreen')
+    ax2.axhline(y=0, color='black', linestyle=':', linewidth=1, alpha=0.5)
+
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc='lower right', framealpha=0.9)
+
+    plt.title("Model Performance vs. Tactical Complexity ($\\pm 1$ Sample Std Dev)", fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig1)
+
+    # =========================================================================
+    # FIGURE 2: BIC (HMM vs SB vs MC1_a0.5 vs MC2_a0.5)
+    # =========================================================================
+    fig2, ax_bic = plt.subplots(figsize=(11, 6))
+
+    bic_hmm   = df_sorted['CV_Mean_HMM_BIC'].values;  std_bic_hmm  = df_sorted['CV_Std_HMM_BIC'].values
+    bic_sb    = df_sorted['CV_Mean_SB_BIC'].values;   std_bic_sb   = df_sorted['CV_Std_SB_BIC'].values
+    bic_mc1_rep = df_sorted['CV_Mean_MC1_BIC_a0_5'].values; std_bic_mc1_rep = df_sorted['CV_Std_MC1_BIC_a0_5'].values
+    bic_mc2_rep = df_sorted['CV_Mean_MC2_BIC_a0_5'].values; std_bic_mc2_rep = df_sorted['CV_Std_MC2_BIC_a0_5'].values
+    bic_gt = df_sorted['CV_Mean_GT_BIC'].values; std_bic_gt = df_sorted['CV_Std_GT_BIC'].values
+
+    _plot_line(ax_bic, K_vals, bic_gt, std_bic_gt, 'black', '*', 'solid', 'Ground Truth BIC')
+    _plot_line(ax_bic, K_vals, bic_hmm,  std_bic_hmm,  'purple',     'o', 'solid',  'Joint HMM BIC')
+    _plot_line(ax_bic, K_vals, bic_sb,   std_bic_sb,   'orange',     's', 'dashed', 'SB Null Model BIC')
+    _plot_line(ax_bic, K_vals, bic_mc1_rep, std_bic_mc1_rep, 'teal', 'v', 'dashdot', 'MC1 BIC (a=0.5)')
+    _plot_line(ax_bic, K_vals, bic_mc2_rep, std_bic_mc2_rep, 'darkorange', 'D', 'dotted', 'MC2 BIC (a=0.5)')
+
+    ax_bic.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
+    ax_bic.set_ylabel("BIC (Lower is Better)",                fontsize=12, fontweight='bold')
+    ax_bic.set_xticks(K_vals)
+    ax_bic.grid(True, alpha=0.3)
+    ax_bic.axvline(x=best_K_bic, color='red', linestyle='dotted', linewidth=2,
+                   label=f'Optimal K by BIC ({best_K_bic})')
+    ax_bic.legend(loc='upper right', framealpha=0.9)
+
+    plt.title("Model Complexity Penalization — BIC ($\\pm 1$ Sample Std Dev)", fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    bic_save_path = f"{base_path}_bic{ext}"
+    plt.savefig(bic_save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig2)
+
+    return best_K_bic, best_K_ll
+
+
+def analyze_cv_report_old(df_results, save_path, node_map):
+    """
+    Parses the Cross-Validation report, identifies the optimal K,
+    runs paired statistical tests (Wilcoxon signed-rank AND
+    Nadeau-Bengio corrected resampled t-test), and generates plots.
+    
+    Now rigorously logs all sample variances (ddof=1) to the CSV.
+    """
+    # 1. Sort the dataframe by K
+    df_sorted = df_results.sort_values(by="K", ascending=True).reset_index(drop=True)
+
+    # 2. Dynamically extract Means and SAMPLE Stds (ddof=1) from the raw fold arrays
+    df_sorted['CV_Mean_Test_LL_Joint'] = df_sorted['CV_Test_LL_Joint'].apply(np.mean)
+    df_sorted['CV_Std_Test_LL_Joint'] = df_sorted['CV_Test_LL_Joint'].apply(lambda x: np.std(x, ddof=1))
+
+    df_sorted['CV_Mean_Test_LL_Baseline'] = df_sorted['CV_Test_LL_Baseline'].apply(np.mean)
+    df_sorted['CV_Std_Test_LL_Baseline'] = df_sorted['CV_Test_LL_Baseline'].apply(lambda x: np.std(x, ddof=1))
+
+    df_sorted['CV_Mean_HMM_BIC'] = df_sorted['CV_HMM_BIC'].apply(np.mean)
+    df_sorted['CV_Std_HMM_BIC'] = df_sorted['CV_HMM_BIC'].apply(lambda x: np.std(x, ddof=1))
+
+    df_sorted['CV_Mean_SB_BIC'] = df_sorted['CV_SB_BIC'].apply(np.mean)
+    df_sorted['CV_Std_SB_BIC'] = df_sorted['CV_SB_BIC'].apply(lambda x: np.std(x, ddof=1))
+
+    # 3. Find the mathematically optimal K values (LL vs BIC)
+    best_row_ll = df_sorted.loc[df_sorted['CV_Mean_Test_LL_Joint'].idxmax()]
+    best_K_ll = int(best_row_ll['K'])
+
+    best_row_bic = df_sorted.loc[df_sorted['CV_Mean_HMM_BIC'].idxmin()]
+    best_K_bic = int(best_row_bic['K'])
+
+    # =========================================================================
+    # STATISTICAL TESTING
+    # =========================================================================
+    stats_results = []
+
+    for _, row in df_sorted.iterrows():
+        k_val = int(row['K'])
+        fold_hmm = np.array(row['CV_Test_LL_Joint'])
+        fold_sb = np.array(row['CV_Test_LL_Baseline'])
+        diffs = fold_hmm - fold_sb
+
+        # --- (a) Wilcoxon signed-rank (one-sided: HMM > Baseline) ---
+        try:
+            w_stat, w_pval = wilcoxon(fold_hmm, fold_sb, alternative='greater')
+            is_sig_w = bool(w_pval < 0.05)
+        except ValueError:
+            w_stat, w_pval = np.nan, 1.0
+            is_sig_w = False
+
+        # --- (b) Nadeau-Bengio corrected resampled t-test ---
+        n_train_mean = float(np.mean(row['n_train']))
+        n_test_mean = float(np.mean(row['n_test']))
+
+        t_stat, t_pval = nadeau_bengio_ttest(
+            diffs,
+            n_train=n_train_mean,
+            n_test=n_test_mean,
+            alternative='greater',
+        )
+        is_sig_nb = bool(t_pval < 0.05) if not np.isnan(t_pval) else False
+
+        # EXHAUSTIVE LOGGING: Saving Means and Sample Standard Deviations for all metrics
+        stats_results.append({
+            "K": k_val,
+            "CV_Test_LL_HMM": json.dumps(fold_hmm.tolist()),
+            "CV_Test_LL_SB": json.dumps(fold_sb.tolist()),
+            "Mean_LL_HMM": np.mean(fold_hmm),
+            "Std_LL_HMM": np.std(fold_hmm, ddof=1) if len(fold_hmm) > 1 else np.nan,
+            
+            "Mean_LL_SB": np.mean(fold_sb),
+            "Std_LL_SB": np.std(fold_sb, ddof=1) if len(fold_sb) > 1 else np.nan,
+            
+            "Mean_Diff": np.mean(diffs),
+            "Std_Diff": np.std(diffs, ddof=1) if len(diffs) > 1 else np.nan,
+            
+            "Mean_Lambda": row.get('CV_Mean_Test_Lambda', np.nan),
+            "Std_Lambda": row.get('CV_Std_Test_Lambda', np.nan),
+            
+            "Mean_BIC_HMM": np.mean(row['CV_HMM_BIC']),
+            "Std_BIC_HMM": np.std(row['CV_HMM_BIC'], ddof=1) if len(row['CV_HMM_BIC']) > 1 else np.nan,
+            
+            "Mean_BIC_SB": np.mean(row['CV_SB_BIC']),
+            "Std_BIC_SB": np.std(row['CV_SB_BIC'], ddof=1) if len(row['CV_SB_BIC']) > 1 else np.nan,
+
+            "n_train_mean": n_train_mean,
+            "n_test_mean": n_test_mean,
+            
+            "W_Statistic": w_stat,
+            "p_value_Wilcoxon": w_pval,
+            "Sig_Wilcoxon (a=0.05)": is_sig_w,
+            
+            "t_Statistic_NB": t_stat,
+            "p_value_NB": t_pval,
+            "Sig_NB (a=0.05)": is_sig_nb,
+        })
+
+    df_stats = pd.DataFrame(stats_results)
+    
+    # Save statistics to CSV
+    base_path, ext = os.path.splitext(save_path)
+    stats_csv_path = f"{base_path}_statistics.csv"
+    df_stats.to_csv(stats_csv_path, index=False)
+
+    print("\n" + "=" * 80)
+    print(" PAIRED STATISTICAL TESTS: Joint HMM vs Null Baseline (Log-Likelihood)")
+    print("=" * 80)
+    print(df_stats.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print("-" * 80)
+    print(f"-> Saved exhaustive statistical report to: {stats_csv_path}\n")
+
+    # =========================================================================
+    # WARNING FOR SINGLE K PLOTTING
+    # =========================================================================
+    if len(df_sorted) == 1:
+        print("WARNING: Attempting to plot a complexity curve with only ONE value of K.")
+        print("Line plots (ax.plot) and continuous confidence intervals (fill_between)")
+        print("are mathematically invalid for a single discrete data point. The saved figures")
+        print("will lack context. Use Boxplots or Bar Charts for single-point evaluations.")
+
+    # =========================================================================
+    # FIGURE 1: LOG-LIKELIHOOD & TACTICAL GAP (+/- 1 Std Dev)
+    # =========================================================================
+    fig1, ax1 = plt.subplots(figsize=(10, 6))
+    K_vals = df_sorted['K'].values
+
+    ll_joint = df_sorted['CV_Mean_Test_LL_Joint'].values
+    std_joint = df_sorted['CV_Std_Test_LL_Joint'].values
+    ll_base = df_sorted['CV_Mean_Test_LL_Baseline'].values
+    std_sb = df_sorted['CV_Std_Test_LL_Baseline'].values
+
+    # Plot Joint HMM (+/- 1 Std Dev)
+    ax1.plot(K_vals, ll_joint, marker='o', color='royalblue', linewidth=2, label='Joint HMM (Tactics + Physics)')
+    if len(K_vals) > 1:
+        ax1.fill_between(K_vals, ll_joint - std_joint, ll_joint + std_joint, color='royalblue', alpha=0.2)
+    else:
+        ax1.errorbar(K_vals, ll_joint, yerr=std_joint, color='royalblue', fmt='o', capsize=5)
+    
+    # Plot Null Model (+/- 1 Std Dev)
+    ax1.plot(K_vals, ll_base, marker='s', color='gray', linestyle='dashed', linewidth=2, label='Null Model (Physics Only)')
+    if len(K_vals) > 1:
+        ax1.fill_between(K_vals, ll_base - std_sb, ll_base + std_sb, color='gray', alpha=0.2)
+    else:
+        ax1.errorbar(K_vals, ll_base, yerr=std_sb, color='gray', fmt='s', capsize=5)
+
+    ax1.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
+    ax1.set_ylabel("Test Set Log-Likelihood (per step)", fontsize=12, fontweight='bold')
+    ax1.set_xticks(K_vals)
+    ax1.grid(True, alpha=0.3)
+    ax1.axvline(x=best_K_ll, color='red', linestyle='dotted', linewidth=2, label=f'Optimal K by LL ({best_K_ll})')
+
+    # Tactical Gap on Secondary Axis (+/- 1 Std Dev)
+    ax2 = ax1.twinx()
+    lambda_vals = df_sorted['CV_Mean_Test_Lambda'].values
+    lambda_std = df_sorted['CV_Std_Test_Lambda'].values
+
+    ax2.plot(K_vals, lambda_vals, marker='^', color='forestgreen', linewidth=2, label='Tactical Gap (Λ)')
+    if len(K_vals) > 1:
+        ax2.fill_between(K_vals, lambda_vals - lambda_std, lambda_vals + lambda_std, color='forestgreen', alpha=0.2)
+    else:
+        ax2.errorbar(K_vals, lambda_vals, yerr=lambda_std, color='forestgreen', fmt='^', capsize=5)
+        
+    ax2.set_ylabel("Tactical Information Gain (Nats)", fontsize=12, fontweight='bold', color='forestgreen')
+    ax2.tick_params(axis='y', labelcolor='forestgreen')
+
+    lines_1, labels_1 = ax1.get_legend_handles_labels()
+    lines_2, labels_2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines_1 + lines_2, labels_1 + labels_2, loc='lower right', framealpha=0.9)
+
+    plt.title("Model Performance vs. Tactical Complexity ($\pm 1$ Sample Std Dev)", fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig1)
+
+    # =========================================================================
+    # FIGURE 2: BAYESIAN INFORMATION CRITERION (+/- 1 Std Dev)
+    # =========================================================================
+    fig2, ax_bic = plt.subplots(figsize=(10, 6))
+
+    bic_hmm = df_sorted['CV_Mean_HMM_BIC'].values
+    std_bic_hmm = df_sorted['CV_Std_HMM_BIC'].values
+    bic_sb = df_sorted['CV_Mean_SB_BIC'].values
+    std_bic_sb = df_sorted['CV_Std_SB_BIC'].values
+
+    # Plot HMM BIC
+    ax_bic.plot(K_vals, bic_hmm, marker='o', color='purple', linewidth=2, label='Joint HMM BIC')
+    if len(K_vals) > 1:
+        ax_bic.fill_between(K_vals, bic_hmm - std_bic_hmm, bic_hmm + std_bic_hmm, color='purple', alpha=0.2)
+    else:
+        ax_bic.errorbar(K_vals, bic_hmm, yerr=std_bic_hmm, color='purple', fmt='o', capsize=5)
+
+    # Plot Baseline BIC
+    ax_bic.plot(K_vals, bic_sb, marker='s', color='orange', linestyle='dashed', linewidth=2, label='Null Model BIC')
+    if len(K_vals) > 1:
+        ax_bic.fill_between(K_vals, bic_sb - std_bic_sb, bic_sb + std_bic_sb, color='orange', alpha=0.2)
+    else:
+        ax_bic.errorbar(K_vals, bic_sb, yerr=std_bic_sb, color='orange', fmt='s', capsize=5)
+
+    ax_bic.set_xlabel("Number of Hidden Tactical States (K)", fontsize=12, fontweight='bold')
+    ax_bic.set_ylabel("Bayesian Information Criterion (Lower is Better)", fontsize=12, fontweight='bold')
+    ax_bic.set_xticks(K_vals)
+    ax_bic.grid(True, alpha=0.3)
+    ax_bic.axvline(x=best_K_bic, color='red', linestyle='dotted', linewidth=2, label=f'Optimal K by BIC ({best_K_bic})')
+
+    ax_bic.legend(loc='upper right', framealpha=0.9)
+    plt.title("Model Complexity Penalization (BIC with $\pm 1$ Sample Std Dev)", fontsize=14, fontweight='bold')
+    plt.tight_layout()
+
+    bic_save_path = f"{base_path}_bic{ext}"
+    plt.savefig(bic_save_path, dpi=300, bbox_inches='tight')
+    plt.close(fig2)
+
+    return best_K_bic, best_K_ll
+
 
 def nadeau_bengio_ttest(diffs, n_train, n_test, alternative='greater'):
     """
@@ -4286,8 +7618,44 @@ def train_and_visualize_hmm(R,
 
     print(f"Training Joint HMM (V={n_vertices}, K={K})...")
 
-    cv_report, sb_res, hmm_res, mc2_res = kfold_cv_hmm(R=R, node_map=node_map, trajectories=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
+    cv_report, sb_res, hmm_res, mc2_res, mc1_res = kfold_cv_hmm_per_formation(R=R, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
     best_K, _ = analyze_cv_report(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
+
+
+    return hmm_res, sb_res
+
+def train_and_visualize_hmm_gt(R, hmm_gt,
+    trajectories, node_map, K,
+    n_iter_sb, n_iter_hmm,
+    lr_T, lr_S, lam_S, lam_T,
+    val_ratio,
+    sb_eval_every, sb_patience, sb_val_tol,
+    hmm_eval_every, hmm_patience, hmm_val_tol,
+    n_folds, seed, save_path,
+
+):
+    """
+    End-to-End wrapper: Trains the Null Baseline, warm-starts the Joint HMM,
+    and plots the resulting matrices with real-world labels.
+
+    Both models train on the SAME train subset and use the SAME val subset
+    for validation-based early stopping. This guarantees a pristine apples-to-apples
+    comparison between SB and HMM.
+
+    Parameters
+    ----------
+    val_ratio : float
+        Fraction of trajectories held out for validation (used by both models
+        only for forward-pass early stopping; never for parameter updates).
+    sb_*, hmm_* : early stopping hyperparameters for each model.
+    """
+    n_vertices = len(node_map)
+
+
+    print(f"Training Joint HMM (V={n_vertices}, K={K})...")
+
+    cv_report, sb_res, hmm_res, mc2_res, mc1_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
+    best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
 
 
     return hmm_res, sb_res
@@ -4553,3 +7921,115 @@ def save_model_binary(sb_res, hmm_res, K, base_dir="model_dumps"):
     joblib.dump(hmm_res, os.path.join(save_dir, f"hmm_res.pkl"))
     
     print(f"  -> Binary model artifacts saved to {save_dir}/")
+
+
+
+def cmi_permutation_null_per_formation(traj_per_formation, B=500, seed=0):
+    """
+    Per-formation CMI at each formation's OWN effective alphabet (relabeled to
+    0..V_f-1), so debiased nats are comparable across formations.
+    Combined test uses the global alphabet (can't be relabeled away).
+
+    No global V argument: each formation's V is derived from its occupied zones.
+    """
+    rng = np.random.default_rng(seed)
+
+    def collect(trajs):
+        a, b, c = [], [], []
+        for traj in trajs:
+            arr = [int(x) for x in traj]
+            for t in range(1, len(arr) - 1):
+                a.append(arr[t-1]); b.append(arr[t]); c.append(arr[t+1])
+        return np.array(a), np.array(b), np.array(c)
+
+    def compact(a, b, c):
+        """Relabel the union of zones appearing in these triples to 0..V_eff-1."""
+        used = np.unique(np.concatenate([a, b, c]))
+        remap = {z: i for i, z in enumerate(used)}
+        f = np.vectorize(remap.get)
+        return f(a), f(b), f(c), len(used)
+
+    def surrogate_test(a, b, c, V, strata):
+        if len(a) < 3:
+            return (np.nan, np.nan, np.nan, np.nan, len(a), V)
+        obs = _cmi_from_triples(a, b, c, V)
+        groups = [np.where(strata == s)[0] for s in np.unique(strata)]
+        null = np.empty(B)
+        for i in range(B):
+            a_perm = a.copy()
+            for idx in groups:
+                a_perm[idx] = rng.permutation(a[idx])
+            null[i] = _cmi_from_triples(a_perm, b, c, V)
+        p = (1 + np.sum(null >= obs)) / (B + 1)
+        return (float(obs), float(null.mean()), float(null.std()),
+                float(p), len(a), V)
+
+    out = {}
+    raw = {}   # keep raw (un-compacted) for the combined test
+    for form in sorted(traj_per_formation.keys()):
+        a, b, c = collect(traj_per_formation[form])
+        raw[form] = (a, b, c)
+        ac, bc, cc, V_eff = compact(a, b, c)          # per-formation effective V
+        out[form] = surrogate_test(ac, bc, cc, V_eff, strata=bc)
+
+    # ── Combined: global alphabet, stratify within (formation, b) ──
+    all_a = np.concatenate([raw[f][0] for f in raw])
+    all_b = np.concatenate([raw[f][1] for f in raw])
+    all_c = np.concatenate([raw[f][2] for f in raw])
+    form_ids = np.concatenate([np.full(len(raw[f][0]), i)
+                               for i, f in enumerate(raw)])
+    # compact the COMBINED alphabet too, so its V is the union's effective size
+    ac, bc, cc, V_all = compact(all_a, all_b, all_c)
+    strata = form_ids.astype(np.int64) * (V_all + 1) + bc.astype(np.int64)
+    out['ALL'] = surrogate_test(ac, bc, cc, V_all, strata=strata)
+
+    return out
+
+def _cmi_from_triples(a, b, c, V):
+    counts_3 = np.zeros((V, V, V))
+    np.add.at(counts_3, (a, b, c), 1)
+    # reuse cmi_corrected's math
+    N = counts_3.sum()
+    P3 = counts_3 / N
+    P_ab = counts_3.sum(axis=2) / N
+    P_bc = counts_3.sum(axis=0) / N
+    P_b  = counts_3.sum(axis=(0,2)) / N
+    cmi = 0.0
+    nz = np.argwhere(counts_3 > 0)
+    for a_,b_,c_ in nz:
+        if P_ab[a_,b_]>0 and P_bc[b_,c_]>0 and P_b[b_]>0:
+            cmi += P3[a_,b_,c_]*np.log(P3[a_,b_,c_]*P_b[b_]/(P_ab[a_,b_]*P_bc[b_,c_]))
+    return cmi
+
+
+
+
+def flatten_formations(traj_per_formation):
+    """Dict{formation: [arrays]} -> parallel flat lists, deterministic order."""
+    flat_trajs, flat_forms = [], []
+    for form in sorted(traj_per_formation.keys()):
+        for tr in traj_per_formation[form]:
+            flat_trajs.append(np.asarray(tr, dtype=np.int32))
+            flat_forms.append(form)
+    return flat_trajs, flat_forms
+
+def eval_mc1_per_formation(train_trajs, train_forms, test_trajs, test_forms,
+                           n_vertices, alpha, pooled_fallback_res):
+    """
+    THE ABLATION BASELINE: MC1 with formation KNOWN.
+    Fit one MC1 per formation on its share of train; score each test
+    possession with its OWN formation's matrix. n-weighted per-step LL.
+    """
+    by_form = defaultdict(list)
+    for tr, f in zip(train_trajs, train_forms):
+        by_form[f].append(tr)
+    mc1_by_form = {f: train_pure_mc1_laplace(trs, n_vertices)
+                   for f, trs in by_form.items()}
+
+    total_ll, total_steps = 0.0, 0
+    for tr, f in zip(test_trajs, test_forms):
+        res = mc1_by_form.get(f, pooled_fallback_res)   # guard: formation unseen in train
+        ll, steps = eval_pure_mc1_laplace([tr], res, alpha=alpha)
+        total_ll += ll.sum()
+        total_steps += steps.sum()
+    return total_ll / max(total_steps, 1)

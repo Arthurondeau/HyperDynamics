@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 from src.utils.utils import (
     generate_connected_Em_Eo_split_from_H_list,
 )
-from src.utils.NMC_utils import generate_P_steps_fast_window
+from src.utils.NMC_utils import generate_P_steps_fast_window, true_params_from_RW, generate_trajectories_from_STB
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from src.utils.HMM.condition_likehood_comparison import evaluate_trajectories, evaluate_temporal_emp_trajectories, run_hmm_pipeline
 from src.utils.socio_patterns.sp_utils import structural_hmm_impossibility, load_contacts_window, load_contacts, check_edge_multiplicity, extract_sociopatterns_trajectories, run_ck_test, check_hyperedge_persistence_sociopatterns_cohesion, extract_maximal_empirical_trajectories, build_temporal_hypergraph, get_transition_matrix, plot_temporal_edge_distribution, run_methodological_autopsy, build_temporal_hypergraph_truncated, extract_cohort_trajectories_by_index, extract_focal_person_trajectories, run_hmm_test
@@ -15,7 +15,7 @@ from src.utils.transport_networks.london_tube import load_local_london_tube_data
 from src.utils.biology.biology_utils import run_kegg_hmm_test
 from src.utils.cables.cables import generate_causal_trajectories_from_cables, convert_traj
 #from src.utils.statsbomb.statsbomb_utils import run_full_pipeline, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_empirical_transition_matrices_per_team, extract_strict_trajectories, enforce_global_core_set, run_hyperedge_hmm_cv, run_full_cv_analysis, sanity_check
-from src.utils.statsbomb.statsbomb_faster_HMM_SB import plot_dual_compositions, train_and_visualize_hmm, test_episodic_memory, run_meta_analysis_full_pipeline, concatenate_matches, get_team_events_from_json, run_full_pipeline, load_and_concatenate_matches, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_raw_traj, extract_strict_trajectories, enforce_global_core_set, get_team_trajectories
+from src.utils.statsbomb.statsbomb_faster_HMM_SB import plot_dual_compositions, train_and_visualize_hmm, train_and_visualize_hmm_gt, test_episodic_memory, run_meta_analysis_full_pipeline, concatenate_matches, get_team_events_from_json, run_full_pipeline, load_and_concatenate_matches, load_match, extracting_passes_trajectories, create_node_maps_from_trajectories, build_raw_traj,build_raw_traj_per_formation,generate_mc1_mixture, extract_strict_trajectories, enforce_global_core_set, get_team_trajectories
 from src.utils.statsbomb.plot_utils import plot_dual_half_with_hmm_flow, export_matrices_for_latex
 from src.utils.MSM import generate_trajectories_fast, compute_clique_P
 from src.utils.utils import random_walk_P_from_hyperedges
@@ -93,17 +93,12 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
 
     all_results = []
     
-    # 3. Expanded loop to handle file saving
     with ProcessPoolExecutor() as executor:
         futures = []
         for seed in seeds:
-            # Define the exact path for this specific seed
             seed_save_path = base_save_path / str(seed)
-            
-            # Ensure the directory exists BEFORE writing the file or submitting the job
             seed_save_path.mkdir(parents=True, exist_ok=True)
             
-            # Bundle the parameters into a dictionary
             trial_params = {
                 "seed": seed,
                 "K_states": K_states,
@@ -132,20 +127,12 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
 
             }
 
-            # --- SAVE THE FILE ---
-            # Save as JSON (Recommended for easy parsing later)
+            # Save parameters logs 
             param_file_path = seed_save_path / "experiment_parameters.json"
             with open(param_file_path, "w") as f:
                 json.dump(trial_params, f, indent=4)
             
-            # Optional: If you strictly want a raw .txt file instead of .json, use this:
-            # text_file_path = seed_save_path / "experiment_parameters.txt"
-            # with open(text_file_path, "w") as f:
-            #     for key, value in trial_params.items():
-            #         f.write(f"{key}: {value}\n")
-            # ---------------------
 
-            # Submit the job to the worker
             future = executor.submit(
                 single_trial_HMM_MLE__splits, 
                 H=H,
@@ -178,7 +165,6 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
             )
             futures.append(future)
         
-        # Collect results
         for future in futures:
             try:
                 result = future.result() 
@@ -439,7 +425,7 @@ def run_Emp_HMM_MLE(
 def single_trial_HMM_MLE__splits(
     H, edge_role_mapping, seed,
     K, K_range, K_step, n_iter_hmm, n_iter_sb, lr_T, lr_S, lam_S, lam_T, 
-    val_ratio, test_ratio, n_folds, sb_eval_every, sb_patience,
+    val_ratio, n_folds, sb_eval_every, sb_patience,
     sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol,
     walk_type, p_stay, walk_length, N_walks, save_path, cfg,
 ):
@@ -459,7 +445,6 @@ def single_trial_HMM_MLE__splits(
             print(f"\n=== Processing Split {split_idx} | Seed {seed} ===")
 
             Eo = H_split.edges.members()
-            print("Eo",Eo)
             ##### Sanity checks ##### 
             Heo = xgi.Hypergraph()
             Heo.add_edges_from(Eo)
@@ -487,27 +472,20 @@ def single_trial_HMM_MLE__splits(
             # If random_walk_P_from_hyperedges requires a cfg, you must refactor it to accept primitives too.
             _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
 
-            np.save("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_config39_test_HMM_K_sweep_heterogeneous/NMC/66/R.npy",R)
-            ## GENERATE NON MARKOVIAN TRAJECTORIES 
-            # Note: Passed walk_length here explicitly
-            raw_traj = generate_trajectories_fast(W=W, R=R, N_walks=N_walks, K=walk_length, node_map=node_map, walk_type=walk_type, p_stay=p_stay, cfg=cfg, seed=seed)    
+            V = len(node_map)
 
-            print('Generated Propagators')
-            # Same here: ensure generate_P_steps_fast_window accepts the primitives
-            P = generate_P_steps_fast_window(W=W, R=R, K=walk_length, node_map=node_map, walk_type=walk_type, raw_traj=raw_traj, cfg=cfg)
-
-
-            print('Markovian Clique Transition Matrix Generated')
-
-            print('Performing CK-Test')
-            print('raw_traj',raw_traj)
-            full_markovian_validation_pipeline(raw_traj=raw_traj,N=N,K_max=walk_length, max_n=30,save_path=save_path,chosen_tau=[1,2,3])
-            print("Observed Trajectories computed")
+            if walk_type == "NMC":
+                S, B, T = true_params_from_RW(W, R, p_stay)
+                raw_traj = generate_trajectories_from_STB(S,B,T,V,K=walk_length,N=N_walks)
             
-            """
+            np.save(os.path.join(save_path, "S.npy"), S)
+            np.save(os.path.join(save_path, "B.npy"), B)
+            np.save(os.path.join(save_path, "T.npy"), T)
+            
             # 1. Execute Visualization using the explicitly passed parameters
-            train_and_visualize_hmm(
+            train_and_visualize_hmm_gt(
                 R=R, 
+                hmm_gt = (S,B,T),
                 trajectories=raw_traj,
                 node_map=node_map, 
                 val_ratio=val_ratio,
@@ -518,7 +496,7 @@ def single_trial_HMM_MLE__splits(
                 lr_S=lr_S,
                 lam_S=lam_S, 
                 lam_T=lam_T,
-                K=np.arange(K_range[0],K_range[1],K_step), 
+                K=np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),2)), 
                 seed=seed, 
                 save_path=str(save_path),
                 sb_eval_every=sb_eval_every,
@@ -529,37 +507,7 @@ def single_trial_HMM_MLE__splits(
                 hmm_val_tol=hmm_val_tol,
 
             )
-            """
-            
-            # 2. Execute Pipeline using the explicitly passed parameters
-            run_full_pipeline(
-                R=R, 
-                trajectories=raw_traj,
-                node_map=node_map, 
-                val_ratio=val_ratio,
-                n_folds=n_folds,  
-                n_iter_hmm=n_iter_hmm,
-                n_iter_sb=n_iter_sb, 
-                lr_T=lr_T,
-                lr_S=lr_S,
-                lam_S=lam_S, 
-                lam_T=lam_T,
-                K=K, 
-                seed=seed, 
-                save_path=str(save_path),
-                sb_eval_every=sb_eval_every,
-                sb_patience=sb_patience,
-                sb_val_tol=sb_val_tol,
-                hmm_eval_every=hmm_eval_every,
-                hmm_patience=hmm_patience,
-                hmm_val_tol=hmm_val_tol,
-                n_vertices=len(node_map), 
-                K_range=np.arange(K_range[0],K_range[1]), 
-                test_ratio=test_ratio, 
 
-
-            )
-            
     return {"seed": seed, "status": "completed"}
 
 
@@ -804,15 +752,15 @@ def run_football_HMM(
         print("-" * 40)
 
     # 1. Generate the raw count tensors (propagators) up to lag K=5
-    raw_traj, K_max  = build_raw_traj(
+    raw_traj, K_max  = build_raw_traj_per_formation(
         trajectory_df=passes_trajectories,
         node_map=node_map,
         target_team=target_team_name
     )
     
-    
-    print('K_max',K_max)
-    full_markovian_validation_pipeline(raw_traj=raw_traj,N=N,K_max=K_max, max_n=15,save_path=save_path,chosen_tau=[1])
+
+    ## DEPRECATED 
+    #full_markovian_validation_pipeline(raw_traj=raw_traj,N=N,K_max=K_max, max_n=11,save_path=save_path,chosen_tau=[1])
     print("Observed Trajectories computed")
     
     
@@ -822,8 +770,7 @@ def run_football_HMM(
         # Use json.dump() to write the dictionary to the file
         json.dump(node_map, file, indent=4)
     
-    K = np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),4))
-    #K = np.sort(np.arange(K_range[0],K_range[1],K_step))
+    K = np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),[4,2,6]))
     # 1. Execute Visualization using the explicitly passed parameters
     train_and_visualize_hmm(
         R=None, 
@@ -837,9 +784,7 @@ def run_football_HMM(
         lr_S=lr_S,
         lam_S=lam_S, 
         lam_T=lam_T,
-        #K=np.arange(K_range[0],K_range[1],K_step),
-        #K=K,
-        K=[4],
+        K=K,
         seed=seed, 
         save_path=str(save_path),
         sb_eval_every=sb_eval_every,

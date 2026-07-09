@@ -1,5 +1,5 @@
-network_name: synthetic_heterogeneous_watts_strogatz_hypergraph_config39_test_HMM_K_sweep_heterogeneous #Type of hypergraph to instantiate
-dataset_name: synthetic_heterogeneous_watts_strogatz_hypergraph_config39_test_HMM_K_sweep_heterogeneous #Name of the dataset to be used. Choose among the list:
+network_name: synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous #Type of hypergraph to instantiate
+dataset_name: synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous #Name of the dataset to be used. Choose among the list:
 # [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
 # US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
 # co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph, contact-high-school]
@@ -822,6 +822,30 @@ synthetic_heterogeneous_watts_strogatz_hypergraph_config39_test_HMM: # Modified 
 synthetic_heterogeneous_watts_strogatz_hypergraph_config39_test_HMM_K_sweep_homogeneous: # Modified from config4 to have denser graphs
   n: 15 # Number of nodes
   min_order: 4
+  max_order: 4
+  order_step: 1
+  k: 2 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.001
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous: # Modified from config4 to have denser graphs
+  n: 15 # Number of nodes
+  min_order: 4
+  max_order: 4
+  order_step: 1
+  k: 2 # Number of edges of which a node is a part. Should be a multiple of 2.
+  l: 2 # Ratio to determine the l overlap int (l_ratio = d / l)
+  p_min: 0.001
+  p_max: 0.001
+  nb_p_values: 1 # Number of splits shown in your Figure_1.png
+  seed: 42
+
+synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous: # Modified from config4 to have denser graphs
+  n: 15 # Number of nodes
+  min_order: 2
   max_order: 4
   order_step: 1
   k: 2 # Number of edges of which a node is a part. Should be a multiple of 2.
