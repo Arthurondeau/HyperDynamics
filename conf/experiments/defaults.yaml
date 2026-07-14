@@ -1,4 +1,4 @@
-experiment_type: Empirical_HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
+experiment_type: HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
 MC_convergence:
   loading_NMC_RW: False
   params:
@@ -359,7 +359,7 @@ HMM_MLE:
     walk_length: 30
     p_stay: 0
 
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/Final_Results/NMC/p_0/fixed_mc2
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/${networks.dataset_name}/Synth/Final_Results/NMC/p_0/fixed_mc2_test
 
 Empirical_HMM_MLE:
   type: football #{football,cables}
@@ -394,9 +394,9 @@ Empirical_HMM_MLE:
     beam_width: 1
     target_formation: [3421,3511]
     use_roles: True
-    max_matches: 4000
+    max_matches: 4
     target_team_name: Bayern Munich
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Bayern_Munich/formation_size_3421_3511
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Bayern_Munich/formation_size_3421_3511_test
 
 
 

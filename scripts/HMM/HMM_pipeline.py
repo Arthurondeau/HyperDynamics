@@ -4,18 +4,10 @@
 from concurrent.futures import ProcessPoolExecutor
 from src.utils.NMC_utils import true_params_from_RW, generate_trajectories_from_STB
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
-from src.utils.HMM.condition_likehood_comparison import evaluate_trajectories, evaluate_temporal_emp_trajectories, run_hmm_pipeline
-from src.utils.socio_patterns.sp_utils import  get_transition_matrix, run_methodological_autopsy, build_temporal_hypergraph_truncated, extract_cohort_trajectories_by_index
-from src.utils.messaging.m_utils import check_hyperedge_persistence_email_cohesion, check_hyperedge_persistence_email, extract_email_cohort_trajectories
-from src.utils.HMM.empirical_MLE import diagnose_hyperedge_routing_rule, run_coauthorship_hmm_test_causal
-from src.utils.biology.biology_utils import run_kegg_hmm_test
-from src.utils.cables.cables import generate_causal_trajectories_from_cables, convert_traj
-from src.utils.statsbomb.statsbomb_faster_HMM_SB import train_and_visualize_hmm, train_and_visualize_hmm_gt, run_full_pipeline,build_raw_traj_per_formation, get_team_trajectories
-from src.utils.MSM import generate_trajectories_fast, compute_clique_P
+from src.utils.statsbomb.statsbomb_faster_HMM_SB import train_and_visualize_hmm, train_and_visualize_hmm_gt,build_raw_traj_per_formation, get_team_trajectories
 from src.utils.utils import random_walk_P_from_hyperedges
 import numpy as np
 from pathlib import Path
-import pandas as pd
 from collections import Counter
 import json
 from omegaconf import OmegaConf
@@ -116,7 +108,6 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
                 lam_S=lam_S,
                 lam_T=lam_T,
                 val_ratio=val_ratio,
-                test_ratio=test_ratio,
                 n_folds=n_folds,
                 walk_type=walk_type,
                 p_stay=p_stay,
@@ -186,17 +177,13 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
 
     all_results = []
     
-    # 3. Expanded loop to handle file saving
     with ProcessPoolExecutor() as executor:
         futures = []
         for seed in seeds:
-            # Define the exact path for this specific seed
             seed_save_path = base_save_path / str(seed)
             
-            # Ensure the directory exists BEFORE writing the file or submitting the job
             seed_save_path.mkdir(parents=True, exist_ok=True)
             
-            # Bundle the parameters into a dictionary
             trial_params = {
                 "seed": seed,
                 "K_states": K_states,
@@ -232,20 +219,12 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
 
             }
 
-            # --- SAVE THE FILE ---
-            # Save as JSON (Recommended for easy parsing later)
+            
             param_file_path = seed_save_path / "experiment_parameters.json"
             with open(param_file_path, "w") as f:
                 json.dump(trial_params, f, indent=4)
             
-            # Optional: If you strictly want a raw .txt file instead of .json, use this:
-            # text_file_path = seed_save_path / "experiment_parameters.txt"
-            # with open(text_file_path, "w") as f:
-            #     for key, value in trial_params.items():
-            #         f.write(f"{key}: {value}\n")
-            # ---------------------
 
-            # Submit the job to the worker
             future = executor.submit(
                 run_football_HMM, 
                 seed=seed,
@@ -259,7 +238,6 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
                 lam_S=lam_S,
                 lam_T=lam_T,
                 val_ratio=val_ratio,
-                test_ratio=test_ratio,
                 n_folds=n_folds,
                 hmm_eval_every=hmm_eval_every,
                 hmm_patience=hmm_patience,
@@ -288,107 +266,8 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
 
 
 
-def run_Emp_HMM_MLE(
-    cfg,
-    experiment_type: str, 
-    ):
 
-
-    ### Parameters
-
-    experiment_type = cfg['experiments']['experiment_type']
-    dataset_name = cfg['networks']['network_name']
-    output_path = cfg['experiments'][experiment_type]['output_path'] #access it before sending to workers to avoid interpolation config problems
-
-    data_path = cfg.networks['input_dir']
-    beam_width = cfg['experiments'][experiment_type]['traj']['beam_width']
-    start_index = cfg['experiments'][experiment_type]['traj']['start_index']
-    min_length = cfg['experiments'][experiment_type]['traj']['min_length']
-    max_length = cfg['experiments'][experiment_type]['traj']['max_length']
-    seed = cfg['experiments'][experiment_type]['traj']['seed']
-
-
-
-
-    #structural_hmm_impossibility(path_folder=data_path, dataset_name=dataset_name)
-
-    run_coauthorship_hmm_test_causal(path_nverts="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/coauth-DBLP-full/coauth-DBLP-full-nverts.txt",
-                                     path_simplices="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/coauth-DBLP-full/coauth-DBLP-full-simplices.txt",
-                                     path_times="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/coauth-DBLP-full/coauth-DBLP-full-times.txt")
-    # 1-minute aggregation (sweet spot from structural analysis)
-    result = run_hmm_pipeline(
-        path_folder  = data_path,
-        dataset_name = dataset_name,
-        delta_t      = 0,
-        n_walkers    = 200,
-        seed         = 42,
-    )
-    #run_sociopatterns_hmm_test(path_folder=data_path, dataset_name=dataset_name, delta_t=20)
-
-    """
-    traj, start_time, max_t_encountered = extract_focal_person_trajectories(
-        data_path, dataset_name, min_length=min_length, start_index=start_index
-    )
-
-
-    temporal_data, node_map, max_edge_size = build_temporal_hypergraph_truncated(
-        data_path, dataset_name, max_t_encountered, start_time, delta_t=0
-    )
-    deltas = run_hmm_test(data_path, dataset_name, delta_t=0, min_contacts=10)
-    # TRAIN on 70% of persons
-    persons = list(traj.keys())
-    train_persons = persons[:int(0.7 * len(persons))]
-    test_persons  = persons[int(0.7 * len(persons)):]
-
-    train_trajs = {p: traj[p] for p in train_persons}
-    test_trajs  = {p: traj[p] for p in test_persons}
-
-    # Learn T from training trajectories
-    T_learned = learn_transition_table(
-        train_trajs, temporal_data, node_map,
-        k_max=20, n_iter=30
-    )
-
-    # Evaluate on held-out persons
-    evaluate_with_learned_T(
-        test_trajs, temporal_data, node_map, T_learned
-    )
-
-    # Unit test: does EDVW recover T[k,k,k] ≈ (k-2)/k ?
-    k_vals = np.arange(2, 21)
-    learned_stay = [T_learned[k, k, k] for k in k_vals]
-    true_stay    = [max(0, (k-2)/k)    for k in k_vals]
-
-    """
-
-    ## STEP I. Extract Trajectories
-    traj, start_time, max_t_encountered = extract_cohort_trajectories_by_index(path_folder=data_path, dataset_name=dataset_name, max_length=max_length, start_index=start_index, beam_width=beam_width,seed=seed)
-
-    print("Trajectories extraction completed.")
-    print(f"{len(traj)} Trajectories extracted")
-    ## STEP II. Build Temporal Hypergraph  
-    temporal_quantities, node_map, max_k = build_temporal_hypergraph_truncated(path_folder=data_path, dataset_name=dataset_name, max_t_encountered=max_t_encountered, start_time=start_time)
-
-    ### DIAGNOSTIC ### 
-
-    diagnose_hyperedge_routing_rule(trajectories=traj,temporal_data=temporal_quantities)
-
-
-    Hs = {t: data['H_t'] for t, data in temporal_quantities.items()}
-    print(f"{len(Hs)} Temporal Hypergraphs Built with {len(node_map)} nodes and hyperedges ranging from {2} to {max_k}")
-
-    ## STEP III. Estimate Transition Rules Between Hidden States
-    Te = get_transition_matrix(Hs, max_k = max_k, normed=True)
-    print('Transition Matrix Computed with shape', np.shape(Te))
-    print('Te',Te)
-
-    ## DIAGNOSTIC 
-
-    run_methodological_autopsy(Te=Te, trajectories=traj, temporal_data=temporal_quantities)
-    ## STEP IV. MLE Comparison 
-    evaluate_temporal_emp_trajectories(trajectories=traj,temporal_data=temporal_quantities,Te=Te, node_map=node_map)
-    
-    
+### SYNTHETIC PROCESSES AND HYPERGRAPH 
 
 def single_trial_HMM_MLE__splits(
     H, edge_role_mapping, seed,
@@ -401,7 +280,7 @@ def single_trial_HMM_MLE__splits(
     Worker function executed in parallel for each seed.
     Receives only explicit, primitive parameters.
     """
-    import os
+    import os # Import here to handle jobslist
     import xgi
     from pathlib import Path
     
@@ -480,195 +359,13 @@ def single_trial_HMM_MLE__splits(
 
 
 
-
-
-##### EMPIRICAL Pipeline with Temporal OD-HMM #####
-
-
-
-def single_trial_Emp_HMM_MLE__splits(split_list, edge_role_mapping, cfg, trial,output_path, walk_type, experiment_type, K, N, N_walks, lagtime, max_n, ratio_traj,  save_path):
-    """
-    Run a standard Markov Models pipeline to identify the lag times for a list of 
-    Non-Markovian processes on hypergraph configuration
-    """
-    import os
-    import xgi
-    from collections import Counter
-
-    # Setup experiment scoring parameters
-    trial_spectral_data = []
-    output_dir = Path(output_path).parent
-
-    for split_idx, split in enumerate(split_list):
-        if split_idx == 20:
-            print(f"\n=== Processing Trial {trial} | Split {split_idx} ===")
-
-            Eo, Em = split
-
-            ##### Sanity checks ##### 
-            Heo = xgi.Hypergraph()
-            Heo.add_edges_from(Eo)
-            N = len(Heo.nodes)
-            ## Check connectivity of Eo
-            components = list(xgi.connected_components(Heo))
-            if len(components) > 1:
-                raise ValueError(
-                    f"Hypergraph Eo is not connected. Number of components: {len(components)}"
-                )
-
-            ## Check for duplicate edges in Eo
-            all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
-            duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
-            if duplicates:
-                raise ValueError(
-                    f"Hypergraph Eo contains duplicate hyperedges: {duplicates}. "
-                    "This is not allowed."
-                )
-            ## Check that non edge is empty
-            if any(len(e) == 0 for e in all_edges):
-                raise ValueError("Eo_raw contains empty hyperedges. This is not allowed.")
-            if any(len(e) == 1 for e in all_edges):
-                raise ValueError("Eo_raw contains singleton hyperedges. This is not allowed.")
-            
-            ### Build the edge map and node map #### 
-            Eo = canonicalize_edge_list(Eo)    
-            edge_map, node_map = build_maps(Eo)
-            Em = canonicalize_edge_list(Em)
-
-
-            print("Generating Random Walk Matrices R and W")
-            _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
-
-            
-
-
-
-            ## GENERATE NON MARKOVIAN TRAJECTORIES 
-            raw_traj = generate_trajectories_fast(W=W, R=R, N_walks=N_walks, K=K, node_map=node_map, cfg=cfg, walk_type=walk_type)    
-            print("Observed Trajectories computed")
-
-
-
-            print(max(node_map.values()))
-
-            P_clique = compute_clique_P(R=R, W=W)
-            P_hyper = compute_NMC_operators(raw_traj=raw_traj,N=N, K_max=K)
-            evaluate_trajectories(trajectories = raw_traj, R=R, W=W, P_clique=P_clique, save_path=save_path)
-        # Return the concatenated spectral results for this trial
-    return pd.concat(trial_spectral_data, ignore_index=True)
-
-
-
-
-
-
-
-
-
-
-
-def run_Emp_Messaging_HMM_MLE(
-    cfg,
-    experiment_type: str, 
-    ):
-
-
-    ### Parameters
-
-    experiment_type = cfg['experiments']['experiment_type']
-    dataset_name = cfg['networks']['network_name']
-    output_path = cfg['experiments'][experiment_type]['output_path'] #access it before sending to workers to avoid interpolation config problems
-
-    data_path = cfg.networks['input_dir']
-    beam_width = cfg['experiments'][experiment_type]['traj']['beam_width']
-    start_index = cfg['experiments'][experiment_type]['traj']['start_index']
-    min_length = cfg['experiments'][experiment_type]['traj']['min_length']
-    max_length = cfg['experiments'][experiment_type]['traj']['max_length']
-    seed = cfg['experiments'][experiment_type]['traj']['seed']
-
-
-
-    ### TEST MESSAGING DATASET 
-
-    # 1. Load the data
-    """
-    events = load_benson_simplices(
-        '/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-nverts.txt', 
-        '/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-simplices.txt', 
-        '/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-times.txt'
-    )
-
-    real, null = test_group_memory_new_emails(
-        path_nverts    = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-nverts.txt",
-        path_simplices = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-simplices.txt",
-        path_times     = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/datasets/email-eu/email-Eu-full-times.txt",
-        time_window    = 86400,   # try 3600 (1hr), 86400 (1day), 604800 (1week)
-    )
-    """
-    check_hyperedge_persistence_email_cohesion()
-    check_hyperedge_persistence_email()
-    ## STEP I. Extract Trajectories
-
-    # 2. Extract the trajectories
-    traj, start_time, max_t_encountered = extract_email_cohort_trajectories(
-        events=events,
-        max_length=max_length,
-        start_index=start_index,  # Jump to the 1000th active timestamp in the dataset
-        beam_width=beam_width,
-    )
-    print("Trajectories extraction completed.")
-    print(f"{len(traj)} Trajectories extracted")
-    ## STEP II. Build Temporal Hypergraph  
-    temporal_quantities, node_map, max_k = build_temporal_hypergraph_truncated(path_folder=data_path, dataset_name=dataset_name, max_t_encountered=max_t_encountered, start_time=start_time)
-
-
-    Hs = {t: data['H_t'] for t, data in temporal_quantities.items()}
-    print(f"{len(Hs)} Temporal Hypergraphs Built with {len(node_map)} nodes and hyperedges ranging from {2} to {max_k}")
-
-    ## STEP III. Estimate Transition Rules Between Hidden States
-    Te = get_transition_matrix(Hs, max_k = max_k, normed=True)
-    print('Transition Matrix Computed with shape', np.shape(Te))
-    print('Te',Te)
-
-    ## DIAGNOSTIC 
-
-    #run_methodological_autopsy(Te=Te, trajectories=traj, temporal_data=temporal_quantities)
-    ## STEP IV. MLE Comparison 
-    evaluate_temporal_emp_trajectories(trajectories=traj,temporal_data=temporal_quantities,Te=Te, node_map=node_map)
-
-
-
-def HMM_KEGG(    cfg,
-    experiment_type: str, 
-    ):
-
-    run_kegg_hmm_test()
-
-
-
-
-
-
-
-
-
-
-
-def run_HOI_diagnostic(
-    cfg,
-    experiment_type: str, 
-    ):
-
-    """The goal of this function is to perform the full pipeline on detecting the higher order interactions from observed realization of a process
-    """
-
     
-
+### EMPIRICAL FOOTBALL TRAJECTORIES ### 
 
 def run_football_HMM(
     seed: int,
     K: int,
-    K_range: list,         # Or int/tuple depending on your specific implementation
+    K_range: list,        
     K_step: int,
     n_iter_hmm: int,
     n_iter_sb: int,
@@ -677,7 +374,6 @@ def run_football_HMM(
     lam_S: float,
     lam_T: float,
     val_ratio: float,
-    test_ratio: float,
     n_folds: int,
     hmm_eval_every: int,
     hmm_patience: int,
@@ -699,7 +395,7 @@ def run_football_HMM(
     save_path = Path(save_path)
     save_path.mkdir(parents=True, exist_ok=True)
 
-    passes_trajectories, node_map, rev_map = get_team_trajectories(
+    passes_trajectories, node_map, _ = get_team_trajectories(
         target_team_name=target_team_name,
         events_folder_path=events_folder_path,
         use_roles=use_roles,
@@ -708,7 +404,6 @@ def run_football_HMM(
         min_length=min_length,
         max_length=max_length
     )
-    N = len(node_map)
     print(f"Total unique players found: {len(node_map)}")
     # Extract unique formations and convert to a standard Python list
     unique_formations = passes_trajectories['formation'].unique().tolist()
@@ -720,7 +415,7 @@ def run_football_HMM(
         print("-" * 40)
 
     # 1. Generate the raw count tensors (propagators) up to lag K=5
-    raw_traj, K_max  = build_raw_traj_per_formation(
+    raw_traj, _  = build_raw_traj_per_formation(
         trajectory_df=passes_trajectories,
         node_map=node_map,
         target_team=target_team_name
@@ -764,29 +459,3 @@ def run_football_HMM(
 
     )
     
-    
-
-def run_cables_HMM(
-    cfg,
-    experiment_type: str, 
-    ):
-
-
-    all_trajectories, active_paths, node_map = generate_causal_trajectories_from_cables(
-        cfg.networks.input_dir, cfg.networks.dataset_name, cfg, max_traj=50000, min_length=10
-    )
-    print('all traj',all_trajectories)
-    n_vertices = len(node_map)
-    print(f"Total unique embassies/consulates found: {len(node_map)}")
-    for i, trajectory in enumerate(all_trajectories[:5]):
-        print(f"Trajectory {i+1}:")
-        print(trajectory)
-        print("-" * 40)
-
-    all_traj = convert_traj(all_trajectories, node_map)
-
-    print('all traj', all_traj[:5])
-    #run_synthetic_positive_control()
-    #test_episodic_memory(trajectories=trajs,n_vertices=n_vertices, n_iter_hmm=5000,n_iter_sb=2000, lr_T=1e-2,lr_S=None,lam_S=1e-3, lam_T=1e-2, K=5,save_path="/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/matches")
-    train_and_visualize_hmm(trajectories=all_traj,node_map=node_map, n_iter_hmm=6000,n_iter_sb=6000, lr_T=5e-3,lr_S=None,lam_S=0, lam_T=0, K=6,seed=72)
-    run_full_pipeline(trajectories=all_traj,n_vertices=n_vertices, test_ratio=0.20, n_iter_hmm=6000,n_iter_sb=6000,n_folds=10, lr_T=5e-3,lr_S=5e-3,lam_S=1e-1, lam_T=1e-1, K_range=np.arange(1,24),seed=72)
