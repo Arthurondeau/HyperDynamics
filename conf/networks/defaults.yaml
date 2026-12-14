@@ -1,5 +1,5 @@
-network_name: synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous #Type of hypergraph to instantiate
-dataset_name: synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous #Name of the dataset to be used. Choose among the list:
+network_name: synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous #Type of hypergraph to instantiate
+dataset_name: synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous #Name of the dataset to be used. Choose among the list:
 # [US_Cables, US_Cables_Clean, US_Cables_Clean_Country, US_Cables_Clean_City, US_Cables_Clean_City_Ind,
 # US_Cables_Clean_Ind, US_Cables_Unclassified, WORLDREP, email-eu, email-enron, email-enron-core,
 # co-authors-mag, coauth-DBLP, senate-bills, senate-committees, watts_strogatz_hypergraph, contact-high-school]
@@ -13,7 +13,7 @@ EDVW_params:
   R_type: normal # Type of EDVW weight of the vertex-weight matrix R
   W_type: size_ratio # {uniform, random_uniform, size_ratio} Type of EDVW weight of the hyperedge weight matrix W
   Synth_Generator_seed: 22
-  R_synth_type: indep # {normal, uniform, bimodal, indep}
+  R_synth_type: normal # {normal, uniform, bimodal, indep}
   R_synth_seed: 50
 
 US_Cables:

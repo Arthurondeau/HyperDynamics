@@ -12,6 +12,7 @@ results/
 # Ignore Python cache files
 __pycache__/
 *.py[cod]
+*.lprof
 
 # Ignore Jupyter Notebook checkpoints
 .ipynb_checkpoints/

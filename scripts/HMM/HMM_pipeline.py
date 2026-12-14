@@ -2,7 +2,7 @@
 # Includes strict connectivity-preserving Em sampling and Ef validity checks
 
 from concurrent.futures import ProcessPoolExecutor
-from src.utils.NMC_utils import true_params_from_RW, generate_trajectories_from_STB
+from src.utils.NMC_utils import true_params_from_RW, generate_trajectories_from_STB, generate_trajectories_fast
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from src.utils.statsbomb.statsbomb_faster_HMM_SB import train_and_visualize_hmm, train_and_visualize_hmm_gt,build_raw_traj_per_formation, get_team_trajectories
 from src.utils.utils import random_walk_P_from_hyperedges
@@ -324,11 +324,17 @@ def single_trial_HMM_MLE__splits(
             if walk_type == "NMC":
                 S, B, T = true_params_from_RW(W, R, p_stay)
                 raw_traj = generate_trajectories_from_STB(S,B,T,V,K=walk_length,N=N_walks)
+        
+            if walk_type =="mc2":
+                raw_traj = generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type, p_stay, seed)
             
+            #S,B,T = make_fake_hmm_gt(n_vertices=15)
+
             np.save(os.path.join(save_path, "S.npy"), S)
             np.save(os.path.join(save_path, "B.npy"), B)
             np.save(os.path.join(save_path, "T.npy"), T)
             
+
             # 1. Execute Visualization using the explicitly passed parameters
             train_and_visualize_hmm_gt(
                 R=R, 
@@ -414,6 +420,8 @@ def run_football_HMM(
         print(trajectory)
         print("-" * 40)
 
+
+    
     # 1. Generate the raw count tensors (propagators) up to lag K=5
     raw_traj, _  = build_raw_traj_per_formation(
         trajectory_df=passes_trajectories,
@@ -459,3 +467,34 @@ def run_football_HMM(
 
     )
     
+
+
+
+
+
+def make_fake_hmm_gt(n_vertices, K_fake=1, seed=42):
+    """
+    Builds placeholder (S, B, T) matrices to pass as hmm_gt when there is
+    no real ground truth available (e.g. empirical data). Shapes match
+    what a real fitted HMM would produce, so downstream code (BIC
+    computation, log-likelihood evaluation, param counting) runs without
+    special-casing -- but the values themselves are meaningless (uniform),
+    so any resulting "GT" row's log-likelihood/BIC should be treated as
+    a placeholder, not a real result.
+
+    S: (n_vertices, K_fake), rows sum to 1 (uniform over K_fake states)
+    B: (K_fake, n_vertices), rows sum to 1 (uniform over n_vertices)
+    T: (K_fake, K_fake), rows sum to 1
+
+    Default K_fake=1 collapses the "model" to a single trivial state,
+    which also makes n_params_gt as small as possible (1 state -> no real
+    transition structure), keeping its BIC contribution minimal/inert
+    rather than competitive-looking.
+    """
+    rng = np.random.default_rng(seed)
+
+    S = np.full((n_vertices, K_fake), 1.0 / K_fake)
+    B = np.full((K_fake, n_vertices), 1.0 / n_vertices)
+    T = np.full((K_fake, K_fake), 1.0 / K_fake)
+
+    return (S, B, T)
