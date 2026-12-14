@@ -13,7 +13,8 @@ dependencies:
       - omegaconf==2.2.3
       - networkx==3.1
       - xgi==0.9.4
-      - statsmodels==X.Y.Z    # fill in from pip freeze
-      - torch==X.Y.Z
-      - tqdm==X.Y.Z
-      - beautifulsoup4==X.Y.Z
+      - statsmodels==0.14.6
+      - torch==2.8.0
+      - tqdm==4.67.3
+      - beautifulsoup4==4.14.3
+      - -e .

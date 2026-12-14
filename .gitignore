@@ -51,4 +51,4 @@ dist/
 .idea/
 
 # Ignore Experiments Outputs
-/experiments/
+/experiments/*.egg-info/
