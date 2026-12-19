@@ -40,10 +40,10 @@ from scipy import stats
 # ---------------------------------------------------------------------
 # 1. Configuration
 # ---------------------------------------------------------------------
-TARGET_K   = 4
-FILE_PATH  = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/mc3/Bayern_Munich/formation_size_3421_3511/69/report_statistics.csv"
-BIC_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/mc3/Bayern_Munich/formation_size_3421_3511/69/BIC_statistics.csv"
-IS_SYNTHETIC = False          # True -> include Ground Truth row if present
+TARGET_K   = 15
+FILE_PATH  = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal/p_0.35/55/report_statistics.csv"
+BIC_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal/p_0.35/55/BIC_statistics.csv"
+IS_SYNTHETIC = True          # True -> include Ground Truth row if present
 K_LABEL    = "true $K$" if IS_SYNTHETIC else "expected $K$"
 ALPHA      = 0.5             # which MC1/MC2/MC3 alpha variant to report
 

@@ -4780,7 +4780,7 @@ def train_and_visualize_hmm(R,
     return hmm_res, sb_res
 
 def train_and_visualize_hmm_gt(R, hmm_gt,
-    trajectories, node_map, K,
+    trajectories, node_map,edge_map, K,
     n_iter_sb, n_iter_hmm,
     lr_T, lr_S, lam_S, lam_T,
     val_ratio,
@@ -4809,12 +4809,12 @@ def train_and_visualize_hmm_gt(R, hmm_gt,
 
     print(f"Training Joint HMM (V={n_vertices}, K={K})...")
 
-    BIC_df = compute_bic_full_dataset_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path, gt_only=False,      
-    expected_gt_K=45,)
+    BIC_df = compute_bic_full_dataset_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=False, save_path=save_path, gt_only=False,      
+    expected_gt_K=len(edge_map),)
 
 
-    #cv_report, sb_res, hmm_res, mc2_res, mc1_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
-    #best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
+    cv_report, sb_res, hmm_res, mc2_res, mc1_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=False, save_path=save_path)
+    best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
 
 
     return hmm_res, sb_res

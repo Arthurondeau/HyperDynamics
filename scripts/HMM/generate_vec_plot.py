@@ -30,8 +30,9 @@ from scipy.cluster.hierarchy import linkage, leaves_list
 
 from src.utils.plots_utils import (
     print_combined_refinement_table,
-    compute_within_K_redundancy_across_K
+    compute_within_K_redundancy,
 )
+# compute_within_K_redundancy_across_K is defined in this file (it needs the t_critical below)
 
 
 # Color palette — Okabe-Ito (colorblind-safe)
@@ -263,6 +264,86 @@ def cosine_to_ground_truth(B_stack, S_stack, T_stack, B_gt, S_gt, T_gt):
         'S': _cosine_across_folds(S_stack, S_gt),
         'T': _cosine_across_folds(T_stack, T_gt),
     }
+
+
+def ground_truth_S_from_R(R):
+    """
+    Ground-truth acceptance matrix, as defined in Methods:
+    W_{v,e} = |e| if v in e and 0 otherwise, S_{v,e} = W_{v,e} / sum_e' W_{v,e'}.
+    Only the support of R (= ground-truth B, shape (E, V)) is used. Returns (V, E).
+    """
+    inc = (np.asarray(R) > 0).astype(float)               # (E, V)
+    W = (inc * inc.sum(axis=1, keepdims=True)).T           # (V, E): |e| on the support
+    tot = W.sum(axis=1, keepdims=True)
+    return np.divide(W, tot, out=np.zeros_like(W), where=tot > 0)
+
+
+def fold_perms_from_B(seed_dir, K, R):
+    """
+    One state permutation per fold, found on B exactly as in average_B_across_folds
+    (_align_B_to_R), so that S (and T) can be put in the SAME state order as B.
+    Folds are listed in the same order as in average_B/S_across_folds.
+    """
+    pattern = os.path.join(seed_dir, "*", f"K_{K}", "hmm_res.pkl")
+    paths = sorted(glob.glob(pattern),
+                   key=lambda p: int(os.path.basename(os.path.dirname(os.path.dirname(p)))))
+    if not paths:
+        raise FileNotFoundError(f"No folds matched {pattern}")
+    perms = []
+    for p in paths:
+        B = _load_B(p)
+        b_idx, r_idx = linear_sum_assignment(-(B @ R.T))
+        perm = np.empty(R.shape[0], dtype=int)
+        perm[r_idx] = b_idx
+        perms.append(perm)
+    return perms
+
+
+def write_cosine_summary(out_path, B_stack, S_stack, T_stack, B_gt, S_gt, T_gt,
+                         K=None, seed_dir=None):
+    """
+    Writes the cosine similarities to the ground truth to a csv (one row per matrix:
+    mean, s.d. and the value of every fold) and a .tex file next to it with the
+    sentence of the main text. Same numbers as cosine_to_ground_truth.
+    """
+    n_gt = B_gt.shape[0]
+    stacks = {
+        "B": (np.asarray(B_stack)[:, :n_gt, :], B_gt, "emission, rows e"),
+        "S": (np.asarray(S_stack)[:, :, :n_gt], S_gt, "acceptance, rows v"),
+        "T": (np.asarray(T_stack)[:, :n_gt, :n_gt], T_gt, "transition, rows e"),
+    }
+    rows, vals = [], {}
+    for name, (stack, gt, what) in stacks.items():
+        per_fold = np.array([_rowwise_cosine(np.asarray(M, float), np.asarray(gt, float)).mean()
+                             for M in stack])
+        m, s = float(per_fold.mean()), float(per_fold.std(ddof=1))
+        vals[name] = (m, s)
+        row = {"matrix": name, "description": what, "K": K, "n_folds": len(per_fold),
+               "mean": round(m, 4), "sd": round(s, 4)}
+        row.update({f"fold_{i}": round(float(v), 4) for i, v in enumerate(per_fold)})
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    out_path = Path(out_path)
+    with open(out_path, "w") as f:
+        f.write("# Cosine similarity between recovered and ground-truth matrices: mean over rows\n")
+        f.write("# within each fold, then mean and s.d. (ddof=1) across folds. Ground-truth S from Methods\n")
+        f.write("# (W_{v,e}=|e| on the support, row-normalised). States aligned to the ground truth on B,\n")
+        f.write("# with the same permutation applied to S and T.\n")
+        if seed_dir is not None:
+            f.write(f"# seed dir: {seed_dir}\n")
+        df.to_csv(f, index=False)
+    n = len(per_fold)
+    sentence = (
+        "the recovered transition matrix $\\hat{T}_{e,e'}$ closely matches the ground truth, "
+        f"with a cosine similarity of ${vals['T'][0]:.3f} \\pm {vals['T'][1]:.3f}$ "
+        f"(mean $\\pm$ s.d.\\ across the $k={n}$ folds; "
+        f"${vals['B'][0]:.3f} \\pm {vals['B'][1]:.3f}$ for $\\hat{{B}}$ and "
+        f"${vals['S'][0]:.3f} \\pm {vals['S'][1]:.3f}$ for $\\hat{{S}}$)."
+    )
+    out_path.with_suffix(".tex").write_text(sentence + "\n")
+    print(df[["matrix", "mean", "sd", "n_folds"]].to_string(index=False))
+    print(f"saved → {out_path} and {out_path.with_suffix('.tex')}")
+    return df
 
 
 def average_B_across_folds(seed_dir, K, R, return_stack=False):
@@ -1170,7 +1251,8 @@ def plot_bic_report_empirical_k_folds(df, true_K, title, out_path=None, n_folds=
     return (ax_top, ax_bot) if include_markov_baselines else ax_bot
 def _build_legend_handles_empirical(include_gt=True, include_true_k=True,
                           include_markov_baselines=True,
-                          include_membership_legend=True):
+                          include_membership_legend=True,
+                          k_line_label='Ceiling K'):
     C_MC1, C_MC2 = "#2ca02c", "#ff7f0e"
     C_PRIMARY = "#D55E00"  # vermillion, was 'red'
     C_MEMBER   = "#009E73"  # bluish-green (Okabe-Ito), was '#2ca02c' pure green
@@ -1188,7 +1270,7 @@ def _build_legend_handles_empirical(include_gt=True, include_true_k=True,
                               markersize=1, linestyle='--', label='Ground Truth'))
     if include_true_k:
         handles.append(Line2D([0], [0], color='red', lw=2.5, linestyle='--',
-                              alpha=0.7, label='Ceiling K'))
+                              alpha=0.7, label=k_line_label))
 
     if include_markov_baselines:
         handles += [
@@ -1300,7 +1382,8 @@ PANEL_RC = {
 
 def plot_full_panel(df, bic_df, true_K, B_mean, R, out_path,
                     title_b=r"",
-                    include_markov_baselines=True, include_gt=True):
+                    include_markov_baselines=True, include_gt=True,
+                    k_ticks=None, bic_zoom_k_min=None):
     mm = 1 / 25.4
     with plt.rc_context(PANEL_RC):
         fig = plt.figure(figsize=(210 * mm, 210 * mm), layout="constrained")
@@ -1317,12 +1400,13 @@ def plot_full_panel(df, bic_df, true_K, B_mean, R, out_path,
         ax_ll1 = plot_report(df, true_K, title="", ax1=ax_ll1,
                              include_markov_baselines=include_markov_baselines)
         ax_bic = plot_bic_report(bic_df, true_K, title="", ax=ax_bic,
-                                 include_markov_baselines=include_markov_baselines)
+                                 include_markov_baselines=include_markov_baselines,
+                                 zoom_k_min=bic_zoom_k_min)
         ax_b = plot_avg_B_with_ground_truth(B_mean, R, ax=ax_b, title=title_b)
         ax_b.set_box_aspect(None)
         ax_b.set_aspect('auto')
 
-        K_TICKS = [1, 5, 9, 13, 17, 21, 25]
+        K_TICKS = [1, 5, 9, 13, 17, 21, 25] if k_ticks is None else list(k_ticks)
         #K_TICKS = [1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49]
         for ax in (ax_ll1, ax_bic):
             ax.set_xticks(K_TICKS)
@@ -1580,7 +1664,9 @@ def plot_bic_report(df, true_K, title, ax=None, alpha=0.5,
     if zoom:
         zk_min = zoom_k_min if zoom_k_min is not None else max(K.min(), true_K - 2)
         if zk_min < K.max():
-            _add_flat_zoom_inset(ax, K, zoom_series, 15, K.max(),
+            # zoom_k_min=None keeps the previous behaviour (inset starts at K=15)
+            zoom_start = 15 if zoom_k_min is None else zoom_k_min
+            _add_flat_zoom_inset(ax, K, zoom_series, zoom_start, K.max(),
                                 anchor=(0.95, 0.65, 0.42, 0.32),sci_notation=True, sci_exponent=3, sci_decimals=0)
 
     _style_axes(ax)
@@ -2202,8 +2288,9 @@ def plot_robust_data_driven_clusters_S(S_mean, S_std, node_map, k_folds, ax=None
     but for S -- now plotted HORIZONTALLY (states on rows/y-axis, vertices
     on columns/x-axis), matching the B heatmap's orientation.
 
-    FAIL is defined ONLY by the chance test (1/K); VERMILLION requires
-    chance significance AND dominance over the runner-up, drawn as merged
+    FAIL is defined ONLY by the chance test (1/K): a vertex is Fail iff NO state
+    clears it (no green box in its column). VERMILLION requires the overall top
+    state to clear chance AND dominate the runner-up, drawn as merged
     adjacent blocks along consecutive vertex columns within the same
     state row.
 
@@ -2233,14 +2320,12 @@ def plot_robust_data_driven_clusters_S(S_mean, S_std, node_map, k_folds, ax=None
     raw_assigned_states = np.argmax(S_mean, axis=1)
     max_probs = np.max(S_mean, axis=1)
 
-    # assigned_states: Fail ONLY if top state fails the chance test
-    assigned_states = np.zeros(n_V, dtype=int)
-    for v in range(n_V):
-        e1 = raw_assigned_states[v]
-        if t_matrix[v, e1] >= t_critical:
-            assigned_states[v] = e1
-        else:
-            assigned_states[v] = n_E  # Fail: not significant vs. chance
+    # assigned_states: Fail ONLY if NO state clears the chance test (= no green box in the column).
+    # A vertex is placed under its most probable state among those that clear chance; this is its overall
+    # top state whenever that one clears chance (the usual case).
+    sig = t_matrix >= t_critical                                   # (n_V, n_E): exactly the cells that get a green box
+    assigned_states = np.where(sig.any(axis=1),
+                               np.argmax(np.where(sig, S_mean, -np.inf), axis=1), n_E)
 
     # 2. Dominance test (separate, does NOT affect Fail bucket)
     order = np.argsort(-S_mean, axis=1)
@@ -2276,10 +2361,11 @@ def plot_robust_data_driven_clusters_S(S_mean, S_std, node_map, k_folds, ax=None
             dominance_stat[v] = diff / se_diff
         dominance_note = "unpaired Welch approximation (S_stack not provided)"
 
-    # is_dominant: only meaningful for non-Fail vertices
+    # is_dominant: only meaningful for non-Fail vertices; the overall top state must be the assigned one
     is_dominant = np.zeros(n_V, dtype=bool)
     for v in range(n_V):
-        if assigned_states[v] != n_E and dominance_stat[v] >= t_critical:
+        if (assigned_states[v] != n_E and assigned_states[v] == top1_state[v]
+                and dominance_stat[v] >= t_critical):
             is_dominant[v] = True
 
     # 3. Sort and structure -- vertices are now COLUMNS (x-axis), sorted
@@ -2415,9 +2501,10 @@ def plot_robust_data_driven_clusters(B_mean, B_std, node_map, k_folds, ax=None,
     BLUE boxes (was GREEN): is B_{e,v} significantly above chance (1/V)?
     Any state.
 
-    FAIL (black dashed) bucket: a vertex is Fail ONLY if its top state does
-    NOT clear the chance-baseline test -- i.e. we cannot even say it's
-    non-randomly tied to any state. This determines column grouping/order.
+    FAIL (black dashed) bucket: a vertex is Fail ONLY if NO state clears the
+    chance-baseline test, i.e. it has no blue/green box at all. Otherwise it is
+    grouped under its most probable state among those that clear chance (its
+    overall top state in the usual case). This determines column grouping/order.
 
     Colors updated to a colorblind-safe, non-red/green pair (Okabe-Ito):
     vermillion #D55E00 (dominant) and blue #0072B2 (chance-significant
@@ -2444,14 +2531,12 @@ def plot_robust_data_driven_clusters(B_mean, B_std, node_map, k_folds, ax=None,
     raw_assigned_states = np.argmax(B_mean, axis=0)
     max_probs = np.max(B_mean, axis=0)
 
-    # assigned_states: Fail ONLY if top state fails the chance test.
-    assigned_states = np.zeros(n_V, dtype=int)
-    for v in range(n_V):
-        e1 = raw_assigned_states[v]
-        if t_matrix[e1, v] >= t_critical:
-            assigned_states[v] = e1
-        else:
-            assigned_states[v] = n_E  # Fail: not even significant vs. chance
+    # assigned_states: Fail ONLY if NO state clears the chance test (= no green box in the column).
+    # A role is placed under its most probable state among those that clear chance; this is its overall
+    # top state whenever that one clears chance (the usual case).
+    sig = t_matrix >= t_critical                                   # (n_E, n_V): exactly the cells that get a green box
+    assigned_states = np.where(sig.any(axis=0),
+                               np.argmax(np.where(sig, B_mean, -np.inf), axis=0), n_E)
 
     # ── 2. Dominance test (separate, per-vertex, does NOT affect Fail bucket) ──
     order = np.argsort(-B_mean, axis=0)
@@ -2487,10 +2572,12 @@ def plot_robust_data_driven_clusters(B_mean, B_std, node_map, k_folds, ax=None,
             dominance_stat[v] = diff / se_diff
         dominance_note = "unpaired Welch approximation (B_stack not provided)"
 
-    # is_dominant: only meaningful (and only drawn) for non-Fail vertices
+    # is_dominant: only meaningful (and only drawn) for non-Fail vertices. The vermillion box needs the
+    # role's OVERALL top state to clear chance (so it is the assigned state) AND to beat the runner-up.
     is_dominant = np.zeros(n_V, dtype=bool)
     for v in range(n_V):
-        if assigned_states[v] != n_E and dominance_stat[v] >= t_critical:
+        if (assigned_states[v] != n_E and assigned_states[v] == top1_state[v]
+                and dominance_stat[v] >= t_critical):
             is_dominant[v] = True
 
     # ── 3. Sort and Structure Data (grouping by chance-only assigned_states) ──
@@ -3071,10 +3158,11 @@ def compute_dominant_state_assignments(B_mean, B_std, node_map, k_folds,
     not a set of chance-significant states.
 
     Returns dict: node_role -> label, where label is one of:
-      - an int state index e, if the vertex clears the chance test (1/V)
-        AND its top state significantly beats its runner-up (dominance test)
-      - "Ambiguous", if it clears chance but does NOT dominate its runner-up
-      - "Fail", if it does not even clear the chance test
+      - an int state index e, if its top state clears the chance test (1/V)
+        AND significantly beats its runner-up (dominance test)
+      - "Ambiguous", if some state clears chance but the top state does not
+        dominate its runner-up (or does not itself clear chance)
+      - "Fail", if NO state clears the chance test (no green box at all)
     """
     idx_to_role = {v: k for k, v in node_map.items()}
     n_E, n_V = B_mean.shape
@@ -3091,10 +3179,10 @@ def compute_dominant_state_assignments(B_mean, B_std, node_map, k_folds,
 
     raw_assigned_states = np.argmax(B_mean, axis=0)
 
-    clears_chance = np.zeros(n_V, dtype=bool)
-    for v in range(n_V):
-        e1 = raw_assigned_states[v]
-        clears_chance[v] = t_matrix[e1, v] >= t_critical
+    # Same rule as the heatmap: Fail only if NO state clears chance (no green box in the column).
+    sig = t_matrix >= t_critical
+    clears_chance = sig.any(axis=0)
+    strongest_sig_state = np.argmax(np.where(sig, B_mean, -np.inf), axis=0)   # the state the role is placed under
 
     # ── Dominance test (top1 vs top2), same as B-heatmap version ──
     order = np.argsort(-B_mean, axis=0)
@@ -3130,7 +3218,7 @@ def compute_dominant_state_assignments(B_mean, B_std, node_map, k_folds,
         role = idx_to_role.get(v, f"Node {v}")
         if not clears_chance[v]:
             assignments[role] = "Fail"
-        elif dominance_stat[v] >= t_critical:
+        elif strongest_sig_state[v] == top1_state[v] and dominance_stat[v] >= t_critical:
             assignments[role] = int(raw_assigned_states[v])
         else:
             assignments[role] = "Ambiguous"
@@ -3140,7 +3228,7 @@ def compute_dominant_state_assignments(B_mean, B_std, node_map, k_folds,
 ### CHECK SUBSETS 
 
 
-def _significance_mask(B_mean, B_std, k_folds, alpha=0.05):
+def _significance_mask(B_mean, B_std, k_folds, alpha=0.05, t_critical=2.26):
     """
     Same chance-baseline delta-method logit test used throughout this
     pipeline (plot_robust_data_driven_clusters step 1): a vertex is
@@ -3153,7 +3241,6 @@ def _significance_mask(B_mean, B_std, k_folds, alpha=0.05):
     """
     n_E, n_V = B_mean.shape
     epsilon = 1e-5
-    t_critical = 2.26
  
     p = np.clip(B_mean, epsilon, 1 - epsilon)
     chance_baseline = 1.0 / n_V
@@ -3166,7 +3253,8 @@ def _significance_mask(B_mean, B_std, k_folds, alpha=0.05):
     return t_matrix >= t_critical  # (n_E, n_V) boolean
  
 def compute_subset_fraction_across_K(B_list, B_std_list, K_list, k_folds,
-                                      alpha=0.05, tolerance=0, verbose=False):
+                                      alpha=0.05, tolerance=0, verbose=False,
+                                      t_critical=2.26):
     """
     Given B matrices fit at a sequence of increasing K values, computes,
     for each consecutive pair (K_list[i-1] -> K_list[i]), the fraction of
@@ -3211,7 +3299,8 @@ def compute_subset_fraction_across_K(B_list, B_std_list, K_list, k_folds,
         assert len(k_folds_list) == n, "k_folds list must match len(K_list)"
 
     # Compute each significance mask once (not once per pair)
-    masks = [_significance_mask(B_list[i], B_std_list[i], k_folds_list[i], alpha=alpha)
+    masks = [_significance_mask(B_list[i], B_std_list[i], k_folds_list[i], alpha=alpha,
+                                t_critical=t_critical)
              for i in range(n)]
 
     K_pairs, fractions, n_subset_list, n_total_list, results = [], [], [], [], []
@@ -3235,6 +3324,36 @@ def compute_subset_fraction_across_K(B_list, B_std_list, K_list, k_folds,
         'n_total_nonempty': n_total_list,
         'results': results,
     }
+def compute_within_K_redundancy_across_K(B_list, B_std_list, K_list, k_folds,
+                                         alpha=0.05, jaccard_threshold=0.8, t_critical=2.26):
+    """
+    Same as the version in src/utils/plots_utils.py, except that the support of each
+    hyperedge uses THIS file's _significance_mask with the given t_critical, i.e. exactly
+    the same test as the heatmaps and the cross-K table.
+    """
+    n = len(K_list)
+    if isinstance(k_folds, (int, np.integer)):
+        k_folds_list = [k_folds] * n
+    else:
+        k_folds_list = list(k_folds)
+
+    results = []
+    for i in range(n):
+        mask = _significance_mask(B_list[i], B_std_list[i], k_folds_list[i], alpha=alpha,
+                                  t_critical=t_critical)
+        results.append(compute_within_K_redundancy(mask, jaccard_threshold=jaccard_threshold))
+
+    return {
+        'K_list': list(K_list),
+        'avg_best_other_jaccard': [r['avg_best_other_jaccard'] for r in results],
+        'frac_states_with_duplicate': [r['frac_states_with_duplicate'] for r in results],
+        'n_duplicate_pairs': [r['n_duplicate_pairs'] for r in results],
+        'avg_support': [r['avg_support'] for r in results],
+        'n_nonempty': [r['n_nonempty'] for r in results],
+        'results': results,
+    }
+
+
 def print_subset_fraction_latex_table(result, caption="Consistency of hyperedge refinement across K.",
                                       label="tab:subset_fraction_across_K"):
     K_pairs = result['K_pairs']
@@ -3509,27 +3628,48 @@ def plot_B_coherence_across_K(B_K_small, B_K_large, K_small, K_large, ax=None,
 
 
 def plot_cluster_evolution(data_by_k, out_path, t_critical=2.26,
-                           title="", figsize=(15, 12),
-                           column_gap=1.2, outer_gap_mult=1.1, box_width=0.78,
+                           title="", figsize=(15, 13.5),
+                           column_gap=1.2, outer_gap_mult=1.1, box_width=0.66,
                            min_ribbon_alpha=0.28, max_ribbon_alpha=0.88,
-                           manual_labels=None, manual_colors=None,
+                           manual_colors=None,
                            fail_height_scale=0.3,
                            ambiguous_height_scale=0.5,
-                           n_barycenter_passes=4):
+                           n_barycenter_passes=4,
+                           merge_left_right=True, show_counts=True,
+                           min_fontsize=12.0, show_legend=False, names_note=False):
     """
-    manual_colors: optional dict {K: {state_id: "#hexcolor"}}, same shape
-    as manual_labels. Overrides the automatic lineage-based color for
-    that specific (K, state) box -- useful for states that are mostly
-    "new" (populated by former Fail/Ambiguous vertices) and shouldn't
-    inherit an arbitrary leftover base-palette color.
+    Each box is labelled with the player roles it contains, computed from the
+    same assignments that set the box heights (no manual labels):
+      - numbered state: roles whose top state clears chance AND significantly
+        beats the runner-up (vermilion box in the heatmap), listed by
+        decreasing emission probability in that state;
+      - Ambiguous: roles above chance in at least one state, without such a
+        dominant top state (green box(es) only in the heatmap);
+      - Fail: roles above chance in no state (no box in the heatmap).
+
+    merge_left_right: "Left X" + "Right X" in the same box -> "Left & Right X".
+    show_counts: add the number of roles, e.g. "(3)".
+    min_fontsize: smallest font size allowed in a box, in points AT THE FIGURE'S OWN SIZE.
+        The figure is 15 in wide and shrinks to about 6-7 in on the page, so 12 pt here
+        prints at about 5 pt (Nature's minimum). State boxes share one font size, the
+        largest that fits all of them. Fail/Ambiguous boxes are compressed
+        (fail_height_scale, ambiguous_height_scale); if their names do not fit
+        at min_fontsize, the box shows "Fail (n)" / "Ambiguous (n)" and the
+        names are listed in a note under the legend.
+    manual_colors: optional dict {K: {state_id: "#hexcolor"}}. Overrides the
+        automatic lineage-based color for that specific (K, state) box.
+    show_legend: draw the Ambiguous / Fail colour legend under the plot (default: no,
+        the caption explains the two colours).
+    names_note: list under the plot the Fail / Ambiguous names that do not fit in their
+        box (default: no; they are printed in the terminal instead).
     """
-    manual_labels = manual_labels or {}
     manual_colors = manual_colors or {}
     k_values = list(data_by_k.keys())
     n_cols = len(k_values)
 
     # 1. Compute DOMINANT assignments for every K
     assignments_by_k = {}
+    B_by_k = {}
     for K in k_values:
         entry = data_by_k[K]
         if len(entry) == 5:
@@ -3539,6 +3679,17 @@ def plot_cluster_evolution(data_by_k, out_path, t_critical=2.26,
             B_stack = None
         assignments_by_k[K] = compute_dominant_state_assignments(
             B_mean, B_std, node_map, k_folds, t_critical=t_critical, B_stack=B_stack)
+        B_by_k[K] = (np.asarray(B_mean), node_map)
+
+    def _members(K, s):
+        """Roles in box (K, s), strongest first: by B[s, v] for a state, by max_e B[e, v] for Fail/Ambiguous."""
+        B_mean, node_map = B_by_k[K]
+        roles = [r for r, lab in assignments_by_k[K].items() if lab == s]
+        if isinstance(s, (int, np.integer)):
+            key = lambda r: -B_mean[s, node_map[r]]
+        else:
+            key = lambda r: -B_mean[:, node_map[r]].max()
+        return sorted(roles, key=key)
 
     def _count_for_state(assignments_dict, s):
         return sum(1 for label in assignments_dict.values() if label == s)
@@ -3698,6 +3849,7 @@ def plot_cluster_evolution(data_by_k, out_path, t_critical=2.26,
         return 1.0
 
     node_boxes = {}
+    label_items = []
     for K in k_values:
         states = col_states[K]
         counts = [_count_for_state(assignments_by_k[K], s) for s in states]
@@ -3714,11 +3866,12 @@ def plot_cluster_evolution(data_by_k, out_path, t_critical=2.26,
                 edgecolor=C_SPINE, facecolor=color, zorder=3,
                 clip_on=False)
             ax.add_patch(rect)
-            default_label = "Fail" if s == "Fail" else ("Ambiguous" if s == "Ambiguous" else f"S{s}")
-            label = manual_labels.get(K, {}).get(s, default_label)
-            ax.text(x, y + h / 2, label, ha="center", va="center",
-                   fontsize=plt.rcParams["legend.fontsize"], fontweight="normal",
-                   zorder=4, color="black")
+            members = _members(K, s)
+            label = _roles_box_label(s, members, show_counts, merge_left_right)
+            t = ax.text(x, y + h / 2, label, ha="center", va="center",
+                        fontsize=plt.rcParams["legend.fontsize"], fontweight="normal",
+                        linespacing=1.05, zorder=4, color="black")
+            label_items.append((t, K, s, x, y, y + h, members))
             node_boxes[(K, s)] = (x, y, y + h)
             y += h + gap
 
@@ -3790,22 +3943,163 @@ def plot_cluster_evolution(data_by_k, out_path, t_critical=2.26,
     if title:
         ax.set_title(title, pad=14)
 
-    legend_handles = [
-        patches.Patch(facecolor=to_rgb(AMBIGUOUS_COLOR), edgecolor=C_SPINE,
-                     label="Ambiguous: role with group membership but no primary group"),
-        patches.Patch(facecolor=to_rgb(FAIL_COLOR), edgecolor=C_SPINE,
-                     label="Fail : no group membership"),
-    ]
-    ax.legend(handles=legend_handles, loc="upper center",
-             bbox_to_anchor=(0.5, -0.08), bbox_transform=ax.transAxes,
-             ncol=2, frameon=False,
-             fontsize=plt.rcParams["xtick.labelsize"],
-             handlelength=1.4, handletextpad=0.6, columnspacing=1.5)
+    if show_legend:
+        legend_handles = [
+            patches.Patch(facecolor=to_rgb(AMBIGUOUS_COLOR), edgecolor=C_SPINE,
+                         label="Ambiguous: role with group membership but no primary group"),
+            patches.Patch(facecolor=to_rgb(FAIL_COLOR), edgecolor=C_SPINE,
+                         label="Fail : no group membership"),
+        ]
+        ax.legend(handles=legend_handles, loc="upper center",
+                 bbox_to_anchor=(0.5, -0.08), bbox_transform=ax.transAxes,
+                 ncol=2, frameon=False,
+                 fontsize=plt.rcParams["xtick.labelsize"],
+                 handlelength=1.4, handletextpad=0.6, columnspacing=1.5)
 
     fig.tight_layout()
+    _fit_box_labels(fig, ax, label_items, box_width, min_fontsize, merge_left_right,
+                    names_note=names_note, show_counts=show_counts)
+
+    print("Cluster evolution: roles per box")
+    for t, K, s, x, y0, y1, members in label_items:
+        name = s if isinstance(s, str) else f"S{s}"
+        print(f"  K={K:<3} {name:<10} ({len(members)}): {', '.join(members)}")
+
     fig.savefig(out_path, bbox_inches="tight", dpi=300)
     plt.close(fig)
     print(f"saved -> {out_path}")
+
+
+def _merge_left_right(roles):
+    """['Left Center Back', 'Goalkeeper', 'Right Center Back'] -> ['Left & Right Center Back', 'Goalkeeper'].
+    Order is kept: the merged name takes the place of the first of the pair."""
+    present, used, out = set(roles), set(), []
+    for r in roles:
+        if r in used:
+            continue
+        merged = False
+        for a, b in (("Left ", "Right "), ("Right ", "Left ")):
+            twin = b + r[len(a):]
+            if r.startswith(a) and twin in present and twin not in used:
+                out.append("Left & Right " + r[len(a):])
+                used.update({r, twin})
+                merged = True
+                break
+        if not merged:
+            out.append(r)
+            used.add(r)
+    return out
+
+
+def _wrap_role(name, max_chars=18):
+    """'Right Defensive Midfield' -> 'Right Defensive\nMidfield' (split at the space nearest the middle)."""
+    if len(name) <= max_chars or " " not in name:
+        return name
+    spaces = [i for i, ch in enumerate(name) if ch == " "]
+    i = min(spaces, key=lambda j: abs(j - len(name) / 2))
+    return name[:i] + "\n" + name[i + 1:]
+
+
+def _label_variants(members, merge_left_right=True, show_counts=True):
+    """Ways to write one state box: wrap the 0, 1, 2, ... longest names on two lines,
+    with the count on its own line or at the end of the last line."""
+    names = _merge_left_right(members) if merge_left_right else list(members)
+    order = sorted(range(len(names)), key=lambda i: -len(names[i]))
+    count = f"({len(members)})" if show_counts else ""
+    out = []
+    for k in range(len(names) + 1):
+        wrapped = [(_wrap_role(n) if i in order[:k] else n) for i, n in enumerate(names)]
+        if k and wrapped == [(_wrap_role(n) if i in order[:k - 1] else n) for i, n in enumerate(names)]:
+            continue                                  # wrapping this name changed nothing
+        body = "\n".join(wrapped)
+        out.append(body + (f"\n{count}" if count else ""))
+        if count:
+            out.append(body + f" {count}")
+    return out
+
+
+def _roles_box_label(s, members, show_counts=True, merge_left_right=True, wrap=False):
+    names = _merge_left_right(members) if merge_left_right else list(members)
+    if wrap:
+        names = [_wrap_role(n) for n in names]
+    if isinstance(s, str):                       # Fail / Ambiguous: category name on top
+        names = [s] + names
+    count = f"({len(members)})" if show_counts else ""
+    if len(names) == 1 and not wrap:             # one line: put the count on the same line
+        return f"{names[0]} {count}".strip()
+    return "\n".join(names + ([count] if count else []))
+
+
+def _fit_box_labels(fig, ax, label_items, box_width, min_fontsize, merge_left_right, names_note=False,
+                    max_fontsize=22.0, show_counts=True):
+    """State boxes share one font size: the largest that fits all of them (>= min_fontsize).
+    Fail / Ambiguous boxes (compressed) use that size or smaller: names on several lines, else on one line,
+    else "Fail (n)" in the box and the names in a note under the legend."""
+    fig.draw_without_rendering()          # lays out the text; works with any backend (incl. matplotlib.use("pdf"))
+
+    def _fit(t, x, y0, y1):
+        (px0, py0) = ax.transData.transform((x - box_width / 2, y0))
+        (px1, py1) = ax.transData.transform((x + box_width / 2, y1))
+        ext = t.get_window_extent()
+        return t.get_fontsize() * min(1.0, 0.95 * (px1 - px0) / max(ext.width, 1e-9),
+                                      0.95 * (py1 - py0) / max(ext.height, 1e-9))
+
+    for t, *_ in label_items:                    # start large: the fit below only shrinks
+        t.set_fontsize(max_fontsize)
+    fig.draw_without_rendering()
+    states = [it for it in label_items if not isinstance(it[2], str)]
+    others = [it for it in label_items if isinstance(it[2], str)]
+    # long names limit the text by the box WIDTH while there is room in HEIGHT:
+    # for each state box, keep the version (names on one line, or long names on two) that allows larger text
+    # pass 1: the largest size each box allows with its best layout -> common size = the smallest of these
+    variants, best = {}, {}
+    for t, K, s, x, y0, y1, members in states:
+        variants[t] = [t.get_text()] + _label_variants(members, merge_left_right, show_counts)
+        fits = []
+        for cand in variants[t]:
+            t.set_text(cand)
+            fits.append(_fit(t, x, y0, y1))
+        best[t] = max(fits)
+    target = max(min_fontsize, min(best.values())) if best else max_fontsize
+    # pass 2: in each box, the plainest layout (fewest wrapped names) that still fits at that size
+    for t, K, s, x, y0, y1, members in states:
+        for cand in variants[t]:
+            t.set_text(cand)
+            if _fit(t, x, y0, y1) >= min(target, best[t]) * 0.999:
+                break
+    fs = max(min_fontsize, min(_fit(t, x, y0, y1) for t, K, s, x, y0, y1, _ in states)) if states         else plt.rcParams["legend.fontsize"]
+    for t, *_ in label_items:
+        t.set_fontsize(fs)
+    fig.draw_without_rendering()
+    print(f"cluster_evolution: box label font size {fs:.1f} pt")
+    for t, K, s, x, y0, y1, members in states:
+        if _fit(t, x, y0, y1) < 0.95 * fs:     # small slack: text extents are not exactly linear in font size
+            print(f"[warning] cluster_evolution: label of K={K}, S{s} overflows its box at {fs:.1f} pt")
+
+    moved = []
+    for t, K, s, x, y0, y1, members in others:
+        f = _fit(t, x, y0, y1)
+        if f < min_fontsize and members:
+            names = _merge_left_right(members) if merge_left_right else list(members)
+            t.set_text(f"{s}: " + ", ".join(names) + f" ({len(members)})")      # one line
+            f = _fit(t, x, y0, y1)
+            if f < min_fontsize:
+                t.set_text(f"{s} ({len(members)})")                             # names go to the note
+                f = _fit(t, x, y0, y1)
+                moved.append(f"$K={K}$, {s}: " + ", ".join(names))
+        t.set_fontsize(min(fs, f))
+
+    for line in moved:
+        print(f"[note] cluster_evolution: names not shown in the box -> {line.replace('$', '')}")
+
+    if moved and names_note:
+        leg = ax.get_legend()
+        y_top = -0.08
+        if leg is not None:
+            fig.draw_without_rendering()
+            y_top = ax.transAxes.inverted().transform((0, leg.get_window_extent().y0))[1] - 0.01
+        ax.text(0.5, y_top, "\n".join(moved), transform=ax.transAxes, ha="center", va="top",
+                fontsize=plt.rcParams["xtick.labelsize"], clip_on=False)
 
 def compare_S_B_topology_synth(B_mean, B_std, S_mean, S_std, k_folds, node_map=None, t_critical=2.26):
     """
@@ -4161,29 +4455,52 @@ def plot_full_panel_empirical(df, bic_df, true_K, B_mean, B_std, B_stack, node_m
                     t_critical=2.26,
                     include_markov_baselines=True, include_gt=True,
                     include_membership_legend=True,
-                    S_mean=None, S_std=None, S_stack=None):
+                    S_mean=None, S_std=None, S_stack=None,
+                    k_line_label='Ceiling K', legend_pos='below'):
+    """legend_pos: 'below' = legend under the last heatmap (supplementary panels);
+                   'above' = legend between the a|b row and panel c, as in the synthetic Figure 2."""
     mm = 1 / 25.4
     include_S = S_mean is not None
+    above = str(legend_pos).lower() == "above"
+
+    handles = _build_legend_handles_empirical(
+        include_gt=include_gt, include_true_k=True,
+        include_markov_baselines=include_markov_baselines,
+        include_membership_legend=include_membership_legend,
+        k_line_label=k_line_label,
+    )
+    n_h = len(handles)
+    leg_ncol = n_h if n_h <= 6 else (n_h + 1) // 2     # one line when it fits, else two
 
     with plt.rc_context(PANEL_RC):
-        # Extra row for S only if it's provided; panel letters shift accordingly.
-        if include_S:
-            fig = plt.figure(figsize=(210 * mm, 270 * mm), layout="constrained")
-            gs = fig.add_gridspec(nrows=4, ncols=2,
-                                  height_ratios=[1.05, 1.55, 1.55, 0.34])
+        # Row heights. The figure height follows the sum of the ratios, so the heatmaps keep
+        # the same size whichever way the legend is placed.
+        n_heat = 2 if include_S else 1
+        base_h = 270 if include_S else 195
+        old_ratios = [1.05] + [1.55] * n_heat + [0.34]
+        if above:
+            leg_h = 0.12 if leg_ncol >= n_h else 0.24
+            ratios = [1.05, leg_h] + [1.55] * n_heat
         else:
-            fig = plt.figure(figsize=(210 * mm, 195 * mm), layout="constrained")
-            gs = fig.add_gridspec(nrows=3, ncols=2, height_ratios=[1.05, 1.55, 0.34])
+            ratios = old_ratios
+        fig = plt.figure(figsize=(210 * mm, base_h * sum(ratios) / sum(old_ratios) * mm), layout="constrained")
+        gs = fig.add_gridspec(nrows=len(ratios), ncols=2, height_ratios=ratios)
 
         fig.get_layout_engine().set(w_pad=0.04, h_pad=0.03, wspace=0.02, hspace=0.03)
 
         ax_ll1 = fig.add_subplot(gs[0, 0])
-        ax_b   = fig.add_subplot(gs[1, :])
-        if include_S:
-            ax_s   = fig.add_subplot(gs[2, :])
-            ax_leg = fig.add_subplot(gs[3, :])
+        if above:
+            ax_leg = fig.add_subplot(gs[1, :])
+            ax_b   = fig.add_subplot(gs[2, :])
+            if include_S:
+                ax_s = fig.add_subplot(gs[3, :])
         else:
-            ax_leg = fig.add_subplot(gs[2, :])
+            ax_b   = fig.add_subplot(gs[1, :])
+            if include_S:
+                ax_s   = fig.add_subplot(gs[2, :])
+                ax_leg = fig.add_subplot(gs[3, :])
+            else:
+                ax_leg = fig.add_subplot(gs[2, :])
         ax_leg.axis('off')
 
         ax_ll1 = plot_report(df, true_K, title="", ax1=ax_ll1,
@@ -4212,14 +4529,15 @@ def plot_full_panel_empirical(df, bic_df, true_K, B_mean, B_std, B_stack, node_m
         if include_S:
             ax_s.set_title('d', loc='left', fontsize=13, fontweight='bold')
 
-        handles = _build_legend_handles_empirical(
-            include_gt=include_gt, include_true_k=True,
-            include_markov_baselines=include_markov_baselines,
-            include_membership_legend=include_membership_legend,
-        )
-        ax_leg.legend(handles=handles, loc='center', ncol=4, frameon=False,
-                    handlelength=1.6, columnspacing=0.9, handletextpad=0.4,
-                    fontsize=9.5)
+        if above:
+            ax_leg.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, -0.1),
+                          ncol=leg_ncol, frameon=False,
+                          handlelength=1.4, columnspacing=0.7, handletextpad=0.35,
+                          fontsize=9)
+        else:
+            ax_leg.legend(handles=handles, loc='center', ncol=4, frameon=False,
+                          handlelength=1.6, columnspacing=0.9, handletextpad=0.4,
+                          fontsize=9.5)
         fig.savefig(out_path, bbox_inches="tight", dpi=600)
         plt.close(fig)
         print(f"saved → {out_path}")
@@ -4347,237 +4665,1482 @@ def plot_heatmap_only(B_mean, B_std, node_map, k_folds, out_path,
         plt.close(fig)
         print(f"saved → {out_path}")
 
-if __name__ == "__main__":
-
-    OUT = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/plots/synth/homogeneous_R_normal/p_0.35/55"
-    # create directory
-    Path(OUT).mkdir(parents=True, exist_ok=True)
-
-    type = 'synthetic'
-    if type == 'synthetic':
-        homo   = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous_R_normal/Synth/Final_Results/NMC/p_0.35/BIC/55/report_statistics.csv")
-        bic_df = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous_R_normal/Synth/Final_Results/NMC/p_0.35/BIC/55/BIC_statistics.csv")
-        hetero = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous/Synth/Final_Results/NMC/p_0.5/63/report_statistics.csv")
-        hes    = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/plots/overlap_sweep/lambda_vs_Hyperedge Size.csv")
-        ov     = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/plots/overlap_sweep/lambda_vs_Overlap.csv")
-
-        true_K = 15
-
-        # ── Matrix data (needed for the panel's bottom row) ──
-        R_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous_R_normal/Synth/Final_Results/NMC/p_0.35/BIC/55/B.npy"
-        T_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous_R_normal/Synth/Final_Results/NMC/p_0.35/BIC/55/T.npy"
-        SEED_DIR = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous_R_normal/Synth/Final_Results/NMC/p_0.35/BIC/55/"
-        K        = 15
-
-        R = np.load(R_PATH).astype(float)
-        T = np.load(T_PATH).astype(float)
-
-        B_mean, B_std, n_folds_B, B_stack = average_B_across_folds(SEED_DIR, K, R, return_stack=True)
-        S_mean, S_std, n_folds_S, S_stack = average_S_across_folds(SEED_DIR, K, R, return_stack=True)
-        T_stack, T_mean, T_std, n_folds_T = average_T_across_folds(SEED_DIR, K=K, T_g=T, R_gt=R)
 
 
-        """
-        plot_T_recovery_summary_bars(
-            T_list=list(T_stack),
-            T_g=T,
-            out_path=f"{OUT}/Homo_T_avg_with_ground_truth_rows_clustered.pdf"
-        )
-        sentence, stats = generate_T_recovery_sentence(T_stack, T)
-        print('sentence',sentence)
+# =============================================================================
+#  Model-comparison tables (LaTeX)
+#
+#    single seed   Model | Test LL | BIC | Delta   for one <root>/<seed>/
+#    several seeds the same table, aggregated over the seeds you list (--seeds)
+#
+#  Same numbers and same rules as generate_tables_model_comparison.py and
+#  generate_tables_model_comparison_multi_seeds.py:
+#    * Test LL: mean +/- SD over CV folds (report_statistics.csv)
+#    * BIC: one fit on the full data (BIC_statistics.csv), a plain point estimate
+#    * Delta: paired test on test LL against the strongest baseline
+#        single seed  -> one-sided Nadeau-Bengio corrected paired t-test over folds
+#        several seeds-> one-sided Wilcoxon (or t-test) over seed-level means
+#    * dagger K: largest K whose full-data HMM BIC is <= every baseline
+#  The functions only read the two csv files and return the LaTeX string, so they
+#  can also be imported and used on their own.
+# =============================================================================
+import csv
+import re
+from io import StringIO
 
 
-        compare_S_B_topology_synth(B_mean, B_std, S_mean, S_std, k_folds=10, t_critical=2.26)
+def _tbl_load_report(path):
+    """report_statistics.csv; robust to numpy-array cells that span several lines."""
+    with open(path, "r") as f:
+        text = f.read()
+    lines = text.split("\n")
+    headers = [h.strip() for h in lines[0].split(",")]
+    rows_data, current_row = [], ""
+    for line in lines[1:]:
+        if re.match(r"^\s*\d+,", line):
+            if current_row:
+                rows_data.append(current_row)
+            current_row = line
+        else:
+            current_row += " " + line.strip()
+    if current_row:
+        rows_data.append(current_row)
+    reader = csv.reader(StringIO("\n".join(rows_data)))
+    df = pd.DataFrame(list(reader), columns=headers)
+    df["K"] = pd.to_numeric(df["K"], errors="coerce")
+    return df.dropna(subset=["K"])
 
 
-        print(f"averaged over {n_folds_B} folds → B shape {B_mean.shape}")
-        """
-    
-        # ── Combined panel (a) LL report, (b) BIC report, (c) B heatmap — clean ──
-        plot_full_panel(homo,bic_df, true_K=15, B_mean=B_mean, R=R,
-                        out_path=f"{OUT}/panel_homo_clean.pdf",
-                        include_markov_baselines=False, include_gt=True)
-
-        plot_full_panel(homo,bic_df, true_K=15, B_mean=B_mean, R=R,
-                        out_path=f"{OUT}/panel_hetero_full.pdf",
-                        include_markov_baselines=True, include_gt=True)
+def _tbl_fold_array(cell):
+    """Stringified numpy array '[-2.70 -2.71 ...]' -> 1D float array."""
+    if pd.isna(cell):
+        return None
+    s = str(cell).strip().strip("[]")
+    vals = re.split(r"[\s,]+", s.strip())
+    return np.array([float(v) for v in vals if v not in ("", "nan")])
 
 
+def _tbl_has_folds(cell):
+    try:
+        arr = _tbl_fold_array(cell)
+    except (ValueError, TypeError):
+        return False
+    return arr is not None and len(arr) > 0 and not np.isnan(arr).all()
+
+
+def _tbl_load_bic(path):
+    df = pd.read_csv(path)
+    for col in ("K", "alpha", "BIC"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def _tbl_get_bic(bic_df, model, K=None, alpha=None, missing_ok=False):
+    sub = bic_df[bic_df["model"] == model]
+    if K is not None:
+        sub = sub[sub["K"] == K]
+    if alpha is not None:
+        sub = sub[np.isclose(sub["alpha"], alpha)]
+    if sub.empty:
+        if missing_ok:
+            return None
+        raise ValueError(f"No BIC row found for model={model}, K={K}, alpha={alpha}")
+    return float(sub["BIC"].iloc[0])
+
+
+def _tbl_has_bic_model(bic_df, model):
+    sub = bic_df[bic_df["model"] == model]
+    return (not sub.empty) and bool(sub["BIC"].notna().any())
+
+
+def _tbl_alpha_col(alpha):
+    """0.5 -> 'alpha_0_5', 1.0 -> 'alpha_1_0', 0.01 -> 'alpha_0_01' (suffix of the CV_Test_LL_* columns)."""
+    return "alpha_" + str(float(alpha)).replace(".", "_")
+
+
+def _tbl_stars(p):
+    if pd.isna(p):
+        return ""
+    return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else ""
+
+
+def _tbl_nb_test(a_folds, b_folds, n_train, n_test):
+    """One-sided Nadeau-Bengio corrected paired t-test, H1: mean(a - b) > 0. -> (mean_diff, t, p)."""
+    d = a_folds - b_folds
+    k = len(d)
+    mean_d = d.mean()
+    var_d = d.var(ddof=1)
+    denom = (1.0 / k + n_test / n_train) * var_d
+    if denom <= 0 or np.isnan(denom):
+        return mean_d, np.nan, np.nan
+    t = mean_d / np.sqrt(denom)
+    return mean_d, t, stats.t.sf(t, df=k - 1)
+
+
+def _tbl_paired_test(a_vals, b_vals, method="wilcoxon"):
+    """One-sided across seeds: H1 mean(a - b) > 0."""
+    diffs = np.asarray(a_vals) - np.asarray(b_vals)
+    if np.all(diffs == 0):
+        return np.nan
+    if method == "wilcoxon":
+        try:
+            _, p = stats.wilcoxon(diffs, alternative="greater")
+        except ValueError:
+            p = np.nan
+    else:
+        t, p_two = stats.ttest_rel(a_vals, b_vals)
+        p = (p_two / 2) if t > 0 else (1 - p_two / 2)
+    return p
+
+
+def _tbl_dominant_Ks(bic_df, K_values, alpha, include_mc3):
+    """K values whose full-data HMM BIC is <= best SB, MC1, MC2 (and MC3) at `alpha`."""
+    baselines = {"SB (best K)": float(bic_df[bic_df["model"] == "SB"]["BIC"].min()),
+                 f"MC1(a={alpha})": _tbl_get_bic(bic_df, "MC1", alpha=alpha),
+                 f"MC2(a={alpha})": _tbl_get_bic(bic_df, "MC2", alpha=alpha)}
+    if include_mc3:
+        baselines[f"MC3(a={alpha})"] = _tbl_get_bic(bic_df, "MC3", alpha=alpha)
+    ok = []
+    for K in sorted(K_values):
+        h = _tbl_get_bic(bic_df, "HMM", K=K, missing_ok=True)      # K without a full-data fit cannot qualify
+        if h is not None and all(h <= b for b in baselines.values()):
+            ok.append(K)
+    return ok, baselines
+
+
+# -----------------------------------------------------------------------------
+#  Single seed
+# -----------------------------------------------------------------------------
+def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synthetic=True, k_label=None):
+    """
+    -> dict(latex, rows, best_K, strongest, n_folds, use_mc3, notes)
+    rows = one dict per table row (label, role, test-LL mean/sd, BIC, delta, p) for the csv copy.
+    """
+    notes = []
+    k_label = k_label or ("true $K$" if is_synthetic else "expected $K$")
+    df = _tbl_load_report(report_path)
+    if target_k not in df["K"].values:
+        raise ValueError(f"K={target_k} not found in {report_path}. Available K: {sorted(df['K'].unique())}")
+    row = df[df["K"] == target_k].iloc[0]
+    n_train, n_test = float(row["n_train_mean"]), float(row["n_test_mean"])
+    joint_folds = _tbl_fold_array(row["CV_Test_LL_Joint"])
+    n_folds = len(joint_folds)
+
+    a_col = _tbl_alpha_col(alpha)
+    bic_df = _tbl_load_bic(bic_path)
+    K_available = sorted(df["K"].unique())
+
+    # MC3 is used only if it is in BOTH csv files
+    mc3_ll_col = f"CV_Test_LL_MC3_{a_col}"
+    mc3_in_report = mc3_ll_col in df.columns and _tbl_has_folds(row[mc3_ll_col])
+    mc3_in_bic = _tbl_has_bic_model(bic_df, "MC3")
+    use_mc3 = mc3_in_report and mc3_in_bic
+    if use_mc3:
+        notes.append("MC3 found in both csv files -> added as an extra baseline row.")
+    elif mc3_in_report or mc3_in_bic:
+        missing = "BIC_statistics.csv" if mc3_in_report else "report_statistics.csv"
+        notes.append(f"MC3 found in only one csv (missing in {missing}) -> MC3 skipped everywhere.")
+
+    # dagger K: the LARGEST K (among those with CV results) whose full-data HMM BIC <= every baseline
+    ok_Ks, base_bics = _tbl_dominant_Ks(bic_df, K_available, alpha, use_mc3)
+    best_K = max(ok_Ks) if ok_Ks else None
+    if best_K is None:
+        notes.append("No K achieves full-dataset BIC dominance over every baseline: the dagger row and its "
+                     "footnote are left out of the table.")
+    else:
+        notes.append(f"K* (largest K with full-dataset BIC <= every baseline) = {best_K}: "
+                     f"BIC(HMM,K*)={_tbl_get_bic(bic_df, 'HMM', K=best_K):.1f} | "
+                     + " | ".join(f"BIC({k})={v:.1f}" for k, v in base_bics.items()))
+
+    baseline_specs = [("Null Model (SB)", "CV_Test_LL_Baseline", "SB"),
+                      (f"MC1 ($\\alpha={alpha}$)", f"CV_Test_LL_MC1_{a_col}", "MC1"),
+                      (f"MC2 ($\\alpha={alpha}$)", f"CV_Test_LL_MC2_{a_col}", "MC2")]
+    if use_mc3:
+        baseline_specs.append((f"MC3 ($\\alpha={alpha}$)", mc3_ll_col, "MC3"))
+
+    rows_data = []
+    for label, ll_col, bic_model in baseline_specs:
+        folds = _tbl_fold_array(row[ll_col])
+        bic_val = (float(bic_df[bic_df["model"] == "SB"]["BIC"].min()) if bic_model == "SB"
+                   else _tbl_get_bic(bic_df, bic_model, alpha=alpha))
+        rows_data.append({"label": label, "mean_ll": folds.mean(), "sd_ll": folds.std(ddof=1), "bic": bic_val,
+                          "folds": folds, "n_train": n_train, "n_test": n_test, "role": "baseline"})
+
+    rows_data.append({"label": f"HMM ($K={target_k}$)", "mean_ll": joint_folds.mean(), "sd_ll": joint_folds.std(ddof=1),
+                      "bic": _tbl_get_bic(bic_df, "HMM", K=target_k), "folds": joint_folds,
+                      "n_train": n_train, "n_test": n_test, "role": "hmm_target"})
+
+    if best_K is not None:
+        best_row = df[df["K"] == best_K].iloc[0]
+        best_folds = _tbl_fold_array(best_row["CV_Test_LL_Joint"])
+        rows_data.append({"label": f"HMM ($K={best_K}$)$^\\dagger$", "mean_ll": best_folds.mean(),
+                          "sd_ll": best_folds.std(ddof=1), "bic": _tbl_get_bic(bic_df, "HMM", K=best_K),
+                          "folds": best_folds, "n_train": float(best_row["n_train_mean"]),
+                          "n_test": float(best_row["n_test_mean"]), "role": "hmm_best"})
+
+    has_gt = (is_synthetic and "GT" in bic_df["model"].unique()
+              and "Mean_LL_GT" in df.columns and pd.notna(row.get("Mean_LL_GT")))
+    if has_gt:
+        rows_data.append({"label": "\\textit{Ground Truth}", "mean_ll": float(row["Mean_LL_GT"]),
+                          "sd_ll": float(row["Std_LL_GT"]), "bic": _tbl_get_bic(bic_df, "GT"),
+                          "folds": None, "role": "gt"})
+
+    # Delta vs the strongest baseline (highest mean test LL), NB-corrected paired test, for EVERY row
+    strongest = max([r for r in rows_data if r["role"] == "baseline"], key=lambda r: r["mean_ll"])
+    for r in rows_data:
+        if r["role"] == "gt":
+            r["delta"], r["delta_p"] = np.nan, np.nan
+        elif r["label"] == strongest["label"]:
+            r["delta"], r["delta_p"] = 0.0, np.nan
+        else:
+            md, _, p = _tbl_nb_test(r["folds"], strongest["folds"], r["n_train"], r["n_test"])
+            r["delta"], r["delta_p"] = md, p
+
+    competing = [r for r in rows_data if r["role"] != "gt"]
+    best_ll_label = max(competing, key=lambda r: r["mean_ll"])["label"]
+    best_bic_label = min(competing, key=lambda r: r["bic"])["label"]
+
+    def ll_cell(r):
+        txt = f"{r['mean_ll']:.3f} \\pm {r['sd_ll']:.3f}"
+        return f"$\\mathbf{{{txt}}}$" if r["label"] == best_ll_label else f"${txt}$"
+
+    def bic_cell(r):
+        txt = f"{r['bic']:.0f}"
+        return f"\\textbf{{\\num{{{txt}}}}}" if r["label"] == best_bic_label else f"\\num{{{txt}}}"
+
+    def delta_cell(r):
+        if r["role"] == "gt":
+            return "--"
+        if r["label"] == strongest["label"]:
+            return "ref."
+        return f"{'+' if r['delta'] >= 0 else ''}{r['delta']:.3f}{_tbl_stars(r['delta_p'])}"
+
+    rows_sorted = (sorted([r for r in rows_data if r["role"] == "baseline"], key=lambda r: r["mean_ll"])
+                   + [r for r in rows_data if r["role"] == "hmm_target"]
+                   + [r for r in rows_data if r["role"] == "hmm_best"]
+                   + [r for r in rows_data if r["role"] == "gt"])
+    body_rows, prev_role = [], None
+    for r in rows_sorted:
+        if prev_role in ("hmm_target", "hmm_best") and r["role"] == "gt":
+            body_rows.append("\\midrule")
+        label = f"\\textbf{{{r['label']}}}" if r["role"] == "hmm_target" else r["label"]
+        body_rows.append(f"{label} & {ll_cell(r)} & {bic_cell(r)} & {delta_cell(r)} \\\\")
+        prev_role = r["role"]
+    body = "\n".join(body_rows)
+
+    any_sig = any(_tbl_stars(r.get("delta_p", np.nan)) for r in rows_data)
+    foot = []
+    if best_K is not None:
+        foot.append(f"\\item[$\\dagger$] $K={best_K}$ is the largest $K$ at which the HMM's "
+                    f"BIC (computed on a single fit to the full dataset) is lower than or "
+                    f"equal to every baseline's full-dataset BIC. This is a descriptive "
+                    f"comparison of point estimates, not a significance claim.")
+    if any_sig:
+        foot.append("\\item[*/**/***] $p<0.05/0.01/0.001$ (one-sided Nadeau--Bengio "
+                    f"corrected paired $t$-test on test log-likelihood; $n={n_folds}$ folds).")
+    foot.append(f"\\item[$\\Delta$] Difference in mean test log-likelihood relative to "
+                f"{strongest['label']}, the strongest baseline (positive favors the "
+                f"row's model). This is the only valid basis for a significance claim, "
+                f"since it is computed on paired, fold-matched differences; the "
+                f"mean $\\pm$ 1 s.d. reported per row describes each model's own "
+                f"fold-to-fold variability and should not be compared for overlap. "
+                f"BIC values are point estimates from a single full-dataset fit and "
+                f"are not subject to this test.")
+    if has_gt:
+        foot.append("\\item[] Ground truth is shown as an oracle reference (upper bound on "
+                    "achievable performance) and is not subject to a significance test.")
+    footnotes = "\n".join(foot)
+
+    at_best = (f" and at its largest\nfull-dataset BIC-dominant $K={best_K}$" if best_K is not None else "")
+    latex = f"""\\begin{{table}}[htbp]
+\\centering
+\\begin{{threeparttable}}
+\\caption{{Model comparison at {k_label} ($K={target_k}$){at_best}. Test-set log-likelihood (mean $\\pm$ 1 s.d.
+across $n={n_folds}$ cross-validation folds), full-dataset BIC, and the difference in
+test log-likelihood relative to {strongest['label']}, the strongest
+baseline.}}
+\\label{{tab:model_comparison_k{target_k}}}
+\\setlength{{\\tabcolsep}}{{5pt}}
+\\begin{{tabular}}{{l c c c}}
+\\toprule
+\\textbf{{Model}} & \\textbf{{Test LL (nats)}} & \\textbf{{BIC}} & {{$\\Delta$}} \\\\
+\\midrule
+{body}
+\\bottomrule
+\\end{{tabular}}
+\\begin{{tablenotes}}\\footnotesize
+{footnotes}
+\\end{{tablenotes}}
+\\end{{threeparttable}}
+\\end{{table}}
+"""
+    rows = [{"label": r["label"], "role": r["role"], "test_ll_mean": r["mean_ll"], "test_ll_sd": r["sd_ll"],
+             "bic": r["bic"], "delta_vs_strongest": r["delta"], "p_one_sided": r["delta_p"]} for r in rows_sorted]
+    return dict(latex=latex, rows=rows, best_K=best_K, strongest=strongest["label"], n_folds=n_folds,
+                use_mc3=use_mc3, notes=notes)
+
+
+# -----------------------------------------------------------------------------
+#  Several seeds
+# -----------------------------------------------------------------------------
+def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_label="", k_label="expected $K$",
+                           sig_test="wilcoxon", bic_delta=True):
+    """
+    report_paths / bic_paths: {seed: path}. A seed is used only if BOTH files exist, are readable and the
+    report has a row for target_k. -> dict(latex, per_seed, used_seeds, notes, ...)
+    """
+    notes = []
+    report_only = sorted(set(report_paths) - set(bic_paths))
+    bic_only = sorted(set(bic_paths) - set(report_paths))
+    candidates = sorted(set(report_paths) & set(bic_paths))
+    if report_only:
+        notes.append(f"Seeds with report_statistics.csv but NO BIC_statistics.csv (excluded): {report_only}")
+    if bic_only:
+        notes.append(f"Seeds with BIC_statistics.csv but NO report_statistics.csv (excluded): {bic_only}")
+    if not candidates:
+        raise ValueError("None of the requested seeds has both report_statistics.csv and BIC_statistics.csv.")
+
+    a_col = _tbl_alpha_col(alpha)
+    mc3_col = f"CV_Test_LL_MC3_{a_col}"
+
+    # ---- pass 1: read every seed; drop the ones that cannot be used ----
+    loaded, skipped_missing = {}, []
+    for s in candidates:
+        try:
+            df = _tbl_load_report(report_paths[s])
+            bic_df = _tbl_load_bic(bic_paths[s])
+        except Exception as e:
+            notes.append(f"Could not read the csv files of seed {s} ({e}); skipping seed entirely.")
+            skipped_missing.append(s)
+            continue
+        if target_k not in df["K"].values:
+            notes.append(f"K={target_k} not found in the report of seed {s}; skipping seed entirely.")
+            skipped_missing.append(s)
+            continue
+        row = df[df["K"] == target_k].iloc[0]
+        sb_best = bic_df[bic_df["model"] == "SB"]["BIC"].min()
+        vals = [sb_best, _tbl_get_bic(bic_df, "MC1", alpha=alpha, missing_ok=True),
+                _tbl_get_bic(bic_df, "MC2", alpha=alpha, missing_ok=True),
+                _tbl_get_bic(bic_df, "HMM", K=target_k, missing_ok=True)]
+        if any(v is None or pd.isna(v) for v in vals):
+            notes.append(f"Incomplete BIC rows (SB/MC1/MC2/HMM@K={target_k}) for seed {s}; skipping seed entirely.")
+            skipped_missing.append(s)
+            continue
+        loaded[s] = dict(df=df, bic=bic_df, row=row)
+    if not loaded:
+        raise ValueError("No usable seed remained after filtering:\n   " + "\n   ".join(notes))
+
+    # MC3 only if EVERY used seed has it in both files (same rule as the single-seed table)
+    flags = {s: (mc3_col in d["df"].columns and _tbl_has_folds(d["row"][mc3_col]) and _tbl_has_bic_model(d["bic"], "MC3"))
+             for s, d in loaded.items()}
+    use_mc3 = all(flags.values())
+    if use_mc3:
+        notes.append("MC3 found for every seed -> added as an extra baseline row.")
+    elif any(flags.values()):
+        notes.append(f"MC3 present only for seeds {[s for s, f in flags.items() if f]} -> MC3 skipped everywhere.")
+
+    baseline_specs = [("Null Model (SB)", "CV_Test_LL_Baseline", "SB"),
+                      (f"MC1 ($\\alpha={alpha}$)", f"CV_Test_LL_MC1_{a_col}", "MC1"),
+                      (f"MC2 ($\\alpha={alpha}$)", f"CV_Test_LL_MC2_{a_col}", "MC2")]
+    if use_mc3:
+        baseline_specs.append((f"MC3 ($\\alpha={alpha}$)", mc3_col, "MC3"))
+
+    # ---- pass 2: per-seed records ----
+    records, skipped_no_dom = [], []
+    best_label = "HMM ($K_{\\mathrm{best}}$)"
+    for s, d in loaded.items():
+        df, bic_df, row = d["df"], d["bic"], d["row"]
+        sb_best = float(bic_df[bic_df["model"] == "SB"]["BIC"].min())
+        bic_of = {"SB": sb_best}
+        for m in ("MC1", "MC2") + (("MC3",) if use_mc3 else ()):
+            bic_of[m] = _tbl_get_bic(bic_df, m, alpha=alpha)
+        for label, ll_col, m in baseline_specs:
+            records.append({"seed": s, "model": label, "role": "baseline",
+                            "ll": _tbl_fold_array(row[ll_col]).mean(), "bic": bic_of[m]})
+        records.append({"seed": s, "model": f"HMM ($K={target_k}$)", "role": "hmm_target",
+                        "ll": _tbl_fold_array(row["CV_Test_LL_Joint"]).mean(),
+                        "bic": _tbl_get_bic(bic_df, "HMM", K=target_k)})
+
+        # per-seed dagger K: largest K with full-data HMM BIC <= every baseline
+        hmm_by_k = bic_df[bic_df["model"] == "HMM"].dropna(subset=["K", "BIC"])
+        dominant = [int(r["K"]) for _, r in hmm_by_k.iterrows() if all(r["BIC"] <= b for b in bic_of.values())]
+        if not dominant:
+            skipped_no_dom.append(s)
+            continue
+        best_K = max(dominant)
+        if best_K not in df["K"].values:
+            notes.append(f"Seed {s}: BIC-best K={best_K} has no row in report_statistics.csv (no test LL); "
+                         f"HMM(K_best) skipped for this seed.")
+            skipped_no_dom.append(s)
+            continue
+        best_row = df[df["K"] == best_K].iloc[0]
+        records.append({"seed": s, "model": best_label, "role": "hmm_best", "K": best_K,
+                        "ll": _tbl_fold_array(best_row["CV_Test_LL_Joint"]).mean(),
+                        "bic": _tbl_get_bic(bic_df, "HMM", K=best_K)})
+
+    per_seed = pd.DataFrame(records)
+    n_base = per_seed[per_seed["role"] == "baseline"]["seed"].nunique()
+    n_best = per_seed[per_seed["role"] == "hmm_best"]["seed"].nunique()
+    if n_base < 2:
+        raise ValueError(f"A multi-seed table needs at least 2 usable seeds, found {n_base}.\n   " + "\n   ".join(notes))
+    if skipped_missing:
+        notes.append(f"Skipped entirely (unreadable / missing K={target_k} / incomplete BIC rows): {skipped_missing}")
+    if skipped_no_dom:
+        notes.append(f"Skipped for HMM(K_best) only (no K dominates all baselines, or best K missing from report): {skipped_no_dom}")
+    notes.append(f"Baselines / HMM(K={target_k}) aggregated over n={n_base} seeds; HMM(K_best) over n={n_best} seeds.")
+    if n_best == 1:
+        notes.append("HMM(K_best) rests on a single seed: its s.d. is undefined and is left out of the table.")
+
+    agg = (per_seed.groupby(["model", "role"])
+           .agg(mean_ll=("ll", "mean"), sd_ll=("ll", "std"), mean_bic=("bic", "mean"), sd_bic=("bic", "std"))
+           .reset_index())
+
+    k_best_vals = per_seed.loc[per_seed["role"] == "hmm_best", "K"] if n_best else pd.Series(dtype=float)
+    if n_best == 0:
+        k_note = None
+    elif k_best_vals.nunique() == 1:
+        k_note = f"$K={int(k_best_vals.iloc[0])}$"
+    else:
+        k_note = f"$K \\in [{int(k_best_vals.min())}, {int(k_best_vals.max())}]$"
+
+    # Delta vs the strongest baseline (highest mean test LL across seeds), seed-matched paired test
+    base_means = {label: per_seed[(per_seed["role"] == "baseline") & (per_seed["model"] == label)]["ll"].mean()
+                  for label, _, _ in baseline_specs}
+    strongest_label = max(base_means, key=base_means.get)
+    strongest_by_seed = per_seed[(per_seed["role"] == "baseline") &
+                                 (per_seed["model"] == strongest_label)].set_index("seed")
+
+    def delta_vs_strongest(model_label, role):
+        if model_label == strongest_label:
+            return 0.0, np.nan
+        rb = per_seed[(per_seed["role"] == role) & (per_seed["model"] == model_label)].set_index("seed")
+        common = rb.index.intersection(strongest_by_seed.index)
+        a, b = rb.loc[common, "ll"].values, strongest_by_seed.loc[common, "ll"].values
+        return (a - b).mean(), _tbl_paired_test(a, b, method=sig_test)
+
+    delta_info = {label: delta_vs_strongest(label, "baseline") for label, _, _ in baseline_specs}
+    delta_info[f"HMM ($K={target_k}$)"] = delta_vs_strongest(f"HMM ($K={target_k}$)", "hmm_target")
+    if n_best:
+        delta_info[best_label] = delta_vs_strongest(best_label, "hmm_best")
+
+    # Delta_BIC vs the baseline with the LOWEST mean BIC (it can differ from the strongest baseline in test LL).
+    # Seed-matched: BIC(reference) - BIC(row's model) > 0 means the row's model has the lower BIC (same sign
+    # convention as the test-LL Delta: positive favours the row's model). Same paired one-sided test across seeds.
+    bic_base_means = {label: per_seed[(per_seed["role"] == "baseline") & (per_seed["model"] == label)]["bic"].mean()
+                      for label, _, _ in baseline_specs}
+    ref_bic_label = min(bic_base_means, key=bic_base_means.get)
+    ref_bic_by_seed = per_seed[(per_seed["role"] == "baseline") &
+                               (per_seed["model"] == ref_bic_label)].set_index("seed")
+
+    def bic_delta_vs_ref(model_label, role):
+        if model_label == ref_bic_label and role == "baseline":
+            return 0.0, np.nan
+        rb = per_seed[(per_seed["role"] == role) & (per_seed["model"] == model_label)].set_index("seed")
+        common = rb.index.intersection(ref_bic_by_seed.index)
+        a, b = ref_bic_by_seed.loc[common, "bic"].values, rb.loc[common, "bic"].values
+        # K_best is chosen BY requiring BIC(HMM) <= every baseline, so its BIC gap is >= 0 by construction:
+        # the difference is reported, but a significance test on it would be circular -> no test.
+        p = np.nan if role == "hmm_best" else _tbl_paired_test(a, b, method=sig_test)
+        return (a - b).mean(), p
+
+    bic_delta_info = {}
+    if bic_delta:
+        bic_delta_info = {label: bic_delta_vs_ref(label, "baseline") for label, _, _ in baseline_specs}
+        bic_delta_info[f"HMM ($K={target_k}$)"] = bic_delta_vs_ref(f"HMM ($K={target_k}$)", "hmm_target")
+        if n_best:
+            bic_delta_info[best_label] = bic_delta_vs_ref(best_label, "hmm_best")
+        notes.append(f"Delta_BIC reference (lowest mean BIC among the baselines): {ref_bic_label}.")
+
+    best_ll = agg.loc[agg["mean_ll"].idxmax()]
+    best_bic = agg.loc[agg["mean_bic"].idxmin()]
+
+    def ll_cell(r):
+        txt = f"{r['mean_ll']:.3f}" + ("" if pd.isna(r["sd_ll"]) else f" \\pm {r['sd_ll']:.3f}")
+        return f"$\\mathbf{{{txt}}}$" if (r["model"], r["role"]) == (best_ll["model"], best_ll["role"]) else f"${txt}$"
+
+    def bic_cell(r):
+        txt = f"\\num{{{r['mean_bic']:.0f}}}"
+        if bic_delta and not pd.isna(r["sd_bic"]):
+            txt += f" $\\pm$ \\num{{{r['sd_bic']:.0f}}}"
+        return f"\\textbf{{{txt}}}" if (r["model"], r["role"]) == (best_bic["model"], best_bic["role"]) else txt
+
+    def delta_cell(label):
+        if label == strongest_label:
+            return "ref."
+        d, p = delta_info[label]
+        return f"{'+' if d >= 0 else ''}{d:.3f}{_tbl_stars(p)}"
+
+    def bic_delta_cell(label):
+        if label == ref_bic_label:
+            return "ref."
+        d, p = bic_delta_info[label]
+        return f"\\num{{{d:+.0f}}}{_tbl_stars(p)}"
+
+    def row(r):
+        lab = r["model"]
+        cells = [ll_cell(r), delta_cell(lab), bic_cell(r)] if bic_delta else [ll_cell(r), bic_cell(r), delta_cell(lab)]
+        if bic_delta:
+            cells.append(bic_delta_cell(lab))
+        return cells
+
+    body_rows = [" & ".join([r["model"], *row(r)]) + " \\\\"
+                 for _, r in agg[agg["role"] == "baseline"].sort_values("mean_ll").iterrows()]
+    t = agg[agg["role"] == "hmm_target"].iloc[0]
+    body_rows.append(" & ".join([f"\\textbf{{HMM}} ($K={target_k}$)", *row(t)]) + " \\\\")
+    if n_best:
+        b = agg[agg["role"] == "hmm_best"].iloc[0]
+        body_rows.append(" & ".join([f"HMM ({k_note})$^\\dagger$", *row(b)]) + " \\\\")
+    body = "\n".join(body_rows)
+
+    foot = []
+    if n_best:
+        foot.append(f"\\item[$\\dagger$] Per seed, computed from a single full-dataset fit "
+                    f"per model (no k-fold), the largest $K$ at which the HMM's BIC is "
+                    f"simultaneously lower than or equal to every baseline's BIC "
+                    f"({n_best}/{n_base} seeds satisfied this; the "
+                    f"remaining seed(s) are excluded from this row).")
+    any_stars = any(_tbl_stars(p) for _, p in delta_info.values()) or \
+                any(_tbl_stars(p) for _, p in bic_delta_info.values())
+    if any_stars and bic_delta:
+        foot.append(f"\\item[*/**/***] $p<0.05/0.01/0.001$, paired one-sided {sig_test} "
+                    f"test across seeds ($H_1$: for $\\Delta_{{\\mathrm{{LL}}}}$ the row's model has a higher "
+                    f"test log-likelihood than {strongest_label}; for $\\Delta_{{\\mathrm{{BIC}}}}$ a lower BIC "
+                    f"than {ref_bic_label}).")
+    elif any_stars:
+        foot.append(f"\\item[*/**/***] $p<0.05/0.01/0.001$, paired one-sided {sig_test} "
+                    f"test across seed-level means ($H_1$: the row's model outperforms "
+                    f"{strongest_label}).")
+    if bic_delta:
+        foot.append(f"\\item[$\\Delta_{{\\mathrm{{LL}}}}$] Difference in mean seed-level test log-likelihood "
+                    f"relative to {strongest_label}, the strongest baseline (positive "
+                    f"favors the row's model). Test LL mean $\\pm$ 1 s.d. per row describes "
+                    f"each model's own seed-to-seed variability and is not a basis for "
+                    f"significance by itself; $\\Delta_{{\\mathrm{{LL}}}}$, computed on seed-matched paired "
+                    f"differences, is.")
+        foot.append(f"\\item[$\\Delta_{{\\mathrm{{BIC}}}}$] Seed-matched difference "
+                    f"$\\mathrm{{BIC}}_{{\\mathrm{{ref}}}}-\\mathrm{{BIC}}_{{\\mathrm{{model}}}}$, averaged over seeds, "
+                    f"relative to {ref_bic_label}, the baseline with the lowest mean BIC (positive "
+                    f"favors the row's model, i.e.\\ a lower BIC). BIC is a single full-dataset fit per "
+                    f"seed, so its seed-to-seed s.d. includes optimiser noise as well as dataset variation; "
+                    f"the paired difference removes the dataset component.")
+        if n_best:
+            foot.append(f"\\item[] $\\Delta_{{\\mathrm{{BIC}}}}$ of the $\\dagger$ row is not tested: "
+                        f"$K$ is selected by requiring a BIC at most that of every baseline, so the gap is "
+                        f"non-negative by construction.")
+    else:
+        foot.append(f"\\item[$\\Delta$] Difference in mean seed-level test log-likelihood "
+                    f"relative to {strongest_label}, the strongest baseline (positive "
+                    f"favors the row's model). Test LL mean $\\pm$ 1 s.d. per row describes "
+                    f"each model's own seed-to-seed variability and is not a basis for "
+                    f"significance by itself; $\\Delta$, computed on seed-matched paired "
+                    f"differences, is. BIC is a point estimate from a single full-dataset "
+                    f"fit per seed (mean $\\pm$ 1 s.d. across seeds shown descriptively) "
+                    f"and is not subject to this significance test.")
+    footnotes = "\n".join(foot)
+
+    at_best = (f",\nand at each seed's largest full-dataset-BIC-dominant $K$ ({k_note})" if n_best else "")
+    gap_txt = (f"the seed-matched gaps in test log-likelihood and in BIC, relative to {strongest_label}, "
+               f"the strongest baseline in test log-likelihood, and to {ref_bic_label}, the baseline with the "
+               f"lowest BIC, respectively."
+               if bic_delta else
+               f"the significance of the log-likelihood gap relative to {strongest_label},\nthe strongest baseline.")
+    col_spec = "l c c c c" if bic_delta else "l c c c"
+    head_cols = (r"\textbf{Model} & \textbf{Test LL} & {$\Delta_{\mathrm{LL}}$} & \textbf{BIC} & {$\Delta_{\mathrm{BIC}}$} \\"
+                 if bic_delta else
+                 r"\textbf{Model} & \textbf{Test LL} & \textbf{BIC} & {$\Delta$} \\")
+    for_team = f" for {team_label}" if team_label else ""
+    latex = f"""\\begin{{table}}[htbp]
+\\centering
+\\begin{{threeparttable}}
+\\caption{{Model comparison{for_team} at {k_label} ($K={target_k}$){at_best},
+aggregated across seeds with both cross-validation and full-dataset BIC
+results available ($n={n_base}$). For each model, test-set
+log-likelihood is averaged within a seed across cross-validation folds and
+BIC is computed from a single fit to that seed's full dataset; the mean
+$\\pm$ 1 s.d. across seeds of these per-seed values is reported, alongside
+{gap_txt}}}
+\\label{{tab:model_comparison_multiseed_k{target_k}}}
+\\setlength{{\\tabcolsep}}{{5pt}}
+\\begin{{tabular}}{{{col_spec}}}
+\\toprule
+{head_cols}
+\\midrule
+{body}
+\\bottomrule
+\\end{{tabular}}
+\\begin{{tablenotes}}\\footnotesize
+{footnotes}
+\\end{{tablenotes}}
+\\end{{threeparttable}}
+\\end{{table}}
+"""
+    return dict(latex=latex, per_seed=per_seed, used_seeds=sorted(per_seed["seed"].unique()),
+                n_used=n_base, n_best=n_best, strongest=strongest_label,
+                strongest_bic=ref_bic_label if bic_delta else None, notes=notes)
+
+
+def _tbl_write(path, latex, header):
+    """Write the table; the leading % lines record where it came from (LaTeX ignores them)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"% {line}\n" for line in header) + latex)
+    return path
+
+
+# =============================================================================
+#  Config-driven entry point
+#
+#  You give three things: the run folder (the one that contains the <seed>/
+#  sub-folders), the seed, and where the figures should go:
+#
+#      python generate_vec_plot.py --root <.../p_0.2> --seed 55 --out <.../plots>
+#
+#  Everything else is derived from them:
+#      <root>/<seed>/report_statistics.csv, BIC_statistics.csv   CV and BIC results
+#      <root>/<seed>/B.npy, T.npy                                synthetic ground truth
+#      <root>/<seed>/<fold>/K_<K>/hmm_res.pkl                    fitted models
+#  Synthetic vs empirical is detected from B.npy + T.npy; the true / ceiling K,
+#  the fitted K, the second K, the ticks and the number of folds are read from
+#  the files. Anything can still be forced in the yaml or with key=value.
+#
+#  The same command also writes the model-comparison table (LaTeX + csv) for the seed:
+#  model_comparison_K<K>.tex. Add  --seeds 55 56 57  (or  --seeds all)  for the table
+#  aggregated over several seeds (or set  seeds: all  in the yaml), and  --target-k 4  for an
+#  empirical run (expected K; or tables.target_k / emp.K_true in the yaml).
+# =============================================================================
+CONFIG_RELPATHS = (Path("conf") / "results_viz" / "defaults.yaml",
+                   Path("conf") / "results_visualisation" / "defaults.yaml")
+
+
+def find_default_config():
+    """Find conf/results_viz/defaults.yaml (or conf/results_visualisation/...): cwd and parents, then this file's parents."""
+    here = Path(__file__).resolve()
+    for base in [Path.cwd(), *Path.cwd().parents, *here.parents]:
+        for rel in CONFIG_RELPATHS:
+            candidate = base / rel
+            if candidate.is_file():
+                return candidate
+    wanted = " or ".join(str(r) for r in CONFIG_RELPATHS)
+    raise FileNotFoundError(f"Could not find {wanted} from {Path.cwd()} or {here}. "
+                            f"Run from the repo root or pass --config <file>.")
+
+
+def load_config(config_path=None, overrides=()):
+    """Load the YAML (OmegaConf), apply ``key=value`` overrides, resolve ${...}."""
+    from omegaconf import OmegaConf
+    path = Path(config_path).expanduser().resolve() if config_path else find_default_config().resolve()
+    cfg = OmegaConf.load(path)
+    if overrides:
+        cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
+    OmegaConf.resolve(cfg)
+    print(f"config: {path}")
+    return cfg
+
+
+def _need(path, what):
+    """Fail early, with the offending path, instead of deep inside a plot function."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"{what} not found: {path}")
+    return path
+
+
+def _first_existing(candidates, what):
+    for c in candidates:
+        if Path(c).is_file():
+            return Path(c)
+    tried = "\n   ".join(str(c) for c in candidates)
+    raise FileNotFoundError(f"{what} not found. Looked for:\n   {tried}")
+
+
+def _pick(value, default):
+    """Config value if set, else the value derived from the data."""
+    return default if value is None else value
+
+
+def _plain(node):
+    """OmegaConf node -> plain python (dict / list), or None."""
+    from omegaconf import OmegaConf
+    return None if node is None else OmegaConf.to_container(node, resolve=True)
+
+
+def _int_keys(d):
+    """{K: {state: value}} with integer keys (YAML keys may come back as str)."""
+    if not d:
+        return None
+    return {int(k): {int(s): v for s, v in inner.items()} for k, inner in d.items()}
+
+
+def _save_config_used(cfg, out_dir, resolved):
+    """config_used.yaml = the config + everything that was derived from the files."""
+    from omegaconf import OmegaConf
+    cfg.resolved = {k: (str(v) if isinstance(v, Path) else v) for k, v in resolved.items()}
+    OmegaConf.save(cfg, Path(out_dir) / "config_used.yaml", resolve=True)
+
+
+# ---- what the files on disk tell us ----------------------------------------
+def available_Ks(seed_dir):
+    """K values for which at least one <fold>/K_<K>/hmm_res.pkl exists."""
+    ks = set()
+    for p in glob.glob(os.path.join(str(seed_dir), "*", "K_*", "hmm_res.pkl")):
+        m = re.fullmatch(r"K_(\d+)", os.path.basename(os.path.dirname(p)))
+        if m:
+            ks.add(int(m.group(1)))
+    return sorted(ks)
+
+
+def n_folds_on_disk(seed_dir, K):
+    return len(glob.glob(os.path.join(str(seed_dir), "*", f"K_{K}", "hmm_res.pkl")))
+
+
+def _check_K_on_disk(seed_dir, K, what):
+    ks = available_Ks(seed_dir)
+    if K not in ks:
+        raise FileNotFoundError(
+            f"{what}: no <fold>/K_{K}/hmm_res.pkl under {seed_dir}. K values saved there: {ks}")
+
+
+def ceiling_K_from_bic(bic_df, alpha=0.5):
+    """
+    Same rule as the dagger K of the model-comparison table: the largest K whose
+    full-dataset HMM BIC is <= every baseline (best SB, MC1/MC2/MC3 at `alpha`).
+    Returns None if no K qualifies.
+    """
+    hmm = bic_df[bic_df["model"] == "HMM"]
+    baselines = [bic_df.loc[bic_df["model"] == "SB", "BIC"].min()]
+    for m in ("MC1", "MC2", "MC3"):
+        sub = bic_df[(bic_df["model"] == m) & np.isclose(bic_df["alpha"].astype(float), alpha)]
+        if len(sub):
+            baselines.append(float(sub["BIC"].iloc[0]))
+    ok = [int(k) for k, b in zip(hmm["K"], hmm["BIC"]) if b <= min(baselines)]
+    return max(ok) if ok else None
+
+
+def _root_dir(cfg):
+    if not cfg.get("run_dir"):
+        raise ValueError("Give the run folder:\n"
+                         "   python generate_vec_plot.py --root <folder containing the seed sub-folders> --seed <seed> [--out <plots folder>]")
+    return Path(str(cfg.run_dir)).expanduser().resolve()
+
+
+def _has_gt_files(seed_dir):
+    """True if the seed folder holds the ground truth (B.npy and T.npy). A second-order-Markov (mc2) run has none."""
+    return (Path(seed_dir) / "B.npy").is_file() and (Path(seed_dir) / "T.npy").is_file()
+
+
+def _detect_mode(cfg, seed_dir):
+    mode = str(cfg.mode).lower()
+    if mode == "auto":
+        mode = "synth" if (seed_dir / "B.npy").is_file() and (seed_dir / "T.npy").is_file() else "emp"
+    if mode not in ("synth", "emp"):
+        raise ValueError(f"mode must be 'auto', 'synth' or 'emp', got {cfg.mode!r} (run the two kinds one after the other)")
+    return mode
+
+
+def resolve_run(cfg):
+    """run_dir + seed (+ optional out_dir / mode) -> every path we need."""
+    run_dir = _root_dir(cfg)
+    if cfg.get("seed") is None:
+        raise ValueError("Give the seed:\n"
+                         "   python generate_vec_plot.py --root <folder containing the seed sub-folders> --seed <seed> [--out <plots folder>]")
+    seed = str(cfg.seed)
+    seed_dir = _need(run_dir / seed, "seed folder <root>/<seed>")
+    mode = _detect_mode(cfg, seed_dir)
+
+    if cfg.get("out_dir"):
+        # <out>/<last two folders of root>/<seed>: runs never overwrite each other
+        out_dir = Path(str(cfg.out_dir)).expanduser() / run_dir.parent.name / run_dir.name / seed
+    else:
+        out_dir = seed_dir / "figures"
+    return dict(run_dir=run_dir, seed=seed, seed_dir=seed_dir, mode=mode, out_dir=out_dir)
+
+
+def _fail_rule_check(B_mean, B_std, node_map, k_folds, t_critical, K):
+    """
+    Prints which roles the earlier rule (Fail if the single largest cell fails the chance test) would have put
+    in the dashed Fail block although another state clears chance. Under the current rule they sit under that
+    state, so a figure drawn before the change differs from the new one only for the roles listed here.
+    """
+    idx_to_role = {v: k for k, v in node_map.items()}
+    n_E, n_V = B_mean.shape
+    p = np.clip(B_mean, 1e-5, 1 - 1e-5)
+    base = 1.0 / n_V
+    tm = (np.log(p / (1 - p)) - np.log(base / (1 - base))) / (B_std / (p * (1 - p)) / np.sqrt(k_folds) + 1e-9)
+    sig = tm >= t_critical
+    top = np.argmax(B_mean, axis=0)
+    hit = [v for v in range(n_V) if (not sig[top[v], v]) and sig[:, v].any()]
+    if not hit:
+        print(f"[check] K={K}: Fail rule: no role affected (same figure as with the earlier rule)")
+        return
+    for v in hit:
+        s = int(np.argmax(np.where(sig[:, v], B_mean[:, v], -np.inf)))
+        print(f"[check] K={K}: Fail rule: '{idx_to_role.get(v, v)}' was Fail under the earlier rule "
+              f"(top state S{int(top[v])} not above chance) but is above chance in "
+              f"{['S%d' % e for e in np.flatnonzero(sig[:, v])]} -> now placed under S{s}")
+
+
+# -----------------------------------------------------------------------------
+def run_synthetic(cfg, run):
+    c = cfg.synth
+    seed_dir, out = run["seed_dir"], run["out_dir"]
+    out.mkdir(parents=True, exist_ok=True)
+
+    data   = pd.read_csv(_need(seed_dir / "report_statistics.csv", "report_statistics.csv"))
+    bic_df = pd.read_csv(_need(seed_dir / "BIC_statistics.csv", "BIC_statistics.csv"))
+    R = np.load(_need(seed_dir / "B.npy", "ground-truth B.npy")).astype(float)   # (E, V)
+    T = np.load(_need(seed_dir / "T.npy", "ground-truth T.npy")).astype(float)   # (E, E)
+
+    Ks = available_Ks(seed_dir)
+    true_K = int(_pick(c.K_true, T.shape[0]))                  # = number of hyperedges
+    K      = int(_pick(c.K_fit, true_K))
+    _check_K_on_disk(seed_dir, K, "synth.K_fit")
+    k_ticks = list(c.k_ticks) if c.k_ticks is not None else [int(k) for k in _thin_ticks(data["K"].values, max_ticks=7)]
+    zoom_min = int(_pick(c.bic_zoom_k_min, true_K))
+
+    # second K (coherence, ground-truth boxes) and refinement series need more than one K on disk
+    K_small = int(_pick(c.coherence.K_small, K))
+    K_large = _pick(c.coherence.K_large, next((k for k in Ks if k > K_small), None))
+    K_large = None if K_large is None else int(K_large)
+    two_Ks = K_large is not None and K_small in Ks and K_large in Ks
+    ref_Ks = c.refinement.Ks
+    ref_Ks = [int(k) for k in ref_Ks] if ref_Ks is not None else [k for k in Ks if k >= K][: int(c.refinement.max_Ks)]
+
+    on = c.plots
+    do_coh, do_boxes = bool(on.coherence) and two_Ks, bool(on.gt_boxes) and two_Ks
+    do_ref = bool(on.refinement_table) and len(ref_Ks) >= 2
+    for name, wanted, ok in (("coherence", on.coherence, two_Ks), ("gt_boxes", on.gt_boxes, two_Ks),
+                             ("refinement_table", on.refinement_table, len(ref_Ks) >= 2)):
+        if wanted and not ok:
+            print(f"[skip] {name}: needs two K values with saved models (found K = {Ks}).")
+
+    resolved = dict(mode="synth", seed_dir=seed_dir, out_dir=out, K_true=true_K, K_fit=K, K_small=K_small,
+                    K_large=K_large, refinement_Ks=ref_Ks, K_on_disk=Ks, k_ticks=k_ticks, bic_zoom_k_min=zoom_min)
+    _save_config_used(cfg, out, resolved)
+    print(f"[synth] seed dir: {seed_dir}\n        true K={true_K}, fitted K={K}, K on disk={Ks}\n        figures -> {out}")
+
+    sd = str(seed_dir)
+    t_crit = float(cfg.stats.t_critical)
+    B_mean, B_std, n_folds_B, B_stack = average_B_across_folds(sd, K, R, return_stack=True)
+    # S takes the SAME state permutation as B in every fold (before: aligned on its own)
+    perms = fold_perms_from_B(sd, K, R)
+    S_mean, S_std, n_folds_S, S_stack = average_S_across_folds(sd, K, R, return_stack=True, perms=perms)
+    T_stack, T_mean, T_std, n_folds_T = average_T_across_folds(sd, K=K, T_g=T, R_gt=R)
+    S_gt = ground_truth_S_from_R(R)                            # (V, E), as defined in Methods
+
+    fmt = dict(K_small=K_small, K_large=K_large)
+
+    # ── Combined panel (a) LL report, (b) BIC report, (c) B heatmap ──
+    if on.panel:
+        plot_full_panel(data, bic_df, true_K=true_K, B_mean=B_mean, R=R,
+                        out_path=str(out / c.files.panel),
+                        include_markov_baselines=bool(c.panel.include_markov_baselines),
+                        include_gt=bool(c.panel.include_gt),
+                        k_ticks=k_ticks, bic_zoom_k_min=zoom_min)
+
+    if on.B_and_S:
         plot_avg_B_and_S_with_ground_truth(
             B_mean, S_mean, R,
             title_b=None, title_s=None,
-            out_path=f"{OUT}/B_and_S_stacked.pdf",
+            out_path=str(out / c.files.B_and_S),
         )
 
-        res = cosine_to_ground_truth(B_stack, S_stack, T_stack, R, R.T, T)
-        for name, (m, s) in res.items():
-            print(f"{name}: {m:.3f} ± {s:.3f}")
+    if on.cosine:
+        # S is compared with the ground-truth S of Methods (before: with R.T, i.e. B transposed,
+        # which has the same support but other weights, so a perfect S could not reach 1)
+        write_cosine_summary(out / c.files.get("cosine", "cosine_to_ground_truth.csv"),
+                             B_stack, S_stack, T_stack, R, S_gt, T, K=K, seed_dir=seed_dir)
 
-        # One to many 
-        B_K15, B_std_15, n_folds_B_15, B_stack_15 = average_B_across_folds(SEED_DIR, 15, R, return_stack=True)
-       # B_K23, B_std_23, n_folds_B_23, B_stack_23 = average_B_across_folds(SEED_DIR, 23, R, return_stack=True)
-        B_K23, B_std_23, n_folds_B_23, B_stack_23, B_align_costs = aggregate_B_matrices_aligned(SEED_DIR, 17, return_stack=True)
+    # ── One to many: B at K_small vs B at K_large ──
+    if do_coh or do_boxes:
+        B_Ks, B_std_Ks, n_folds_Ks, B_stack_Ks = average_B_across_folds(sd, K_small, R, return_stack=True)
+        B_Kl, B_std_Kl, n_folds_Kl, B_stack_Kl, B_align_costs = aggregate_B_matrices_aligned(
+            sd, K_large, return_stack=True)
 
-
-        ax, sim = plot_B_coherence_across_K(
-            B_K15, B_K23, K_small=15, K_large=17,
-            out_path=f"{OUT}/B_coherence_K15_vs_K17.pdf",
-            title="Coherence of learned structure: K=15 → K=23"
+    if do_coh:
+        plot_B_coherence_across_K(
+            B_Ks, B_Kl, K_small=K_small, K_large=K_large,
+            out_path=str(out / str(c.files.coherence).format(**fmt)),
+            title=str(c.coherence.title).format(**fmt),
         )
 
-        K_values = list(range(15, 24, 2))  # 15, 17, 19, 21, 23
-
-        B_list, B_std_list, k_folds_list, K_list = load_B_matrices_across_K(
-            SEED_DIR, K_values, loader="aligned"
-        )
-
-        # cross-K: does each K refine its immediate predecessor in K_list?
-        subset_result = compute_subset_fraction_across_K(B_list, B_std_list, K_list, k_folds_list)
-
-        # within-K: is each K internally redundant / duplicating?
+    # ── Cross-K refinement and within-K redundancy, one merged LaTeX table ──
+    if do_ref:
+        jac = float(c.refinement.jaccard_threshold)
+        B_list, B_std_list, k_folds_list, K_list = load_B_matrices_across_K(sd, ref_Ks, loader="aligned")
+        subset_result = compute_subset_fraction_across_K(B_list, B_std_list, K_list, k_folds_list,
+                                                         t_critical=t_crit)
         redundancy_result = compute_within_K_redundancy_across_K(
-            B_list, B_std_list, K_list, k_folds_list, jaccard_threshold=0.8
+            B_list, B_std_list, K_list, k_folds_list, jaccard_threshold=jac, t_critical=t_crit
         )
+        tex = print_combined_refinement_table(subset_result, redundancy_result, jaccard_dup_threshold=jac)
+        ref_path = out / c.files.get("refinement_table", "refinement_table.tex")
+        Path(ref_path).write_text(tex + "\n")
+        print(f"saved → {ref_path}")
 
-        # one merged LaTeX table with both stories
-        print_combined_refinement_table(subset_result, redundancy_result, jaccard_dup_threshold=0.8)
-
-        synth_node_map = {n:n for n in range(15)}
-        plot_B_with_ground_truth_boxes(
-            B=B_K23,
+    if do_boxes:
+        synth_node_map = {n: n for n in range(R.shape[1])}
+        fig, _, _ = plot_B_with_ground_truth_boxes(
+            B=B_Kl,
             R_gt=R,
             node_map=synth_node_map,
-            out_path= OUT+ "synth_heatmap_B_17.pdf",
+            out_path=str(out / str(c.files.gt_boxes).format(**fmt)),
         )
+        plt.close(fig)
 
-        # ── Standalone versions (kept for supplementary / individual reuse) ──
-        plot_report(homo, true_K=true_K, title=r"",
-                    out_path=f"{OUT}/report_homo_clean.pdf",
-                    include_markov_baselines=False)
-        plot_bic_report(homo, true_K=true_K, title=r"",
-                        out_path=f"{OUT}/BIC_homogeneous_clean.pdf",
-                        n_folds=10, include_markov_baselines=False)
-
-        plot_report(homo, true_K=true_K, title=r"",
-                    out_path=f"{OUT}/report_homo_full.pdf",
-                    include_markov_baselines=True)
-        plot_bic_report(homo, true_K=true_K, title=r"",
-                        out_path=f"{OUT}/BIC_report_homo_full.pdf",
-                        n_folds=10, include_markov_baselines=True)
-
+    if on.B_avg:
         plot_avg_B_with_ground_truth(
             B_mean, R,
-            out_path=f"{OUT}/Homo_B_avg_with_ground_truth_rows_clustered.pdf"
+            out_path=str(out / c.files.B_avg)
         )
+    return out
 
 
+# -----------------------------------------------------------------------------
+def run_empirical(cfg, run):
+    c = cfg.emp
+    t_crit = float(cfg.stats.t_critical)
+    run_dir, seed, seed_dir, out = run["run_dir"], run["seed"], run["seed_dir"], run["out_dir"]
+    out.mkdir(parents=True, exist_ok=True)
 
-        # ── Standalone legends (kept in case individual plots above are used alone) ──
-        generate_standalone_horizontal_legend(
-            out_path=f"{OUT}/legend_clean.png",
-            include_markov_baselines=False)
-        generate_standalone_horizontal_legend(
-            out_path=f"{OUT}/legend_full.png",
-            include_markov_baselines=True)
+    match = pd.read_csv(_need(seed_dir / "report_statistics.csv", "report_statistics.csv"))
+    # BIC csv: next to the report (new layout); the old layout kept it in <root>/BIC/<seed>/
+    bic_df = pd.read_csv(_first_existing([seed_dir / "BIC_statistics.csv",
+                                          run_dir / "BIC" / seed / "BIC_statistics.csv"], "BIC_statistics.csv"))
+    node_map_json = _first_existing([seed_dir / "node_map.json", run_dir / f"{seed}node_map.json",
+                                     run_dir / f"{seed}_node_map.json", run_dir / "node_map.json"], "node_map.json")
+    with open(node_map_json, "r") as f:
+        my_node_map = json.load(f)
 
-        #plot_report(hetero, true_K=45, title=r"", out_path=f"{OUT}/report_heterogeneous.pdf")
-        #plot_lambda_vs(hes, x_col="Hyperedge Size", xlabel=r"Hyperedge Size", title=r"", out_path=f"{OUT}/lambda_vs_hyperedge_size.pdf")
-        #plot_lambda_vs(ov, x_col="Overlap", xlabel=r"Overlap", title=r"", out_path=f"{OUT}/lambda_vs_overlap.pdf")
+    Ks = available_Ks(seed_dir)
+    if c.K_true is not None:
+        true_K, how = int(c.K_true), "from the config"
+    else:
+        auto = ceiling_K_from_bic(bic_df, alpha=float(cfg.stats.bic_alpha))
+        if auto is None:
+            raise ValueError("No K has a full-dataset HMM BIC <= every baseline, so there is no ceiling K. "
+                             "Set it by hand:  emp.K_true=<K>")
+        true_K, how = auto, "auto: largest K whose full-data HMM BIC <= every baseline"
+    K = int(_pick(c.K_fit, true_K))
+    _check_K_on_disk(seed_dir, K, "emp.K_fit")
+    k_folds = int(_pick(c.k_folds, n_folds_on_disk(seed_dir, K)))
 
-        print("\nAll done.")
-        
-    else : 
-        match = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Atletico_Madrid/formation_size_442/96/report_statistics.csv")
-        bic_df = pd.read_csv("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Atletico_Madrid/formation_size_442/BIC/96/BIC_statistics.csv")
-        with open("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Atletico_Madrid/formation_size_442/96node_map.json", "r") as f:
-            my_node_map = json.load(f)
+    ce = c.cluster_evolution
+    ce_Ks = [int(k) for k in ce.Ks if int(k) in Ks]
+    if c.plots.cluster_evolution and len(ce_Ks) < len(ce.Ks):
+        print(f"[note] cluster_evolution: K={sorted(set(int(k) for k in ce.Ks) - set(ce_Ks))} have no saved models, left out (K on disk: {Ks}).")
 
+    # legend text of the red dashed line: "Ceiling K" when K was derived from the BIC file, "Expected K" when you set it
+    k_line_label = c.panel.get("k_line_label") or ("Ceiling K" if c.K_true is None else "Expected K")
 
-        # Matrix Plot Execution
-        SEED_DIR  = ("/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/Final_Results/Multiple_Seeding/Atletico_Madrid/formation_size_442/96")
-        K         = 11
-        OUT_PDF   = OUT +"Atlético_Madrid.pdf"
+    resolved = dict(mode="emp", seed_dir=seed_dir, out_dir=out, K_true=true_K, K_true_source=how, K_fit=K,
+                    k_folds=k_folds, K_on_disk=Ks, node_map_json=node_map_json, cluster_evolution_Ks=ce_Ks,
+                    k_line_label=k_line_label)
+    _save_config_used(cfg, out, resolved)
+    print(f"[emp] seed dir: {seed_dir}\n      ceiling K={true_K} ({how}), fitted K={K}, folds={k_folds}, K on disk={Ks}\n      node map: {node_map_json}\n      figures -> {out}")
 
+    sd = str(seed_dir)
+    T_mean, T_std, n_folds = aggregate_T_matrices_aligned(sd, K)
+    B_mean, B_std, n_folds, B_stack, B_align_costs = aggregate_B_matrices_aligned(sd, K, return_stack=True)
+    S_mean, S_std, n_folds, S_stack = aggregate_S_matrices_aligned(sd, K, return_stack=True)
+    print('Aligned cost for B', B_align_costs)
 
-        T_mean, T_std, n_folds = aggregate_T_matrices_aligned(SEED_DIR, K)
+    on = c.plots
+    _fail_rule_check(B_mean, B_std, my_node_map, k_folds, t_crit, K)
 
-        B_mean, B_std, n_folds, B_stack, B_align_costs = aggregate_B_matrices_aligned(SEED_DIR, K, return_stack=True)
-        S_mean, S_std, n_folds, S_stack = aggregate_S_matrices_aligned(
-            SEED_DIR, K, return_stack=True
-        )
-        print('Aligned cost for B',B_align_costs)
+    # Two versions of the same panel (same a, b, c; only the S row differs):
+    #   clean  a-c        main-text figure (e.g. Fig. 3)           -> files.panel_clean
+    #   full   a-d (+ S)  supplementary figures                    -> files.panel
+    # `.get(...)` so that an older yaml without the new keys still works.
+    panel_kw = dict(B_mean=B_mean, B_std=B_std, B_stack=B_stack, node_map=my_node_map,
+                    k_folds=k_folds, t_critical=t_crit,
+                    include_markov_baselines=bool(c.panel.include_markov_baselines),
+                    include_gt=bool(c.panel.include_gt), k_line_label=k_line_label)
 
-        """
-        plot_report_empirical(match, 5, "",
-                            out_path=f"{OUT}/report_clean.pdf",
-                            include_markov_baselines=False)
-        plot_bic_report_empirical(match,5, "",
-                                out_path=f"{OUT}/report_bic_clean.pdf",
-                                include_markov_baselines=False)
+    if on.get("panel_clean", True):
+        plot_full_panel_empirical(match, bic_df, true_K=true_K,
+                                  out_path=str(out / c.files.get("panel_clean", "panel_clean.pdf")),
+                                  legend_pos=c.panel.get("legend_pos_clean") or "above",
+                                  **panel_kw)                                  # no S -> panels a, b, c
 
-        # Full version with MC1/MC2 (supplementary)
-        plot_report_empirical(match, 5, "",
-                            out_path=f"{OUT}/report_full.pdf",
-                            include_markov_baselines=True)
-        plot_bic_report_empirical(match, 5, "",
-                                out_path=f"{OUT}/report_bic_full.pdf",
-                                include_markov_baselines=True)
-        """
-        plot_full_panel_empirical(match, bic_df, true_K=11, B_mean=B_mean,B_std=B_std,B_stack=B_stack,
-                                  S_mean=S_mean, S_std=S_std,S_stack=S_stack,
-                                  node_map=my_node_map,  # Passing the dictionary object here
-                        k_folds=10, out_path= OUT+ "panel_clean_ceiling.pdf",
-                        include_markov_baselines=False, include_gt=False)
-        print_significance_table(B_mean, B_std, my_node_map, k_folds=10, t_critical=2.26)
+    if on.panel:
+        plot_full_panel_empirical(match, bic_df, true_K=true_K,
+                                  S_mean=S_mean, S_std=S_std, S_stack=S_stack,
+                                  out_path=str(out / c.files.panel),
+                                  legend_pos=c.panel.get("legend_pos_full") or "below",
+                                  **panel_kw)                                  # with S -> panels a, b, c, d
 
+    if on.significance_table:
+        print_significance_table(B_mean, B_std, my_node_map, k_folds=k_folds, t_critical=t_crit)
 
+    if on.S_heatmap:
         plot_robust_data_driven_clusters_S(
-            S_mean, S_std, my_node_map, k_folds=10,
-            out_path=OUT + "Bayern_Munich_tactical_heatmap_S.pdf",
+            S_mean, S_std, my_node_map, k_folds=k_folds, t_critical=t_crit,
+            out_path=str(out / c.files.S_heatmap),
             S_stack=S_stack,
         )
 
-        compare_S_B_topology(B_mean, B_std, S_mean, S_std, my_node_map, k_folds=10, t_critical=2.26)
+    if on.S_B_topology:
+        compare_S_B_topology(B_mean, B_std, S_mean, S_std, my_node_map, k_folds=k_folds, t_critical=t_crit)
 
-        # ── Cluster evolution across K=3, 5, 7 ──
-        EVOLUTION_KS = [3, 5, 7]
+    # ── Cluster evolution across the K values listed in the config (those with saved models) ──
+    if on.cluster_evolution and ce_Ks:
         data_by_k = {}
-        for k_val in EVOLUTION_KS:
+        for k_val in ce_Ks:
             B_mean_k, B_std_k, n_folds_k, B_stack_k, B_align_costs_k = aggregate_B_matrices_aligned(
-                SEED_DIR, k_val, return_stack=True
+                sd, int(k_val), return_stack=True
             )
-            data_by_k[k_val] = (B_mean_k, B_std_k, my_node_map, n_folds_k, B_stack_k)  # <- 5-tuple now
+            data_by_k[int(k_val)] = (B_mean_k, B_std_k, my_node_map, n_folds_k, B_stack_k)  # 5-tuple
+            if int(k_val) != K:
+                _fail_rule_check(B_mean_k, B_std_k, my_node_map, n_folds_k, t_crit, int(k_val))
 
         plot_cluster_evolution(
             data_by_k,
-            out_path=OUT + "Bayern_Munich_cluster_evolution.pdf",
-            manual_labels=manual_labels,
-            manual_colors=manual_colors,
+            out_path=str(out / c.files.cluster_evolution),
+            t_critical=t_crit,
+            manual_colors=_int_keys(_plain(ce.manual_colors)),
         )
 
-        plot_heatmap_only(
-            B_mean=B_mean,
-            B_std=B_std,
-            B_stack=B_stack,
-            node_map=my_node_map,  # Passing the dictionary object here
-            k_folds=10,
-            out_path= OUT+ "Bayern_Munich_tactical_heatmap_B.pdf",
-        )
+    if on.T_heatmap:
         plot_robust_transition_clusters(
             T_mean=T_mean,
             T_std=T_std,
-            k_folds=10,
-            out_path= OUT+ "Bayern_Munich_tactical_heatmap_T.pdf",
+            k_folds=k_folds,
+            t_critical=t_crit,
+            out_path=str(out / c.files.T_heatmap),
         )
+    return out
 
-        generate_standalone_horizontal_legend(
-            out_path= OUT+ "legend_clean.png",
-            include_markov_baselines=False
-        )
 
-        # Full version (supplementary legend)
-        generate_standalone_horizontal_legend(
-            out_path= OUT+ "legend_full.png",
-            include_markov_baselines=True
-        )
+# -----------------------------------------------------------------------------
+#  Tables
+# -----------------------------------------------------------------------------
+TABLE_DEFAULTS = dict(enabled=True, target_k=None, alpha=None, k_label=None, team_label=None, sig_test="wilcoxon",
+                      bic_delta=True,
+                      print_latex=False, save_csv=True,
+                      files=dict(single="model_comparison_K{target_k}.tex",
+                                 multi="model_comparison_multiseed_K{target_k}.tex"))
 
+
+def table_cfg(cfg):
+    """cfg.tables, with the built-in defaults filled in (an older yaml without a `tables:` block still works)."""
+    from omegaconf import OmegaConf
+    return OmegaConf.merge(OmegaConf.create(TABLE_DEFAULTS), cfg.get("tables") or {})
+
+
+def _find_bic(run_dir, seed):
+    """BIC_statistics.csv next to the report (new layout) or in <root>/BIC/<seed>/ (old layout); None if absent."""
+    for c in (Path(run_dir) / str(seed) / "BIC_statistics.csv", Path(run_dir) / "BIC" / str(seed) / "BIC_statistics.csv"):
+        if c.is_file():
+            return c
+    return None
+
+
+def _table_target_k(t, mode, seed_dir, emp_K=None):
+    """
+    The K of the table's first HMM row:
+      tables.target_k (--target-k)  >  synthetic: the true K = rows of T.npy
+                                    >  empirical: emp.K_true when YOU set it (that is the expected K)  >  None
+    emp.K_true left empty means "ceiling K from the BIC file", which is not the expected K, so it is not used.
+    """
+    if t.target_k is not None:
+        return int(t.target_k)
+    if mode == "synth" and (Path(seed_dir) / "T.npy").is_file():
+        return int(np.load(Path(seed_dir) / "T.npy").shape[0])
+    if mode == "emp" and emp_K is not None:
+        print(f"[table] target K = {int(emp_K)} (taken from emp.K_true, the expected K you set)")
+        return int(emp_K)
+    return None
+
+
+def _need_target_k_msg():
+    return ("the table needs the expected K (the K of its first HMM row, e.g. 4 for a 4-4-2): "
+            "add  --target-k 4  (or tables.target_k=4, or emp.K_true=4)")
+
+
+def _team_label(t, run_dir):
+    if t.team_label:
+        return str(t.team_label)
+    name, parent = run_dir.name, run_dir.parent.name.replace("_", " ")
+    if name.startswith("formation_size_"):
+        return f"{parent} ({name[len('formation_size_'):].replace('_', '/')})"
+    return f"{parent}, {name.replace('_', ' ')}"
+
+
+def _write_table(t, out_dir, template, target_k, res, header, per_seed_df=None, rows=None):
+    name = str(template).format(target_k=target_k)
+    tex = _tbl_write(Path(out_dir) / name, res["latex"], header)
+    print(f"[table] {tex}")
+    if t.save_csv:
+        csv_path = tex.with_suffix(".csv") if per_seed_df is None else tex.with_name(tex.stem + "_per_seed.csv")
+        (per_seed_df if per_seed_df is not None else pd.DataFrame(rows)).to_csv(csv_path, index=False)
+        print(f"[table] {csv_path}")
+    if t.print_latex:
+        print("\n" + res["latex"])
+    return tex
+
+
+def run_table_single(cfg, run, required=False):
+    """Model | Test LL | BIC | Delta for <root>/<seed>/  ->  <figures folder>/model_comparison_K<K>.tex"""
+    t = table_cfg(cfg)
+    run_dir, seed, seed_dir, mode, out = run["run_dir"], run["seed"], run["seed_dir"], run["mode"], run["out_dir"]
+    target_k = _table_target_k(t, mode, seed_dir, emp_K=cfg.emp.get("K_true"))
+    if target_k is None:
+        if required:
+            raise ValueError(_need_target_k_msg())
+        print(f"[skip] table: {_need_target_k_msg()}")
+        return None
+    alpha = float(_pick(t.alpha, cfg.stats.bic_alpha))
+    report = _need(seed_dir / "report_statistics.csv", "report_statistics.csv")
+    bic = _find_bic(run_dir, seed)
+    if bic is None:
+        raise FileNotFoundError(f"BIC_statistics.csv not found in {seed_dir} (nor in {run_dir / 'BIC' / seed})")
+    out.mkdir(parents=True, exist_ok=True)
+
+    has_gt = mode == "synth" and _has_gt_files(seed_dir)     # no B.npy/T.npy (mc2 run): no GT row, "expected K" wording
+    if mode == "synth" and not has_gt:
+        print("[table] no ground truth (B.npy / T.npy) in the seed folder -> no Ground Truth row; "
+              "K is called the 'expected K' (change it with tables.k_label)")
+    res = build_single_seed_table(report, bic, target_k, alpha=alpha, is_synthetic=has_gt,
+                                  k_label=t.k_label)
+    for n in res["notes"]:
+        print(f"        {n}")
+    ceil = ceiling_K_from_bic(_tbl_load_bic(bic), alpha=alpha)
+    if ceil is not None and res["best_K"] is not None and ceil != res["best_K"]:
+        print(f"[note]  the BIC file's ceiling K is {ceil}, but the table's dagger K is {res['best_K']}: "
+              f"K={ceil} has no row in report_statistics.csv (no test LL), so the table uses the largest K that has one.")
+    header = [f"generated by generate_vec_plot.py: single-seed model comparison, seed {seed}",
+              f"report: {report}", f"bic:    {bic}",
+              f"target K = {target_k}, alpha = {alpha}, dagger K = {res['best_K']}, strongest baseline: {res['strongest']}"]
+    tex = _write_table(t, out, t.files.single, target_k, res, header, rows=res["rows"])
+    return tex
+
+
+def _seed_names(run_dir, requested):
+    """--seeds values -> seed folder names. 'all' = every sub-folder that holds a report_statistics.csv."""
+    names = [x for item in requested for x in str(item).split(",") if x]
+    if [n.lower() for n in names] == ["all"]:
+        names = [p.name for p in Path(run_dir).iterdir() if p.is_dir() and (p / "report_statistics.csv").is_file()]
+        names.sort(key=lambda n: (0, int(n)) if n.isdigit() else (1, n))
+        if not names:
+            raise FileNotFoundError(f"--seeds all: no <seed>/report_statistics.csv under {run_dir}")
+    return names
+
+
+def _as_seed_list(x):
+    """--seeds or the yaml key `seeds`:  None | 'all' | 55 | '55,56' | [55, 56]  ->  list of str ([] = none)."""
+    if x is None:
+        return []
+    if isinstance(x, (str, int)):
+        x = [x]
+    return [str(i) for i in x]
+
+
+def run_table_multi(cfg, run_dir, seeds, required=False):
+    """The same table aggregated over the listed seeds  ->  <out>/<root>/model_comparison_multiseed_K<K>.tex"""
+    t = table_cfg(cfg)
+    seeds = _seed_names(run_dir, seeds)
+    first = next((run_dir / s for s in seeds if (run_dir / s).is_dir()), None)
+    if first is None:
+        raise FileNotFoundError(f"none of the seed folders {seeds} exists under {run_dir}")
+    mode = _detect_mode(cfg, first)
+    target_k = _table_target_k(t, mode, first, emp_K=cfg.emp.get("K_true"))
+    if target_k is None:
+        if required:
+            raise ValueError(_need_target_k_msg())
+        print(f"[skip] multi-seed table: {_need_target_k_msg()}")
+        return None
+    alpha = float(_pick(t.alpha, cfg.stats.bic_alpha))
+    reports = {s: run_dir / s / "report_statistics.csv" for s in seeds if (run_dir / s / "report_statistics.csv").is_file()}
+    bics = {s: _find_bic(run_dir, s) for s in seeds}
+    bics = {s: p for s, p in bics.items() if p is not None}
+    never = [s for s in seeds if s not in reports and s not in bics]
+    if never:
+        print(f"[note]  requested seeds with neither file, excluded: {never}")
+
+    out = (Path(str(cfg.out_dir)).expanduser() / run_dir.parent.name / run_dir.name) if cfg.get("out_dir") else run_dir / "multi_seed"
+    out.mkdir(parents=True, exist_ok=True)
+    k_label = t.k_label or ("true $K$" if (mode == "synth" and _has_gt_files(first)) else "expected $K$")
+    res = build_multi_seed_table(reports, bics, target_k, alpha=alpha, team_label=_team_label(t, run_dir),
+                                 k_label=k_label, sig_test=str(t.sig_test), bic_delta=bool(t.bic_delta))
+    print(f"[multi-seed table] seeds requested: {seeds}\n        used: {res['used_seeds']}")
+    for n in res["notes"]:
+        print(f"        {n}")
+    header = [f"generated by generate_vec_plot.py: multi-seed model comparison",
+              f"root: {run_dir}", f"seeds used: {res['used_seeds']}",
+              f"target K = {target_k}, alpha = {alpha}, test = {t.sig_test}, strongest baseline: {res['strongest']}"
+              + (f", lowest-BIC baseline: {res['strongest_bic']}" if res.get("strongest_bic") else "")]
+    return _write_table(t, out, t.files.multi, target_k, res, header, per_seed_df=res["per_seed"])
+
+
+# =============================================================================
+#  SWEEP TABLES: one row per run folder (hyperedge size, overlap, ...)
+#
+#  yaml section `sweeps:`  -> one entry per table. An entry is ACTIVE as soon as its `runs:` is filled in
+#  (value of the swept parameter -> the run folder, i.e. the one that contains the <seed>/ sub-folders).
+#  Row = HMM advantage over the Null Model (SB) at K = target_k:
+#      Delta = mean over folds of  ( test LL of the HMM  -  test LL of SB ),  mean +- 1 s.d. over folds.
+#  With `seeds:` (a list, or `all`) every run gets one Delta per seed (its mean over folds) and the cell is
+#  mean +- 1 s.d. over seeds instead.
+# =============================================================================
+SWEEP_DEFAULTS = dict(
+    runs={}, seed=None, seeds=None, target_k=None,
+    column="Parameter", what="values", noun="value", things="values", symbol=None,
+    label="tab:{name}_sweep_k{target_k}", file="{name}_sweep_K{target_k}.tex",
+    caption=None, note="auto",
+)
+
+
+def _sweep_seed_dir(run, seed):
+    """<run>/<seed>, or <run>/<one inner folder>/<seed> when that is the only place the seed is found."""
+    run = Path(str(run)).expanduser()
+    if not run.is_dir():
+        raise FileNotFoundError(f"run folder not found: {run}")
+    cand = run / str(seed)
+    if (cand / "report_statistics.csv").is_file():
+        return cand
+    hits = sorted(p.parent for p in run.glob(f"*/{seed}/report_statistics.csv"))
+    if len(hits) == 1:
+        print(f"[sweep] {run.name}: seed {seed} found one level down: {hits[0].relative_to(run)}")
+        return hits[0]
+    inside = sorted(p.name for p in run.iterdir() if p.is_dir())[:12]
+    why = "several matches one level down: " + ", ".join(str(h.relative_to(run)) for h in hits) if hits else \
+          "no <seed>/report_statistics.csv"
+    raise FileNotFoundError(f"{run}: {why} for seed {seed}. Folders inside: {inside}. "
+                            f"Put the folder that contains the <seed>/ sub-folders in `runs:`.")
+
+
+def _sweep_seed_names(run, requested):
+    """--seeds style list for one run; `all` also looks one folder level down (<run>/<inner>/<seed>)."""
+    run = Path(str(run)).expanduser()
+    names = [x for item in requested for x in str(item).split(",") if x]
+    if [n.lower() for n in names] != ["all"]:
+        return names
+    found = {p.parent.name for p in run.glob("*/report_statistics.csv")} or \
+            {p.parent.name for p in run.glob("*/*/report_statistics.csv")}
+    if not found:
+        raise FileNotFoundError(f"seeds: all: no <seed>/report_statistics.csv under {run} (nor one folder level down)")
+    return sorted(found, key=lambda n: (0, int(n)) if n.isdigit() else (1, n))
+
+
+def _sweep_fold_deltas(seed_dir, target_k):
+    """HMM - SB test log-likelihood, one value per CV fold, at K = target_k."""
+    report = Path(seed_dir) / "report_statistics.csv"
+    df = _tbl_load_report(report)
+    if target_k not in df["K"].values:
+        raise ValueError(f"K={target_k} not found in {report}. Available K: {sorted(int(k) for k in df['K'].unique())}")
+    row = df[df["K"] == target_k].iloc[0]
+    hmm, sb = _tbl_fold_array(row["CV_Test_LL_Joint"]), _tbl_fold_array(row["CV_Test_LL_Baseline"])
+    if hmm is None or sb is None or len(hmm) != len(sb):
+        raise ValueError(f"{report}: HMM and SB fold arrays are missing or differ in length at K={target_k}")
+    return hmm - sb
+
+
+def _sweep_value_sort_key(v):
+    try:
+        return (0, float(v))
+    except ValueError:
+        return (1, str(v))
+
+
+def _sweep_fmt(x):
+    x = 0.0 if abs(x) < 0.0005 else x          # no "-0.000"
+    return f"{x:.3f}"
+
+
+def _sweep_note(sc, rows, peak):
+    """Plain-language sentence under the table, written from the numbers (note: auto)."""
+    v = lambda r: r["value"]
+    at = (lambda r: f"${sc.symbol}={v(r)}$") if sc.symbol else (lambda r: f"{sc.noun} $={v(r)}$")   # "$p=0.1$" or "size $=3$"
+    s = f"$\\Delta$ peaks at {at(rows[peak])} (bolded)"
+    m = [r["mean"] for r in rows]
+    rises = all(m[i] < m[i + 1] for i in range(peak))
+    falls = all(m[i] > m[i + 1] for i in range(peak, len(m) - 1))
+    if 0 < peak < len(m) - 1 and rises and falls:
+        s += f" and decreases for both smaller and larger {sc.things}"
+    elif peak == 0 and falls and len(m) > 1:
+        s += f" and decreases for larger {sc.things}"
+    elif peak == len(m) - 1 and rises and len(m) > 1:
+        s += f" and decreases for smaller {sc.things}"
+    if peak != 0 and abs(m[0]) < 0.005:
+        s += f", with near-zero advantage at " + (at(rows[0]) if sc.symbol else f"{str(sc.noun).split()[-1]} $={v(rows[0])}$")
+    return s + "."
+
+
+def build_sweep_table(name, sc, rows, target_k, multi_seed):
+    rows = sorted(rows, key=lambda r: _sweep_value_sort_key(r["value"]))
+    peak = int(np.argmax([r["mean"] for r in rows]))
+    ns = sorted({r["n"] for r in rows})
+    n = ns[0] if len(ns) == 1 else f"{ns[0]}$ to ${ns[-1]}"          # equal for all rows, or "a to b"
+    across = (f"across ${n}$ seeds (each the mean over its cross-validation folds)" if multi_seed
+              else f"across $n={n}$ cross-validation folds")
+    caption = sc.caption or (f"HMM advantage over the Null Model (SB) at $K={target_k}$ across {sc.what}. "
+                             f"$\\Delta$ is the mean paired difference in test log-likelihood (HMM $-$ SB), "
+                             f"mean $\\pm$ 1 s.d. {across}.")
+    body = []
+    for i, r in enumerate(rows):
+        cell = f"{_sweep_fmt(r['mean'])} \\pm {_sweep_fmt(r['sd'])}"
+        cell = f"\\mathbf{{{cell}}}" if i == peak else cell
+        body.append(f"{r['value']}  & ${cell}$ \\\\")
+    note = _sweep_note(sc, rows, peak) if str(sc.note) == "auto" else sc.note
+    lines = ["\\begin{table}[htbp]", "\\centering", "\\begin{threeparttable}",
+             f"\\caption{{{caption}}}",
+             f"\\label{{{str(sc.label).format(name=name, target_k=target_k)}}}",
+             "\\setlength{\\tabcolsep}{70pt}",
+             "\\begin{tabular}{c c}", "\\toprule",
+             f"\\textbf{{{sc.column}}} & {{$\\Delta$}} \\\\", "\\midrule", *body, "\\bottomrule", "\\end{tabular}"]
+    if note:
+        lines += ["\\begin{tablenotes}\\footnotesize", f"\\item[] {note}", "\\end{tablenotes}"]
+    lines += ["\\end{threeparttable}", "\\end{table}", ""]
+    return "\n".join(lines), rows, peak
+
+
+def run_sweep(cfg, name, sc_node):
+    """One sweep table  ->  <out>/sweeps/<name>_sweep_K<K>.tex (+ .csv)."""
+    from omegaconf import OmegaConf
+    sc = OmegaConf.merge(OmegaConf.create(SWEEP_DEFAULTS), sc_node)
+    runs = {str(k): str(v) for k, v in sc.runs.items()}
+    target_k = sc.target_k if sc.target_k is not None else table_cfg(cfg).target_k
+    if target_k is None:
+        raise ValueError(f"sweeps.{name}: give target_k (the K whose HMM is compared with SB, e.g. 15)")
+    target_k = int(target_k)
+    seeds_req = _as_seed_list(sc.seeds)
+    seed = sc.seed if sc.seed is not None else cfg.get("seed")
+    if not seeds_req and seed is None:
+        raise ValueError(f"sweeps.{name}: give `seed:` (one seed, same in every run) or `seeds:` (a list, or all)")
+    multi = bool(seeds_req)
+
+    rows, per_seed_rows = [], []
+    print(f"[sweep {name}] K={target_k}, {'seeds ' + str(seeds_req) if multi else 'seed ' + str(seed)}, {len(runs)} runs")
+    for value, run in runs.items():
+        if multi:
+            names = _sweep_seed_names(run, seeds_req)
+            means = []
+            for s in names:
+                try:
+                    d = _sweep_fold_deltas(_sweep_seed_dir(run, s), target_k)
+                except (FileNotFoundError, ValueError) as e:
+                    print(f"        {value}: seed {s} skipped: {e}")
+                    continue
+                means.append(float(d.mean()))
+                per_seed_rows.append(dict(value=value, seed=s, delta_mean_over_folds=float(d.mean()),
+                                          n_folds=len(d)))
+            if len(means) < 2:
+                raise ValueError(f"sweeps.{name}: {value}: need at least 2 usable seeds, got {len(means)} ({run})")
+            r = dict(value=value, mean=float(np.mean(means)), sd=float(np.std(means, ddof=1)), n=len(means))
+        else:
+            d = _sweep_fold_deltas(_sweep_seed_dir(run, seed), target_k)
+            r = dict(value=value, mean=float(d.mean()), sd=float(d.std(ddof=1)), n=len(d))
+        rows.append(r)
+        print(f"        {sc.column} {value}: Delta = {r['mean']:+.4f} +- {r['sd']:.4f}  (n={r['n']} {'seeds' if multi else 'folds'})")
+    if len({r["n"] for r in rows}) > 1:
+        print(f"[note]  the runs do not all have the same n: {[(r['value'], r['n']) for r in rows]}")
+
+    latex, rows, peak = build_sweep_table(name, sc, rows, target_k, multi)
+    first_run = Path(next(iter(runs.values()))).expanduser()
+    out = (Path(str(cfg.out_dir)).expanduser() / "sweeps") if cfg.get("out_dir") else first_run.parent / "sweeps"
+    header = [f"generated by generate_vec_plot.py: sweep table '{name}' (HMM - SB, K={target_k})",
+              f"{'seeds: ' + str(seeds_req) if multi else 'seed: ' + str(seed)}"] + \
+             [f"{sc.column} {r['value']}: {runs[r['value']]}" for r in rows]
+    tex = _tbl_write(out / str(sc.file).format(name=name, target_k=target_k), latex, header)
+    print(f"[table] {tex}")
+    if table_cfg(cfg).save_csv:
+        pd.DataFrame(rows).to_csv(tex.with_suffix(".csv"), index=False)
+        print(f"[table] {tex.with_suffix('.csv')}")
+        if per_seed_rows:
+            ps = tex.with_name(tex.stem + "_per_seed.csv")
+            pd.DataFrame(per_seed_rows).to_csv(ps, index=False)
+            print(f"[table] {ps}")
+    return tex
+
+
+def active_sweeps(cfg):
+    """Names of the sweeps whose `runs:` is filled in."""
+    node = cfg.get("sweeps")
+    if not node:
+        return []
+    return [str(n) for n, sc in node.items() if sc and sc.get("runs")]
+
+
+# -----------------------------------------------------------------------------
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Results figures and model-comparison tables (synthetic or empirical) from one run folder.",
+        epilog="Examples:\n"
+               "  one seed    python generate_vec_plot.py --root <.../p_0.2> --seed 55 --out <.../plots>\n"
+               "  + a table over several seeds   ... --seeds 55 56 57      (or  --seeds all)\n"
+               "  empirical, with the expected K  ... --target-k 4",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", "-r", default=None,
+                    help="run folder = the one that contains the <seed>/ sub-folders")
+    ap.add_argument("--seed", "-s", default=None,
+                    help="seed sub-folder to plot; also gives the single-seed table")
+    ap.add_argument("--seeds", nargs="+", default=None, metavar="SEED",
+                    help="seed sub-folders to aggregate in the multi-seed table, e.g. --seeds 55 56 57 "
+                         "(or --seeds all). Works with or without --seed. Can also be set in the yaml (`seeds:`).")
+    ap.add_argument("--out", "-o", default=None,
+                    help="output root; files go to <out>/<last two folders of --root>/<seed>/ "
+                         "(default: <root>/<seed>/figures; multi-seed table: <root>/multi_seed)")
+    ap.add_argument("--target-k", "-k", type=int, default=None,
+                    help="K of the table's first HMM row. Synthetic: default = true K (rows of T.npy). "
+                         "Empirical: the expected K, e.g. 4 for a 4-4-2 (required for the tables)")
+    ap.add_argument("--only", choices=["plots", "tables", "sweeps"], default=None,
+                    help="skip the tables / skip the figures (default: both); "
+                         "sweeps = only the sweep tables of the yaml section `sweeps:`")
+    ap.add_argument("--mode", "-m", default=None, choices=["auto", "synth", "emp"],
+                    help="default auto: synthetic if B.npy and T.npy are in the seed folder, else empirical")
+    ap.add_argument("--config", "-c", default=None,
+                    help="YAML with the K / panel / table / label settings (default: conf/results_viz/defaults.yaml, searched from cwd upwards)")
+    ap.add_argument("overrides", nargs="*", help="optional key=value overrides, e.g.  synth.K_fit=17  emp.K_true=9  tables.alpha=0.01")
+    args = ap.parse_intermixed_args(argv)
+
+    cfg = load_config(args.config, args.overrides)
+    for key, val in (("run_dir", args.root), ("seed", args.seed), ("out_dir", args.out), ("mode", args.mode)):
+        if val is not None:
+            cfg[key] = val
+    if args.target_k is not None:
+        cfg["tables"] = dict(table_cfg(cfg), target_k=args.target_k)
+    seeds_req = _as_seed_list(args.seeds if args.seeds else cfg.get("seeds"))   # command line wins over the yaml
+    sweeps = active_sweeps(cfg)
+    if args.only == "sweeps":
+        if not sweeps:
+            raise ValueError("--only sweeps: fill in `runs:` of a section under `sweeps:` in the yaml")
+        seeds_req = []
+    if cfg.get("seed") is None and not seeds_req and not sweeps:
+        raise ValueError("Give a seed (--seed, or `seed:` in the yaml) and/or several seeds for the multi-seed table (--seeds, or `seeds:` in the yaml):\n"
+                         "   python generate_vec_plot.py --root <folder containing the seed sub-folders> --seed <seed> [--seeds <seed> <seed> ...] [--out <plots folder>]")
+
+    want_plots = args.only in (None, "plots")
+    want_tables = args.only in (None, "tables") and bool(table_cfg(cfg).enabled)
+    want_sweeps = args.only in (None, "tables", "sweeps") and bool(sweeps) and bool(table_cfg(cfg).enabled)
+    only_tables = args.only == "tables"
+    done = []
+
+    if cfg.get("seed") is not None and args.only != "sweeps":
+        run = resolve_run(cfg)
+        if want_plots and run["mode"] == "synth" and not _has_gt_files(run["seed_dir"]):
+            print(f"[skip] figures: no ground truth (B.npy / T.npy) in {run['seed_dir']} "
+                  f"(second-order-Markov run?). The figures need it; the tables do not.")
+            done.append("figures NOT drawn: no ground truth (B.npy / T.npy) in the seed folder")
+        elif want_plots:
+            out = run_synthetic(cfg, run) if run["mode"] == "synth" else run_empirical(cfg, run)
+            done.append(f"figures in {out}")
+        if want_tables:
+            tex = run_table_single(cfg, run, required=only_tables)
+            done.append(f"table  {tex}" if tex else "table  NOT written: it needs the expected K  (--target-k <K>)")
+    elif args.only == "plots":
+        raise ValueError("--only plots needs --seed")
+
+    if seeds_req and want_tables:
+        tex = run_table_multi(cfg, _root_dir(cfg), seeds_req, required=only_tables)
+        done.append(f"table  {tex}" if tex else "multi-seed table  NOT written: it needs the expected K  (--target-k <K>)")
+
+    if want_sweeps:
+        for name in sweeps:
+            done.append(f"sweep table  {run_sweep(cfg, name, cfg.sweeps[name])}")
+
+    print("\nAll done." + "".join(f"\n  {d}" for d in done))
+
+
+if __name__ == "__main__":
+    main()

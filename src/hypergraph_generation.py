@@ -18,7 +18,7 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
     output_dir = cfg.networks.output_dir
 
     # Generate the hypergraph
-    hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping = create_synthetic_hypergraph(
+    hypergraph = create_synthetic_hypergraph(
         cfg.networks.input_dir, cfg.networks.dataset_name, cfg
     )
     
@@ -48,4 +48,4 @@ def generate_hypergraph(cfg: DictConfig) -> xgi.Hypergraph:
         xgi.write_json(hypergraph, output_file)
         print(f"Hypergraph saved to {output_file}")
 
-    return hypergraph, R, W, edge_role_mapping, node_map, edge_ID_mapping
+    return hypergraph

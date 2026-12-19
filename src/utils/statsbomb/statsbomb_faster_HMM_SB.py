@@ -1,30 +1,29 @@
 from __future__ import annotations
-import os 
-import pickle
-from tqdm import tqdm 
-import numpy as np
-from collections import defaultdict
-from numba import njit, prange
-from typing import List, Tuple, Dict, Optional, Union
-import warnings
-import numpy as np
+
+# ── standard library ──
 import json
-from typing import List, Tuple, Dict, Optional
-import matplotlib.pyplot as plt
-import seaborn as sns
-import pandas as pd
+import os
+import pickle
 import warnings
+from collections import defaultdict
 from pathlib import Path
-from sklearn.model_selection import KFold
-from sklearn.model_selection import train_test_split
-from scipy.stats import wilcoxon
-from scipy import stats
-import matplotlib.lines as mlines
+from typing import Dict, List, Optional, Tuple, Union
+
+# ── third party ──
 import joblib
+import matplotlib.lines as mlines
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
 from numba import njit, prange
+from scipy import stats
+from scipy.stats import wilcoxon
+from sklearn.model_selection import KFold, train_test_split
+from tqdm import tqdm
+
 sns.set_context("poster", font_scale=0.7)
 warnings.filterwarnings("ignore")
-
 ## CLEAR CACHE 
 import shutil, pathlib
 
@@ -2204,7 +2203,7 @@ def compute_bic_full_dataset(
     lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits,
     sb_eval_every, sb_patience, sb_val_tol,
     hmm_eval_every, hmm_patience, hmm_val_tol,
-    seed, save_heatmap, save_path,
+    seed, save_path,
 ):
     """
     Fits each candidate model ONCE on the FULL dataset (no held-out split
@@ -2223,8 +2222,7 @@ def compute_bic_full_dataset(
 
     if n_splits is not None:
         print("[compute_bic_full_dataset] Note: n_splits is unused — no folding is performed.")
-    if save_heatmap:
-        print("[compute_bic_full_dataset] Note: save_heatmap is unused — no heatmap produced.")
+
     if val_ratio:
         print("[compute_bic_full_dataset] Note: val_ratio is IGNORED for this function — "
               "all models are trained on 100% of the data to keep BIC in-sample and "
@@ -2323,7 +2321,7 @@ def compute_bic_full_dataset(
     print(f"\nSaved BIC statistics to {out_file}")
     return df
 
-def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_heatmap, save_path):
+def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_path):
     """
     Performs K-Fold Cross Validation to find the optimal number of hidden states (K).
     Evaluates based on the held-out test log-likelihood per step.
@@ -2411,45 +2409,6 @@ def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter
                 seed=seed, verbose=True,
             )
             
-            """
-            ### OPTIMIZED LEARNING ### 
-
-
-            # ── Step 1: Find best hyperparameters on ONE fold ──
-            print("Running hyperparameter search on fold 0...")
-            _, best_config, search_results = random_search_hmm(
-                train_subset, val_subset,
-                K=K, sb_res=sb_res,
-                n_vertices=n_vertices,
-                seed=seed,
-                n_trials=100,
-                n_iter_hmm=10000,   # shorter for search
-            )
-            
-            # ── Step 2: Retrain with best config + full iterations on all folds ──
-            hmm_res = baum_welch_warmstart_opti(
-                train_subset, K, sb_res=sb_res,
-                n_iter_hmm=n_iter_hmm,   # full iterations now
-                lr_T=best_config["lr_T"],
-                lr_S=best_config["lr_S"],
-                lam_S=best_config["lam_S"],
-                lam_T=best_config["lam_T"],
-                mix_ratio_S=best_config["mix_ratio"],
-                mix_ratio_B=best_config["mix_ratio"],
-                noise_std=best_config["noise_std"],
-                anneal_start=best_config["anneal_start"],
-                anneal_end=best_config["anneal_end"],
-                n_restarts=best_config["n_restarts"],
-                val_trajs=val_subset,
-                eval_every=hmm_eval_every,
-                patience=hmm_patience,
-                val_tol=hmm_val_tol,
-                seed=seed,
-                verbose=True,
-            )
-
-            """
-
             
             # 2. HMM Training
             hmm_res = baum_welch_warmstart(
@@ -2461,7 +2420,13 @@ def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter
                 eval_every=hmm_eval_every, patience=hmm_patience, val_tol=hmm_val_tol,
                 seed=seed, verbose=True,
             )
- 
+
+
+            save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
+            if R is not None:
+                save_metrics(hmm_res["B"], R, out_path=full_path / f"K_{K}",
+                             seed=seed, fold=fold, config="WS_synth")
+                
             # 3. Pure Markov Chains (MC1, MC2 & MC3)
             print('Train Pure MC1, MC2 & MC3 baselines')
             mc1_res = train_pure_mc1_laplace(train_subset, n_vertices)
@@ -2653,19 +2618,6 @@ def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter
             fold_bic_mc3_a0_001.append(bic_mc3_a0_001)
 
 
-
-            if save_heatmap: 
-                print("\nGenerating Heatmaps...")
-                plot_hmm_heatmaps(hmm_res, node_map, save_path=full_path)
-                if R is not None:
-                    m = save_metrics(
-                        hmm_res["B"], R,
-                        out_path=full_path,
-                        seed=seed, config="WS_synth",
-                    )
-                save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
-
-        
     
         # Calculate Mean and Std over all folds
         fold_lambdas = np.array(fold_test_ll_joint) - np.array(fold_test_ll_sb)
@@ -2845,7 +2797,7 @@ def compute_bic_full_dataset_gt(
     lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits,
     sb_eval_every, sb_patience, sb_val_tol,
     hmm_eval_every, hmm_patience, hmm_val_tol,
-    seed, save_heatmap, save_path,
+    seed, save_path,
     gt_only=False, expected_gt_K=None,
 ):
     """
@@ -2892,7 +2844,6 @@ def compute_bic_full_dataset_gt(
 
     # ── Ground truth params + validation (ALWAYS done, gt_only or not) ──
     S_gt, B_gt, T_gt = hmm_gt
-    print('S_gt shape',np.shape(S_gt))
     if expected_gt_K is not None and S_gt.shape[1] != expected_gt_K:
         raise ValueError(
             f"S_gt.shape[1]={S_gt.shape[1]} does not match expected_gt_K="
@@ -2965,9 +2916,7 @@ def compute_bic_full_dataset_gt(
     if n_splits is not None:
         print("[compute_bic_full_dataset_gt] Note: n_splits is unused — "
               "this function fits on the full dataset, no folding is performed.")
-    if save_heatmap:
-        print("[compute_bic_full_dataset_gt] Note: save_heatmap is unused — "
-              "no heatmap is produced by this function.")
+
     if val_ratio:
         print("[compute_bic_full_dataset_gt] Note: val_ratio is IGNORED — "
               "all models (including SB/HMM) are trained on 100% of the data "
@@ -3238,7 +3187,7 @@ def compute_bic_full_dataset_gt_old(
 
 
 
-def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_heatmap, save_path):
+def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb, n_iter_hmm, lr_T, lr_S, lam_S, lam_T, n_vertices, val_ratio, n_splits, sb_eval_every, sb_patience, sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol, seed, save_path):
     """
     Performs K-Fold Cross Validation to find the optimal number of hidden states (K).
     Evaluates based on the held-out test log-likelihood per step.
@@ -3270,7 +3219,6 @@ def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb
     n_params_gt = n_vertices * (S_gt.shape[1] - 1) + S_gt.shape[1] * (n_vertices - 1) + S_gt.shape[1] * (S_gt.shape[1] - 1)
 
 
-    folder_path = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_homogeneous/Synth/Final_Results/NMC/p_0/84"
     for K in K_values:
         print(f"\nEvaluating K = {K}...")
         
@@ -3333,45 +3281,7 @@ def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb
                 eval_every=sb_eval_every, patience=sb_patience, val_tol=sb_val_tol,
                 seed=seed, verbose=True,
             )
-            
-            """
-            ### OPTIMIZED TRAINING PARAMETERS EXPLORATION ###
-            # ── Step 1: Find best hyperparameters on ONE fold ──
-            print("Running hyperparameter search on fold 0...")
-            _, best_config, search_results = random_search_hmm(
-                train_subset, val_subset,
-                K=K, sb_res=sb_res,
-                n_vertices=n_vertices,
-                seed=seed,
-                n_trials=100,
-                n_iter_hmm=10000,   # shorter for search
-            )
-            
-            # ── Step 2: Retrain with best config + full iterations on all folds ──
-            hmm_res = baum_welch_warmstart_opti(
-                train_subset, K, sb_res=sb_res,
-                n_iter_hmm=n_iter_hmm,   # full iterations now
-                lr_T=best_config["lr_T"],
-                lr_S=best_config["lr_S"],
-                lam_S=best_config["lam_S"],
-                lam_T=best_config["lam_T"],
-                mix_ratio_S=best_config["mix_ratio"],
-                mix_ratio_B=best_config["mix_ratio"],
-                noise_std=best_config["noise_std"],
-                anneal_start=best_config["anneal_start"],
-                anneal_end=best_config["anneal_end"],
-                n_restarts=best_config["n_restarts"],
-                val_trajs=val_subset,
-                eval_every=hmm_eval_every,
-                patience=hmm_patience,
-                val_tol=hmm_val_tol,
-                seed=seed,
-                verbose=True,
-            )
 
-            """
-
-            
             # 2. HMM
             hmm_res = baum_welch_warmstart(
                 train_subset, K, sb_res=sb_res,
@@ -3383,6 +3293,10 @@ def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb
                 seed=seed, verbose=True,
             )
 
+            save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
+            if R is not None:
+                save_metrics(hmm_res["B"], R, out_path=full_path / f"K_{K}",
+                             seed=seed, fold=fold, config="WS_synth")
 
             # 3. Pure Markov Chains (MC1, MC2 & MC3)
             print('Train Pure MC1, MC2 & MC3 baselines')
@@ -3600,20 +3514,6 @@ def kfold_cv_hmm_gt(R, hmm_gt, node_map, traj_per_formation, K_values, n_iter_sb
             fold_bic_mc3_a0_01.append(bic_mc3_a0_01)
             fold_bic_mc3_a0_001.append(bic_mc3_a0_001)
 
-
-
-
-
-            if save_heatmap: 
-                print("\nGenerating Heatmaps...")
-                plot_hmm_heatmaps(hmm_res, node_map, save_path=full_path)
-                if R is not None:
-                    m = save_metrics(
-                        hmm_res["B"], R,
-                        out_path=full_path,
-                        seed=seed, config="WS_synth",
-                    )
-                save_model_binary(sb_res=sb_res, hmm_res=hmm_res, K=K, base_dir=full_path)
 
         
     
@@ -5076,15 +4976,15 @@ def train_and_visualize_hmm(R,
 
     print(f"Training Joint HMM (V={n_vertices}, K={K})...")
 
-    BIC_df = compute_bic_full_dataset(R=R, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
-    cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_per_formation(R=R, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
+    BIC_df = compute_bic_full_dataset(R=R, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path)
+    cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_per_formation(R=R, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path)
     best_K, _ = analyze_cv_report(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
 
 
     return hmm_res, sb_res
 
 def train_and_visualize_hmm_gt(R, hmm_gt,
-    trajectories, node_map, K,
+    trajectories, node_map, edge_map, K,
     n_iter_sb, n_iter_hmm,
     lr_T, lr_S, lam_S, lam_T,
     val_ratio,
@@ -5113,11 +5013,10 @@ def train_and_visualize_hmm_gt(R, hmm_gt,
 
     print(f"Training Joint HMM (V={n_vertices}, K={K})...")
 
-    BIC_df = compute_bic_full_dataset_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path, gt_only=False,      
-    expected_gt_K=45,)
+    BIC_df = compute_bic_full_dataset_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path, gt_only=False,      
+    expected_gt_K=len(edge_map),)
 
-
-    #cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_heatmap=True, save_path=save_path)
+    #cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path)
     #best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
 
 

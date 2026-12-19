@@ -35,9 +35,9 @@ from scipy import stats
 # ---------------------------------------------------------------------
 # 1. Configuration
 # ---------------------------------------------------------------------
-TARGET_K   = 45
-FILE_PATH  = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous/Synth/Final_Results/NMC/p_0.35/63/report_statistics.csv"
-BIC_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous/Synth/Final_Results/NMC/p_0.35/BIC/63/BIC_statistics.csv"
+TARGET_K   = 15
+FILE_PATH  = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/paper_experiments/synthetic/WS_homogeneous_R_normal/p_0.35_test_2/55/report_statistics.csv"
+BIC_PATH   = "/home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/Emp/paper_experiments/synthetic/WS_homogeneous_R_normal/p_0.35_test_2/55/BIC_statistics.csv"
 IS_SYNTHETIC = True          # True -> include Ground Truth row if present
 K_LABEL    = "true $K$" if IS_SYNTHETIC else "expected $K$"
 ALPHA      = 0.5             # which MC1/MC2 alpha variant to report

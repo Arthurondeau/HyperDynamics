@@ -1,0 +1,236 @@
+# =============================================================================
+#  HyperDynamics/conf/results_visualisation/defaults.yaml
+#  Settings for generate_vec_plot.py (results figures: synthetic + empirical)
+#
+#  You normally give only three things, on the command line:
+#
+#     python generate_vec_plot.py \
+#         --root /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal/p_0.2 \
+#         --seed 55 \
+#         --out  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/plots
+#
+#  --root  the run folder: the one that CONTAINS the <seed>/ sub-folders
+#  --seed  which seed sub-folder to plot
+#  --out   where the figures go -> <out>/<last two folders of --root>/<seed>/
+#          (omit it: figures go to <root>/<seed>/figures)
+#
+#  The same command also writes the model-comparison table (Model | Test LL | BIC | Delta)
+#  as a LaTeX file next to the figures:  model_comparison_K<K>.tex  (+ a .csv with the numbers).
+#
+#  Everything on the command line can instead be written in this yaml (run_dir, seed, seeds, out_dir,
+#  tables.target_k); the command line wins when both are given.
+#
+#  SWEEP TABLES (e.g. HMM advantage over SB for each hyperedge size): fill in `runs:` of a section under
+#  `sweeps:` below, one run folder per value. Nothing else on the command line is needed:
+#       python generate_vec_plot.py --only sweeps
+#
+#  More arguments:
+#     --seeds 55 56 57     also write the table aggregated over these seeds (or  --seeds all);
+#                          it goes to <out>/<last two folders of --root>/model_comparison_multiseed_K<K>.tex
+#                          (omit --out: <root>/multi_seed/). --seed is then optional.
+#     --target-k 4         the K of the table's first HMM row. Synthetic: not needed (true K = rows of T.npy).
+#                          Empirical: the expected K (4 for a 4-4-2) -> needed for the tables.
+# #     --only plots|tables|sweeps   figures only / tables only (incl. the sweep tables) / sweep tables only
+#                          (default: everything that is set up)
+#
+#  Everything else is found in <root>/<seed>/ :
+#     report_statistics.csv, BIC_statistics.csv          CV and BIC results
+#     B.npy, T.npy                                       ground truth (synthetic only)
+#     <fold>/K_<K>/hmm_res.pkl                           fitted models
+#     node_map.json  (or <root>/<seed>node_map.json)     role names (empirical only)
+#  Synthetic vs empirical is detected from B.npy + T.npy.
+#
+#  Every `null` below means "work it out from the files". Replace it by a value
+#  (or pass key=value, e.g.  synth.K_fit=17 ) only to force something.
+#  The chosen values are written to <figures>/config_used.yaml (section `resolved`).
+# =============================================================================
+
+# These are normally given on the command line (--root, --seed, --seeds, --out);
+# you can also write them here, then the command is just:  python generate_vec_plot.py
+# (anything given on the command line wins over the yaml).
+run_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/chelsea_FCW/formation_41221_42211_41212   # --root   the folder that contains the <seed>/ sub-folders
+seed: 5         # --seed   seed to plot (figures + single-seed table)
+seeds: null          # --seeds  multi-seed table:  all  |  55  |  [55, 56, 57]   (null = no multi-seed table)
+out_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/plots/empirical/chelsea_FCW        # --out
+mode: emp          # auto | synth | emp
+
+stats:
+  t_critical: 2.26     # threshold of the logit delta-method test (10 folds -> t_0.975,9 ~ 2.26)
+  bic_alpha: 0.5       # Laplace alpha of the Markov baselines: ceiling K (empirical) and the rows of the tables
+
+
+# =============================================================================
+#  TABLES  (LaTeX, written next to the figures; see the header for --seeds / --target-k)
+# =============================================================================
+tables:
+  enabled: true        # false = figures only
+  target_k: 5       # K of the first HMM row.  null = true K (rows of T.npy) for a synthetic run;
+                       # empirical runs need it: --target-k 4  (the expected K, e.g. 4 for a 4-4-2)
+  alpha: null          # Laplace alpha of the MC1/MC2/MC3 rows; null = stats.bic_alpha
+  k_label: null        # wording in the caption; null = "true $K$" (synthetic) / "expected $K$" (empirical)
+  team_label: null     # multi-seed caption only, e.g. "Atletico Madrid (4-4-2)"; null = built from the root folder names
+  sig_test: wilcoxon   # multi-seed table: "wilcoxon" (recommended for few seeds) or "ttest"
+  bic_delta: true      # multi-seed table: BIC shown as mean +- s.d. over seeds + a Delta_BIC column vs the lowest-BIC baseline
+                       # (seed-paired one-sided test, same as Delta_LL); false = the previous 4-column layout
+  save_csv: true       # also save the numbers behind each table (<table>.csv, <table>_per_seed.csv)
+  print_latex: false   # also print the LaTeX in the terminal
+  files:               # {target_k} is filled in
+    single: model_comparison_K{target_k}.tex
+    multi: model_comparison_multiseed_K{target_k}.tex
+
+
+# =============================================================================
+#  SWEEP TABLES  (one row per run folder: hyperedge size, overlap, ...)
+#  A section is ACTIVE as soon as its `runs:` is filled in; leave `runs: {}` to switch it off.
+#  Row = HMM advantage over the Null Model (SB) at K = target_k:
+#      Delta = mean over folds of (test LL of HMM - test LL of SB), mean +- 1 s.d. over the folds of ONE seed.
+#  With `seeds:` (a list, or all) Delta is computed per seed (mean over its folds) and the cell is mean +- 1 s.d.
+#  over the seeds instead.  Output: <out_dir>/sweeps/<file>  (+ .csv with the numbers).
+# =============================================================================
+sweeps:
+  hyperedge_size:                   # -> hyperedge_size_sweep_K15.tex  (the name is free; add more sections the same way)
+    runs:                        # hyperedge size -> the run folder (the one that contains the <seed>/ sub-folders;
+      2:  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_size_2/NMC
+      3:  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_size_3/NMC
+      6:  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_size_6/NMC
+      10: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_size_10/NMC
+      # one folder level more (e.g. .../size_3/p_0.35/<seed>) is found automatically)
+    seed: 31                      # the seed folder name, the same in every run. null = the top-level `seed`
+    seeds: null                     # several seeds instead: all | [31, 32, 33]  (cell = mean +- s.d. over seeds)
+    target_k: 15                    # K whose HMM is compared with SB (null = tables.target_k)
+    column: "Hyperedge Size"        # header of the first column
+    what: "hyperedge sizes"         # caption: "... at K=15 across <what>."
+    noun: "hyperedge size"          # note:    "Delta peaks at <noun> =3 (bolded) ..."
+    things: "hyperedges"            # note:    "... decreases for both smaller and larger <things>"
+    symbol: null                    # null = the note says "<noun> =3"; "p" would give "$p=3$" (see rewiring_probability)
+    label: "tab:hyperedge_size_sweep_k{target_k}"
+    file: "hyperedge_size_sweep_K{target_k}.tex"
+    caption: null                   # null = built from the above; or write the whole caption
+    note: auto                      # auto = sentence written from the numbers; or your own text; or null = no note
+
+  rewiring_probability:
+    #runs: {}                          # <- to switch it on, replace this line by the block below
+    runs:                              # p -> the run folder (the one that contains the <seed>/ sub-folders)
+      "0.1":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.1/NMC
+      "0.2":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.2/NMC
+      "0.35":  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.35/NMC 
+      "0.7":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.7/NMC
+      "1.0":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p1.0/NMC
+    seed: 31                           # the lines below stay as they are
+    target_k: 15
+    column: "Rewiring Probability"  # header of the first column
+    what: "rewiring probabilities"  # caption: "... at K=15 across <what>."
+    noun: "rewiring probability"    # note (used when `symbol` is null)
+    things: "rewiring probabilities" # note:   "... decreases for larger <things>"
+    symbol: "p"                     # note:    "Delta peaks at $p=0.1$ (bolded) ..."
+    label: "tab:rewiring_probability_sweep_k{target_k}"
+    file: "rewiring_probability_sweep_K{target_k}.tex"
+    caption: null                   # null = built from the above; or write the whole caption
+    note: auto                      # auto = sentence written from the numbers; or your own text; or null = no note
+
+
+# =============================================================================
+#  SYNTHETIC  (ground truth known: B.npy = R, T.npy)
+# =============================================================================
+synth:
+  K_true: 15         # null = number of hyperedges (rows of T.npy): the vertical "True K" line
+  K_fit: 15          # null = K_true: K at which B, S, T are averaged over folds
+  k_ticks: null        # null = chosen from the K values in report_statistics.csv
+  bic_zoom_k_min: null # null = K_true: left edge of the BIC zoom inset
+
+  panel:               # figure 'panel.pdf'
+    include_markov_baselines: false
+    include_gt: true
+
+  coherence:           # B at K_small vs B at K_large (also used for the ground-truth boxes)
+    K_small: 15      # null = K_fit
+    K_large: 23      # null = next K above K_small with saved models; no such K -> these plots are skipped
+    title: "Coherence of learned structure: K={K_small} → K={K_large}"
+
+  refinement:          # cross-K / within-K LaTeX table
+    Ks: null           # null = K_fit and the next K with saved models (at most max_Ks of them)
+    max_Ks: 5
+    jaccard_threshold: 0.8
+
+  # ---- output file names (inside the figures folder; {K_small}, {K_large} are filled in) --
+  files:
+    panel: panel.pdf
+    B_and_S: B_and_S_stacked.pdf
+    coherence: B_coherence_K{K_small}_vs_K{K_large}.pdf
+    gt_boxes: synth_heatmap_B_{K_large}.pdf
+    B_avg: Homo_B_avg_with_ground_truth_rows_clustered.pdf
+
+  # ---- which plots to draw --------------------------------------------------
+  plots:
+    panel: False              # (a) test LL, (b) BIC, (c) B vs ground truth
+    B_and_S: False            # B and S^T stacked, with ground-truth overlay
+    cosine: False             # prints cosine similarity of B, S, T to ground truth
+    coherence: False          # B_coherence_K<small>_vs_K<large>
+    refinement_table: true   # prints the merged LaTeX refinement/redundancy table
+    gt_boxes: False           # B at K_large with ground-truth boxes
+    B_avg: False              # mean B with ground-truth overlay
+
+
+# =============================================================================
+#  EMPIRICAL  (StatsBomb possessions)
+# =============================================================================
+emp:
+  K_true: 3         # null = ceiling K: largest K whose full-data HMM BIC <= every baseline (same rule as the dagger K of the table)
+  K_fit: 3          # null = K_true: K at which B, S, T are averaged over folds
+  k_folds: null        # null = number of fold folders found for K_fit
+
+  panel:
+    include_markov_baselines: false
+    include_gt: false
+    k_line_label: null   # legend text of the red dashed line. null = "Ceiling K" if K is derived from the
+                         # BIC file, "Expected K" if you set emp.K_true yourself. Write the text to force it.
+    legend_pos_clean: above   # panel_clean.pdf (a, b, c):  above = legend between the a|b row and panel c
+                              #                             (as in the synthetic Figure 2) | below = under panel c
+    legend_pos_full: below    # panel_clean_full.pdf (a, b, c, d): same choice
+
+  cluster_evolution:
+    Ks: [3, 5, 7]      # K values without saved models are left out
+    # Hand-written labels / colours for the boxes of the evolution plot.
+    # They describe the states of THIS team/formation/seed: for another run, edit
+    # them here (or set them to null to get the automatic S0, S1, ... labels).
+    manual_labels:
+      3:
+        0: "Left & Right Center Midfield \n(2)"
+        1: "Left & Right Center Forward \n Left Back \n (3)"
+        2: "Left & Right Midfield\n Left Center Back\n(3)"
+      5:
+        0: "Left Center Forward \n Left Back \n Right Back\n(3)"
+        1: "Left & Right Wing\n Center Forward\n(3)"
+        2: "Left & Right Center Midfield \n(2)"
+        3: "Left & Right Midfield \nRight Defensive Midfield \n Right Center Back \n(4)"
+        4: "Left Back \n Left Defensive Midfield \n(2)"
+      7:
+        0: "Right Midfield\n(1)"
+        1: "Left Defensive Midfield \n Right Center Forward\n(2)"
+        2: "Left Midfield\n(1)"
+        3: "Right Back \n Left Center Forward \n(2)"
+        4: "Left Back \n(1)"
+        5: "Left Center Back \n(1)"
+        6: "Left & Right Center Midfield\n(2)"
+    manual_colors:
+      5:
+        1: "#A67C71"
+
+  # ---- output file names (inside the figures folder) ------------------------
+  # NB: still called Bayern_Munich_* so existing \includegraphics paths keep working
+  files:
+    panel_clean: panel_clean.pdf        # a, b, c         (main text, e.g. Fig. 3)
+    panel: panel_clean_full.pdf         # a, b, c, d (S)  (supplementary figures)
+    S_heatmap: tactical_heatmap_S.pdf
+    cluster_evolution: cluster_evolution.pdf
+    T_heatmap: tactical_heatmap_T.pdf
+
+  # ---- which plots to draw --------------------------------------------------
+  plots:
+    panel_clean: true        # clean panel: (a) test LL, (b) BIC, (c) B heatmap          -> files.panel_clean
+    panel: true              # full panel:  (a) test LL, (b) BIC, (c) B heatmap, (d) S heatmap -> files.panel
+    significance_table: true # prints which vertices are significant in which state
+    S_heatmap: true
+    S_B_topology: true       # prints agreement of the B and S supports
+    cluster_evolution: true
+    T_heatmap: true

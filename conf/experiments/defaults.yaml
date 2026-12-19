@@ -1,4 +1,4 @@
-experiment_type: Empirical_HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
+experiment_type: HMM_MLE # Type of experiment to run choose among the list [Edge_Prediction, MC_convergence, Edge_Prediction_intervals, Non_MC_RW_edge_prediction_intervals]
 MC_convergence:
   loading_NMC_RW: False
   params:
@@ -329,9 +329,9 @@ HMM_MLE:
     #folds_seeds: [66] # Number of seed to test 
     n_folds: 10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
-    K: 25 # For training and visualizing heatmaps
-    K_range: [1,25] #[1,25]
-    K_step: 2
+    K: 15 # For training and visualizing heatmaps
+    K_range: [1,36] #[1,25]
+    K_step: 3
     n_iter_hmm: 1000
     n_iter_sb: 1000
     lr_T: 0.05
@@ -352,27 +352,27 @@ HMM_MLE:
     alpha: 0.5
     ratio_traj: 1 
     MAX_COMBOS_PER_EM: 10
-    N_walks: 200
+    N_walks: 2000
     walk_type: NMC
     walk_length: 30
     p_stay: 0.35
 
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/synthetic_heterogeneous_watts_strogatz_hypergraph_heterogeneous/Synth/Final_Results/NMC/p_0.35/2000walks
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/synthetic/WS_heterogeneous_R_N2000/NMC/63
 
 Empirical_HMM_MLE:
   type: football #{football,cables}
   params:
     events_folder_path: /home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/
-    folds_seeds: [69] # Number of seed to test 
+    folds_seeds: [69] #[76,70,16,67,34,24,57,49,3] #[76,70,16,67,34,24,57,49,3] # Number of seed to test 
     n_folds: 10 #10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
     K: 3 # For training and visualizing heatmaps
-    K_range: [1,25] #[1,35] #[1,25]
+    K_range: [1,20] #[1,35] #[1,25]
     K_step: 2
-    n_iter_hmm: 10
-    n_iter_sb: 10
-    lr_T: 0.05
-    lr_S: 0.05
+    n_iter_hmm: 1000
+    n_iter_sb: 1000
+    lr_T: 0.05 #0.05
+    lr_S: 0.05 # 0.05
     lam_S: 0
     lam_T: 0
 
@@ -380,21 +380,21 @@ Empirical_HMM_MLE:
     test_ratio: 0.2
     val_ratio: 0.1
     hmm_eval_every: 5
-    hmm_patience: 10
+    hmm_patience: 10 #10
     hmm_val_tol: 0.0001
     sb_eval_every: 5
-    sb_patience: 10
+    sb_patience: 10 #10
     sb_val_tol: 0.0001
 
     min_length: 3 #Minimum length for a trajectory
     start_index: 0
     max_length: 30
     beam_width: 1
-    target_formation: [3421,3511]
+    target_formation: 3 # Target formation to analyze
     use_roles: True
     max_matches: 40000
     target_team_name: Bayern Munich
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/Emp/Final_Results/mc3/Bayern_Munich/formation_size_3421_3511/69
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/bayern_munich/formation_size_3/
 
 
 

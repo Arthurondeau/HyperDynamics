@@ -2,7 +2,7 @@
 # Includes strict connectivity-preserving Em sampling and Ef validity checks
 
 from concurrent.futures import ProcessPoolExecutor
-from src.utils.NMC_utils import true_params_from_RW, generate_trajectories_from_STB, generate_trajectories_fast
+from src.utils.NMC_utils import generate_trajectories
 from src.utils.edvw_canon import build_maps, canonicalize_edge_list
 from src.utils.statsbomb.statsbomb_faster_HMM_SB import train_and_visualize_hmm, train_and_visualize_hmm_gt,build_raw_traj_per_formation, get_team_trajectories
 from src.utils.utils import random_walk_P_from_hyperedges
@@ -12,7 +12,7 @@ from collections import Counter
 import json
 from omegaconf import OmegaConf
 
-def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
+def run_HMM_MLE(H, cfg, experiment_type, seeds=None):
     """
     Orchestrates the parallel execution of HMM trials.
     Unpacks the configuration here to prevent pickling complex DictConfigs.
@@ -96,7 +96,6 @@ def run_HMM_MLE(H, edge_role_mapping, cfg, experiment_type, seeds=None):
             future = executor.submit(
                 single_trial_HMM_MLE__splits, 
                 H=H,
-                edge_role_mapping=edge_role_mapping, 
                 seed=seed, 
                 K=K_states,
                 K_range=K_range,
@@ -270,7 +269,7 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
 ### SYNTHETIC PROCESSES AND HYPERGRAPH 
 
 def single_trial_HMM_MLE__splits(
-    H, edge_role_mapping, seed,
+    H, seed,
     K, K_range, K_step, n_iter_hmm, n_iter_sb, lr_T, lr_S, lam_S, lam_T, 
     val_ratio, n_folds, sb_eval_every, sb_patience,
     sb_val_tol, hmm_eval_every, hmm_patience, hmm_val_tol,
@@ -280,86 +279,91 @@ def single_trial_HMM_MLE__splits(
     Worker function executed in parallel for each seed.
     Receives only explicit, primitive parameters.
     """
-    import os # Import here to handle jobslist
+    # Local imports here to handle jobslist
+    import os 
     import xgi
     from pathlib import Path
     
     save_path = Path(save_path)
     save_path.mkdir(parents=True, exist_ok=True)
 
-    for split_idx, H_split in enumerate(H):
-        if split_idx == 0:
-            print(f"\n=== Processing Split {split_idx} | Seed {seed} ===")
+    print(f"\n=== Processing Seed {seed} ===")
 
-            Eo = H_split.edges.members()
-            ##### Sanity checks ##### 
-            Heo = xgi.Hypergraph()
-            Heo.add_edges_from(Eo)
-            N = len(Heo.nodes)
-            
-            components = list(xgi.connected_components(Heo))
-            if len(components) > 1:
-                raise ValueError(f"Hypergraph Eo is not connected. Components: {len(components)}")
+    Eo = H.edges.members()
 
-            all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
-            duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
-            if duplicates:
-                raise ValueError(f"Eo contains duplicate hyperedges: {duplicates}.")
-            if any(len(e) == 0 for e in all_edges):
-                raise ValueError("Eo contains empty hyperedges.")
-            if any(len(e) == 1 for e in all_edges):
-                raise ValueError("Eo contains singleton hyperedges.")
-            
-            ### Build the edge map and node map #### 
-            Eo = canonicalize_edge_list(Eo)    
-            edge_map, node_map = build_maps(Eo)
 
-            print("Generating Random Walk Matrices R and W...")
-            # Assuming cfg was only used to pass ratio_split or similar inside this function previously.
-            # If random_walk_P_from_hyperedges requires a cfg, you must refactor it to accept primitives too.
-            _ , R, W  = random_walk_P_from_hyperedges(Eo, edge_role_mapping, node_map, edge_map, cfg)
+    ##### Sanity checks ##### 
+    Heo = xgi.Hypergraph()
+    Heo.add_edges_from(Eo)
+    
+    components = list(xgi.connected_components(Heo))
+    if len(components) > 1:
+        raise ValueError(f"Hypergraph Eo is not connected. Components: {len(components)}")
 
-            V = len(node_map)
+    all_edges = [list(Heo.edges.members(e)) for e in Heo.edges]
+    duplicates = [item for item, count in Counter(map(frozenset, all_edges)).items() if count > 1]
+    if duplicates:
+        raise ValueError(f"Eo contains duplicate hyperedges: {duplicates}.")
+    if any(len(e) == 0 for e in all_edges):
+        raise ValueError("Eo contains empty hyperedges.")
+    if any(len(e) == 1 for e in all_edges):
+        raise ValueError("Eo contains singleton hyperedges.")
+    
+    ### Build the edge map and node map #### 
+    Eo = canonicalize_edge_list(Eo)    
+    edge_map, node_map = build_maps(Eo)
 
-            if walk_type == "NMC":
-                S, B, T = true_params_from_RW(W, R, p_stay)
-                raw_traj = generate_trajectories_from_STB(S,B,T,V,K=walk_length,N=N_walks)
-        
-            if walk_type =="mc2":
-                raw_traj = generate_trajectories_fast(W, R, N_walks, K, node_map, cfg, walk_type, p_stay, seed)
-            
-            #S,B,T = make_fake_hmm_gt(n_vertices=15)
+    print("Generating Random Walk Matrices R and W...")
+    _ , R, W  = random_walk_P_from_hyperedges(Eo, node_map, edge_map, cfg)
 
-            np.save(os.path.join(save_path, "S.npy"), S)
-            np.save(os.path.join(save_path, "B.npy"), B)
-            np.save(os.path.join(save_path, "T.npy"), T)
-            
+    V = len(node_map)
+    E = len(edge_map)
 
-            # 1. Execute Visualization using the explicitly passed parameters
-            train_and_visualize_hmm_gt(
-                R=R, 
-                hmm_gt = (S,B,T),
-                trajectories=raw_traj,
-                node_map=node_map, 
-                val_ratio=val_ratio,
-                n_folds=n_folds,  
-                n_iter_hmm=n_iter_hmm,
-                n_iter_sb=n_iter_sb, 
-                lr_T=lr_T,
-                lr_S=lr_S,
-                lam_S=lam_S, 
-                lam_T=lam_T,
-                K=np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),2)), 
-                seed=seed, 
-                save_path=str(save_path),
-                sb_eval_every=sb_eval_every,
-                sb_patience=sb_patience,
-                sb_val_tol=sb_val_tol,
-                hmm_eval_every=hmm_eval_every,
-                hmm_patience=hmm_patience,
-                hmm_val_tol=hmm_val_tol,
+    raw_traj, S, B, T = generate_trajectories(
+        W, R, walk_type=walk_type, p_stay=p_stay,
+        walk_length=walk_length, N_walks=N_walks,
+        V=V, node_map=node_map, cfg=cfg, seed=seed,
+    )
 
-            )
+    if S is not None:                      # NMC: real ground truth
+        hmm_gt = (S, B, T)
+        np.save(os.path.join(save_path, "S.npy"), S)
+        np.save(os.path.join(save_path, "B.npy"), B)
+        np.save(os.path.join(save_path, "T.npy"), T)
+    else:                                  # mc2: no ground-truth HMM -> uniform dummy, correct shapes
+        nV, nE = W.shape                   # W is (V, E); don't reuse the name V, you pass it above
+        hmm_gt = (np.full((nV, nE), 1 / nE),    # S
+                np.full((nE, nV), 1 / nV),    # B
+                np.full((nE, nE), 1 / nE))    # T
+
+    print(f"Number of unique trajectories: {np.unique(raw_traj, axis=0).shape[0]}")
+    # 1. Execute Visualization using the explicitly passed parameters
+    train_and_visualize_hmm_gt(
+        R=R, 
+        hmm_gt = hmm_gt,
+        trajectories=raw_traj,
+        node_map=node_map,
+        edge_map=edge_map, 
+        val_ratio=val_ratio,
+        n_folds=n_folds,  
+        n_iter_hmm=n_iter_hmm,
+        n_iter_sb=n_iter_sb, 
+        lr_T=lr_T,
+        lr_S=lr_S,
+        lam_S=lam_S, 
+        lam_T=lam_T,
+        #K=np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),[29,30,32,33])), 
+        K=[28,30,32],
+        seed=seed, 
+        save_path=str(save_path),
+        sb_eval_every=sb_eval_every,
+        sb_patience=sb_patience,
+        sb_val_tol=sb_val_tol,
+        hmm_eval_every=hmm_eval_every,
+        hmm_patience=hmm_patience,
+        hmm_val_tol=hmm_val_tol,
+
+    )
 
     return {"seed": seed, "status": "completed"}
 
@@ -397,7 +401,6 @@ def run_football_HMM(
     save_path: str,
     ):
 
-
     save_path = Path(save_path)
     save_path.mkdir(parents=True, exist_ok=True)
 
@@ -429,12 +432,7 @@ def run_football_HMM(
         target_team=target_team_name
     )
     
-
-    ## DEPRECATED 
-    #full_markovian_validation_pipeline(raw_traj=raw_traj,N=N,K_max=K_max, max_n=11,save_path=save_path,chosen_tau=[1])
     print("Observed Trajectories computed")
-    
-    
     print("saving node map dictionnary")
 
     with open(str(save_path) + "node_map.json", "w") as file:

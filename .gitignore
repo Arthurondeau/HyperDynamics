@@ -3,6 +3,7 @@ node_modules/
 HyperDM/
 
 # Ignore Hydra configuration files
+experiments/
 outputs/
 /datasets/
 /networks/
@@ -30,6 +31,11 @@ __pycache__/
 # Ignore Data files
 *.csv
 *.json
+*.png
+*.pkl
+*.txt
+*.npy
+
 # Ignore compiled files
 *.o
 *.so

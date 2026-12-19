@@ -9,16 +9,16 @@ from scripts.HMM.HMM_pipeline import run_HMM_MLE, run_HMM_MLE_Emp
 def main(cfg: DictConfig):
     experiment_type = cfg.experiments.experiment_type
     rng = np.random.default_rng()
+
     if experiment_type == 'HMM_MLE':
-        Hlist, R, W, edge_role_mapping, _, _ = generate_hypergraph(cfg)
+        H = generate_hypergraph(cfg)
 
         run_HMM_MLE(
-            Hlist, 
-            edge_role_mapping, 
+            H, 
             cfg,
             experiment_type = experiment_type,
-            #seeds = rng.integers(1,100,1).tolist()
-            seeds= [63]
+            #seeds = rng.integers(1,100,1).tolist(),
+            seeds = [63]
         )
 
     elif experiment_type == 'Empirical_HMM_MLE':
@@ -26,8 +26,7 @@ def main(cfg: DictConfig):
             run_HMM_MLE_Emp(
             cfg,
             experiment_type = experiment_type,
-            #seeds = rng.integers(1,100,5).tolist()
-            seeds= [69],
+            seeds = [69]
 
         )          
     else:

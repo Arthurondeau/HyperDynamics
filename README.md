@@ -1,2 +1,8 @@
-# HyperDynamics
-Repository part of my PhD Project on dynamical systems and opinion dynamics. 
+## Installation
+
+```bash
+git clone <repo-url>
+cd HyperDynamics
+conda env create -f environment.yml
+conda activate HyperDN
+```

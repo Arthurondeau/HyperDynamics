@@ -9,4 +9,4 @@ defaults:
   - edge_prediction: defaults
   - experiments: defaults
   - diagnostics: defaults
-  - results_viz: defaults
+  - results_visualisation: defaults
