@@ -70,7 +70,7 @@ Empirical_HMM_MLE:
     use_roles: True
     own_possession_only: False  # False to extract sequences of roles interacting with the ball, True to extract sequences of roles interacting with the ball only when the target team is in possession
     max_matches: 40000
-    target_team_name: Atlético Madrid # Target team name to analyze
+    target_team_name: Bayern Munich # Target team name to analyze
   output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/bayern_munich/formation_3421_3511/69
 
 

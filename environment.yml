@@ -6,6 +6,7 @@ dependencies:
   - pip
   - pip:
       - numpy==1.24.3
+      - numba==0.60.0
       - pandas==1.5.3
       - matplotlib==3.7.1
       - scikit-learn==1.2.2
@@ -14,6 +15,7 @@ dependencies:
       - networkx==3.1
       - xgi==0.9.4
       - statsmodels==0.14.6
+      - seaborn==0.13.2
       - torch==2.8.0
       - tqdm==4.67.3
       - beautifulsoup4==4.14.3
