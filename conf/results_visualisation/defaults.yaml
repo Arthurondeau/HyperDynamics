@@ -48,11 +48,11 @@
 # These are normally given on the command line (--root, --seed, --seeds, --out);
 # you can also write them here, then the command is just:  python generate_vec_plot.py
 # (anything given on the command line wins over the yaml).
-run_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/chelsea_FCW/formation_41221_42211_41212   # --root   the folder that contains the <seed>/ sub-folders
-seed: 5         # --seed   seed to plot (figures + single-seed table)
+run_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/bayern_munich/formation_3421_3511/ball_possession_trajectories # --root   the folder that contains the <seed>/ sub-folders
+seed: 69         # --seed   seed to plot (figures + single-seed table)
 seeds: null          # --seeds  multi-seed table:  all  |  55  |  [55, 56, 57]   (null = no multi-seed table)
-out_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/plots/empirical/chelsea_FCW        # --out
-mode: emp          # auto | synth | emp
+out_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/plots/empirical       # --out
+mode: emp         # auto | synth | emp
 
 stats:
   t_critical: 2.26     # threshold of the logit delta-method test (10 folds -> t_0.975,9 ~ 2.26)
@@ -64,7 +64,7 @@ stats:
 # =============================================================================
 tables:
   enabled: true        # false = figures only
-  target_k: 5       # K of the first HMM row.  null = true K (rows of T.npy) for a synthetic run;
+  target_k: 4       # K of the first HMM row.  null = true K (rows of T.npy) for a synthetic run;
                        # empirical runs need it: --target-k 4  (the expected K, e.g. 4 for a 4-4-2)
   alpha: null          # Laplace alpha of the MC1/MC2/MC3 rows; null = stats.bic_alpha
   k_label: null        # wording in the caption; null = "true $K$" (synthetic) / "expected $K$" (empirical)
@@ -111,9 +111,9 @@ sweeps:
   rewiring_probability:
     #runs: {}                          # <- to switch it on, replace this line by the block below
     runs:                              # p -> the run folder (the one that contains the <seed>/ sub-folders)
-      "0.1":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.1/NMC
+      "0.01":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.01/NMC
+      "0.1":  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.1/NMC 
       "0.2":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.2/NMC
-      "0.35":  /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.35/NMC 
       "0.7":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p0.7/NMC
       "1.0":   /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_p1.0/NMC
     seed: 31                           # the lines below stay as they are
@@ -133,10 +133,10 @@ sweeps:
 #  SYNTHETIC  (ground truth known: B.npy = R, T.npy)
 # =============================================================================
 synth:
-  K_true: 15         # null = number of hyperedges (rows of T.npy): the vertical "True K" line
-  K_fit: 15          # null = K_true: K at which B, S, T are averaged over folds
+  K_true: 30         # null = number of hyperedges (rows of T.npy): the vertical "True K" line
+  K_fit: 30          # null = K_true: K at which B, S, T are averaged over folds
   k_ticks: null        # null = chosen from the K values in report_statistics.csv
-  bic_zoom_k_min: null # null = K_true: left edge of the BIC zoom inset
+  bic_zoom_k_min: 20 # null = K_true: left edge of the BIC zoom inset
 
   panel:               # figure 'panel.pdf'
     include_markov_baselines: false
@@ -162,7 +162,7 @@ synth:
 
   # ---- which plots to draw --------------------------------------------------
   plots:
-    panel: False              # (a) test LL, (b) BIC, (c) B vs ground truth
+    panel: True              # (a) test LL, (b) BIC, (c) B vs ground truth
     B_and_S: False            # B and S^T stacked, with ground-truth overlay
     cosine: False             # prints cosine similarity of B, S, T to ground truth
     coherence: False          # B_coherence_K<small>_vs_K<large>
@@ -175,8 +175,8 @@ synth:
 #  EMPIRICAL  (StatsBomb possessions)
 # =============================================================================
 emp:
-  K_true: 3         # null = ceiling K: largest K whose full-data HMM BIC <= every baseline (same rule as the dagger K of the table)
-  K_fit: 3          # null = K_true: K at which B, S, T are averaged over folds
+  K_true: 4         # null = ceiling K: largest K whose full-data HMM BIC <= every baseline (same rule as the dagger K of the table)
+  K_fit: 4         # null = K_true: K at which B, S, T are averaged over folds
   k_folds: null        # null = number of fold folders found for K_fit
 
   panel:

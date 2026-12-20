@@ -161,6 +161,7 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
     sb_patience = params.get('sb_patience')
     sb_val_tol = params.get('sb_val_tol')
     target_formation = params.get('target_formation')
+    own_possession_only = params.get('own_possession_only')
     use_roles = params.get('use_roles')
     max_matches = params.get('max_matches')
     target_team_name = params.get('target_team_name')
@@ -206,6 +207,7 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
                 "min_length": min_length,
                 "max_length": max_length,
                 "target_formation": target_formation,
+                "own_possession_only": own_possession_only,
                 "use_roles": use_roles,
                 "max_matches": max_matches,
                 "target_team_name": target_team_name,
@@ -248,6 +250,7 @@ def run_HMM_MLE_Emp(cfg, experiment_type, seeds=None):
                 max_length=max_length,
                 target_formation=target_formation,
                 use_roles=use_roles,
+                own_possession_only=own_possession_only,
                 max_matches=max_matches,
                 target_team_name=target_team_name,
                 events_folder_path=events_folder_path,
@@ -352,8 +355,11 @@ def single_trial_HMM_MLE__splits(
         lr_S=lr_S,
         lam_S=lam_S, 
         lam_T=lam_T,
-        #K=np.sort(np.append(np.arange(K_range[0],K_range[1],K_step),[29,30,32,33])), 
-        K=[28,30,32],
+        K = np.setdiff1d(
+            np.append(np.arange(K_range[0], K_range[1], K_step), np.asarray([1], dtype=int)),
+            [0],
+        ),
+        #K=[15],
         seed=seed, 
         save_path=str(save_path),
         sb_eval_every=sb_eval_every,
@@ -397,6 +403,7 @@ def run_football_HMM(
     events_folder_path: str,
     use_roles: bool,
     target_formation: int,
+    own_possession_only: bool,
     max_matches: int,
     save_path: str,
     ):
@@ -411,8 +418,13 @@ def run_football_HMM(
         target_formation=target_formation,
         max_matches=max_matches,
         min_length=min_length,
-        max_length=max_length
+        max_length=max_length,
+        own_possession_only=own_possession_only,
     )
+
+    print(passes_trajectories['possession_team'].value_counts())
+    print("share in own possession:", (passes_trajectories['possession_team'] == target_team_name).mean())
+
     print(f"Total unique players found: {len(node_map)}")
     # Extract unique formations and convert to a standard Python list
     unique_formations = passes_trajectories['formation'].unique().tolist()
@@ -431,7 +443,8 @@ def run_football_HMM(
         node_map=node_map,
         target_team=target_team_name
     )
-    
+
+
     print("Observed Trajectories computed")
     print("saving node map dictionnary")
 

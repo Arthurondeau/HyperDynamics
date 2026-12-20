@@ -56,6 +56,38 @@ def load_res(pkl_path):
     except Exception as e:
         raise RuntimeError(f"Could not load {pkl_path}: {e}")
 
+# On-ball event types (StatsBomb). Used only if event_types=ON_BALL_TYPES is passed.
+ON_BALL_TYPES = {
+    'Pass', 'Ball Receipt*', 'Carry', 'Dribble', 'Shot', 'Miscontrol',
+    'Dispossessed', 'Ball Recovery', 'Clearance', 'Goal Keeper', 'Foul Won',
+    'Shield', '50/50', 'Error',
+}
+
+
+def _starting_formation(raw, team_name):
+    """Formation of the team's Starting XI event, or None if absent."""
+    for e in raw:
+        if (e.get('type', {}).get('name') == 'Starting XI'
+                and e.get('team', {}).get('name') == team_name):
+            return e.get('tactics', {}).get('formation')
+    return None
+
+
+def _formation_matches(actual, target):
+    """Same three rules as before: list of formations, exact formation, or number of lines."""
+    if target is None:
+        return True
+    if actual is None:
+        return False
+    if isinstance(target, (list, tuple, set)):
+        return actual in target
+    if isinstance(target, int) and target > 10:
+        return str(actual) == str(target)
+    if isinstance(target, int) and target < 10:
+        return len(str(actual)) == int(target)
+    return str(actual) == str(target)
+
+
 def get_team_trajectories(
     target_team_name,
     events_folder_path,
@@ -64,36 +96,47 @@ def get_team_trajectories(
     max_matches=None,
     min_length=None,
     max_length=None,
+    own_possession_only=True,
+    event_types=None,
 ):
     """
-    Browse ALL event JSON files, load those containing the target team AND 
-    where the team plays a specific starting formation, extract trajectories.
-    
+    Extract ball-possession trajectories of one team from StatsBomb event files.
+
+    For each match in which the team appears (and, if requested, starts in the target
+    formation), events are grouped by StatsBomb possession. With own_possession_only=True,
+    only possessions owned by the target team are kept, so trajectories follow the ball
+    while the team has it. Within a possession, the team's events are mapped to roles
+    (or players), and consecutive events by the same role are merged.
+
     Args:
-        target_team_name:   e.g. "Barcelona"
-        events_folder_path: e.g. "open-data/data/events/"
-        target_formation:   e.g. 433 or "433". If None, loads all matches.
-        use_roles:          True  → positions as vertices (V=11, consistent)
-                            False → players as vertices (V=25+, sparse)
-        max_matches:        optional limit on number of matches loaded
-    
+        target_team_name:    e.g. "Bayern Munich"
+        events_folder_path:  e.g. "open-data/data/events/"
+        target_formation:    None (all), int formation (e.g. 3421), list of formations,
+                             or int < 10 = number of lines (e.g. 3 -> all 3-line formations)
+        use_roles:           True -> roles as vertices; False -> players as vertices
+        max_matches:         optional limit on the number of matches loaded
+        min_length:          minimum number of vertices per trajectory (None = no minimum)
+        max_length:          maximum number of vertices per trajectory (None = no maximum);
+                             longer trajectories are discarded, not truncated
+        own_possession_only: keep only possessions owned by the target team
+        event_types:         optional set of event-type names to keep (e.g. ON_BALL_TYPES);
+                             None keeps all of the team's events in the possession
+
     Returns:
-        traj_df:      DataFrame with columns
-        node_map:     node_name → int index
-        rev_node_map: int index → node_name
+        traj_df, node_map, rev_node_map
     """
-    event_files = sorted([
-        f for f in os.listdir(events_folder_path)
-        if f.endswith('.json')
-    ])
+    event_files = sorted(f for f in os.listdir(events_folder_path) if f.endswith('.json'))
 
     print(f"Scanning {len(event_files)} event files for '{target_team_name}'...")
-    if target_formation:
-        print(f"Filtering strictly for formation: {target_formation}")
-    print(f"Mode: {'Role/Position' if use_roles else 'Player'} vertices")
+    if target_formation is not None:
+        print(f"Filtering for formation: {target_formation}")
+    print(f"Mode: {'Role/Position' if use_roles else 'Player'} vertices | "
+          f"own possession only: {own_possession_only} | "
+          f"event types: {'all' if event_types is None else sorted(event_types)}")
 
     all_rows = []
     n_matches = 0
+    n_poss_own = n_poss_opp = 0
 
     for filename in tqdm(event_files):
         filepath = os.path.join(events_folder_path, filename)
@@ -101,106 +144,63 @@ def get_team_trajectories(
 
         with open(filepath, 'r', encoding='utf-8') as f:
             raw = json.load(f)
-            
-        # 1. Quick check — skip if team not in file
-        team_names = {e.get('team', {}).get('name', '') for e in raw}
-        if target_team_name not in team_names:
+
+        # 1. Skip if the team is not in this match
+        if target_team_name not in {e.get('team', {}).get('name', '') for e in raw}:
             continue
 
+        # 2. Starting formation filter
+        actual_formation = _starting_formation(raw, target_team_name)
+        if not _formation_matches(actual_formation, target_formation):
+            continue
 
-        # 2. Check if the team's Starting XI formation matches the target
-        if isinstance(target_formation,List):
-            formation_matched = False
-            for e in raw:
-                # StatsBomb puts 'Starting XI' events right at the start of the file
-                if e.get('type', {}).get('name') == 'Starting XI' and e.get('team', {}).get('name') == target_team_name:
-                    actual_formation = e.get('tactics', {}).get('formation')
-                    # Compare as strings to safely handle 433 vs "433"
-                    if actual_formation in target_formation:
-                        formation_matched = True
-                    break # Found the starting XI for the target team, stop searching
-            
-            # If the starting formation wasn't the target formation, skip the rest of this match
-            if not formation_matched:
-                continue
-
-        # 2. Check if the team's Starting XI formation matches the target
-        if isinstance(target_formation, int) and target_formation > 10:
-            formation_matched = False
-            for e in raw:
-                # StatsBomb puts 'Starting XI' events right at the start of the file
-                if e.get('type', {}).get('name') == 'Starting XI' and e.get('team', {}).get('name') == target_team_name:
-                    actual_formation = e.get('tactics', {}).get('formation')
-                    # Compare as strings to safely handle 433 vs "433"
-                    if str(actual_formation) == str(target_formation):
-                        formation_matched = True
-                    break # Found the starting XI for the target team, stop searching
-            
-            # If the starting formation wasn't the target formation, skip the rest of this match
-            if not formation_matched:
-                continue
-
-        ## Get all the formations with the same amount of groups (eg. 442, 532,..)
-        if isinstance(target_formation, int) and target_formation < 10:
-            formation_matched = False
-            for e in raw:
-                # StatsBomb puts 'Starting XI' events right at the start of the file
-                if e.get('type', {}).get('name') == 'Starting XI' and e.get('team', {}).get('name') == target_team_name:
-                    actual_formation = e.get('tactics', {}).get('formation')
-                    # Compare as strings to safely handle 433 vs "433"
-                    if len(str(actual_formation)) == int(target_formation):
-                        formation_matched = True
-                    break # Found the starting XI for the target team, stop searching
-            
-            # If the starting formation wasn't the target formation, skip the rest of this match
-            if not formation_matched:
-                continue
-        # Group events by possession — preserving order
+        # 3. Group events by possession, preserving order
         possession_events = defaultdict(list)
         for e in raw:
             possession_events[e.get('possession')].append(e)
 
         for poss_id, events in sorted(possession_events.items()):
-            # Keep only target team events
+            owner = events[0].get('possession_team', {}).get('name', '')
+            if owner == target_team_name:
+                n_poss_own += 1
+            else:
+                n_poss_opp += 1
+                if own_possession_only:
+                    continue
+
+            # Keep only the target team's events (optionally only on-ball types)
             team_events = [
                 e for e in events
                 if e.get('team', {}).get('name') == target_team_name
-                # and e.get('type', {}).get('name') in ['Pass', 'Carry', 'Ball Receipt*', 'Shot']
+                and (event_types is None or e.get('type', {}).get('name') in event_types)
             ]
-            
             if not team_events:
                 continue
 
-            current_trajectory  = []
-            current_event_types = []
+            current_trajectory, current_event_types = [], []
             last_node = None
-
             for e in team_events:
-                if use_roles:
-                    node = e.get('position', {}).get('name', '')
-                else:
-                    node = e.get('player', {}).get('name', '')
-
-                event_type = e.get('type', {}).get('name', '')
-
-                if node and node != last_node:
+                node = (e.get('position', {}).get('name', '') if use_roles
+                        else e.get('player', {}).get('name', ''))
+                if node and node != last_node:          # merge consecutive events by the same role
                     current_trajectory.append(node)
-                    current_event_types.append(event_type)
+                    current_event_types.append(e.get('type', {}).get('name', ''))
                     last_node = node
 
-            if len(current_trajectory) >= min_length and len(current_trajectory) <= max_length:
+            L = len(current_trajectory)
+            if (min_length is None or L >= min_length) and (max_length is None or L <= max_length):
                 all_rows.append({
                     'match_id':              match_id,
                     'possession_id':         poss_id,
                     'team':                  target_team_name,
                     'formation':             actual_formation,
-                    'sequence_length':       len(current_trajectory),
+                    'sequence_length':       L,
                     'player_trajectory':     current_trajectory,
                     'event_type_trajectory': current_event_types,
+                    'possession_team':       owner,
                 })
 
         n_matches += 1
-
         if max_matches is not None and n_matches >= max_matches:
             print(f"  Reached max_matches={max_matches} — stopping")
             break
@@ -211,20 +211,17 @@ def get_team_trajectories(
 
     traj_df = pd.DataFrame(all_rows)
 
-    # Build consistent node map from all trajectories
-    all_nodes = sorted(set(
-        node
-        for traj in traj_df['player_trajectory']
-        for node in traj
-    ))
-    
-    node_map     = {node: idx for idx, node in enumerate(all_nodes)}
+    all_nodes = sorted({node for traj in traj_df['player_trajectory'] for node in traj})
+    node_map = {node: idx for idx, node in enumerate(all_nodes)}
     rev_node_map = {idx: node for node, idx in node_map.items()}
 
-    print(f"\nTotal trajectories : {len(traj_df)}")
+    print(f"\nPossessions        : {n_poss_own} own, {n_poss_opp} opponent "
+          f"({'dropped' if own_possession_only else 'kept'})")
+    print(f"Total trajectories : {len(traj_df)}")
     print(f"Unique nodes (V)   : {len(node_map)}")
     print(f"Matches loaded     : {n_matches}")
     print(f"Mean seq length    : {traj_df['sequence_length'].mean():.1f} ± {traj_df['sequence_length'].std():.1f}")
+    print(f"Share own possession: {(traj_df['possession_team'] == target_team_name).mean():.3f}")
 
     if use_roles:
         print("Roles found:")
@@ -2344,12 +2341,12 @@ def kfold_cv_hmm_per_formation(R, node_map, traj_per_formation, K_values, n_iter
     within_deb = [cmi[f][0] - cmi[f][1] for f in cmi if f != 'ALL']
     cmi_within_mean_deb = float(np.nanmean(within_deb)) if within_deb else np.nan
 
-    
 
     for form, (obs, null_mean, null_std, p, n, V) in cmi.items():
         if form == 'ALL': continue
         sig = "***" if p < 0.05 else "ns"
         print(f"{form}: CMI (unbiaised)={obs-null_mean:.4f} nats, p={p:.4f} {sig}, n={n}, V={V}")
+
 
     for K in K_values:
         print(f"\nEvaluating K = {K}...")
@@ -5016,8 +5013,8 @@ def train_and_visualize_hmm_gt(R, hmm_gt,
     BIC_df = compute_bic_full_dataset_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path, gt_only=False,      
     expected_gt_K=len(edge_map),)
 
-    #cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path)
-    #best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
+    cv_report, sb_res, hmm_res, mc1_res, mc2_res, mc3_res = kfold_cv_hmm_gt(R=R,hmm_gt=hmm_gt, node_map=node_map, traj_per_formation=trajectories, K_values=K,n_iter_hmm=n_iter_hmm,n_iter_sb=n_iter_sb,lr_S=lr_S,lr_T=lr_T,lam_S=lam_S,lam_T=lam_T,n_vertices=n_vertices,seed=seed, n_splits=n_folds, val_ratio=val_ratio, sb_val_tol=sb_val_tol, sb_eval_every=sb_eval_every,sb_patience=sb_patience, hmm_val_tol=hmm_val_tol,hmm_eval_every=hmm_eval_every,hmm_patience=hmm_patience, save_path=save_path)
+    best_K, _ = analyze_cv_report_gt(cv_report, save_path=f"{save_path}/report.png", node_map=node_map)
 
 
     return hmm_res, sb_res

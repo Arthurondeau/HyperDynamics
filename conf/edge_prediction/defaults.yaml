@@ -1,5 +1,0 @@
-score_methods: 
-  - js_generalized
-  - js 
-output_dir: ${hydra:runtime.cwd}/experiments/${edge_prediction.experiment_type}/${networks.dataset_name} #Output directory for the generated hypergraph
-experiment_type: Phase_portrait/03.07.25/higher_order/LRW_Convergence # Type of experiment to run

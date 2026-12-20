@@ -662,6 +662,91 @@ def aggregate_T_matrices_aligned(seed_dir, K, return_stack=False,
         return stack.mean(axis=0), stack.std(axis=0, ddof=1), len(paths), stack
     return stack.mean(axis=0), stack.std(axis=0, ddof=1), len(paths)
 
+def aggregate_B_S_T_jointly_aligned(seed_dir, K, verbose=True):
+    """
+    Aligns B, S and T of every fold with ONE state permutation per fold.
+
+    The permutation is the one found for B by aggregate_B_matrices_aligned
+    (Hungarian on the rows of B, central-fold reference, refinement passes).
+    It is then applied to the columns of S and to the rows AND columns of T,
+    so that state e of the returned B_stack[:, e, :], S_stack[:, :, e] and
+    T_stack[:, e, :] / T_stack[:, :, e] is the SAME latent state.
+
+    Aligning S and T independently (aggregate_S_matrices_aligned,
+    aggregate_T_matrices_aligned) can give a different numbering from B
+    whenever the hidden-state labels differ between folds.
+
+    Returns (B_mean, B_std, n_folds, B_stack, B_align_costs,
+             S_mean, S_std, S_stack, T_mean, T_std, T_stack).
+    With verbose=True it also prints how many folds needed a relabelling and how
+    much the independently aligned S and T averages would have differed.
+    """
+    import contextlib, io
+    pattern = os.path.join(seed_dir, "*", f"K_{K}", "hmm_res.pkl")
+    paths = sorted(glob.glob(pattern),
+                   key=lambda p: int(os.path.basename(os.path.dirname(os.path.dirname(p)))))
+    if not paths:
+        raise FileNotFoundError(f"No folds matched {pattern}")
+
+    B_mean, B_std, n_folds, B_stack, B_costs = aggregate_B_matrices_aligned(
+        seed_dir, K, return_stack=True)
+    Bs = [_load_B(p) for p in paths]
+    Ss = [_load_S(p) for p in paths]
+    Ts = [_load_T(p) for p in paths]
+
+    # Same defensive fix as aggregate_S_matrices_aligned: a vertex absent from a fold's training data
+    # gives a degenerate (NaN/inf) row of S; impute it to uniform 1/K (row-wise, so it does not depend
+    # on the state order).
+    for i, S in enumerate(Ss):
+        bad_rows = np.where(np.isnan(S).any(axis=1) | np.isinf(S).any(axis=1))[0]
+        if len(bad_rows) > 0:
+            if verbose:
+                print(f"WARNING: fold {i} ({paths[i]}) has {len(bad_rows)} degenerate S rows "
+                      f"(indices {bad_rows.tolist()}); imputing to uniform 1/K.")
+            S[bad_rows, :] = 1.0 / S.shape[1]
+            Ss[i] = S
+
+    ident = list(range(K))
+    perms = []
+    for i in range(n_folds):
+        # B_stack[i] = Bs[i][perm]  ->  recover perm by exact row matching
+        perm = cdist(B_stack[i], Bs[i]).argmin(axis=1)
+        if sorted(perm.tolist()) != ident:
+            raise RuntimeError(f"Fold {i}: could not recover the state permutation used for B.")
+        perms.append(perm)
+
+    S_stack = np.stack([S[:, p] for S, p in zip(Ss, perms)], axis=0)             # (n_folds, V, K)
+    T_stack = np.stack([T[np.ix_(p, p)] for T, p in zip(Ts, perms)], axis=0)     # (n_folds, K, K)
+    S_mean, S_std = S_stack.mean(axis=0), S_stack.std(axis=0, ddof=1)
+    T_mean, T_std = T_stack.mean(axis=0), T_stack.std(axis=0, ddof=1)
+
+    if verbose:
+        n_raw = sum(
+            linear_sum_assignment(cdist(Bs[0], Bs[i]))[1].tolist() != ident
+            for i in range(1, n_folds))
+        with contextlib.redirect_stdout(io.StringIO()):
+            S_ind, _, _ = aggregate_S_matrices_aligned(seed_dir, K, verbose=False)
+            T_ind, _, _ = aggregate_T_matrices_aligned(seed_dir, K)
+        print(f"  [joint alignment] raw labels differ from fold 0 in {n_raw} of {n_folds - 1} folds.")
+        n_T = sum(
+            linear_sum_assignment(cdist(Ts[0], Ts[i]))[1].tolist() != ident
+            for i in range(1, n_folds))
+        print(f"  [joint alignment] max |difference| between independently aligned and jointly aligned "
+              f"averages: S {np.abs(S_ind - S_mean).max():.4f}, T {np.abs(T_ind - T_mean).max():.4f} "
+              f"(0 = both numberings were already identical).")
+        print(f"  [joint alignment] matching the rows of T alone would relabel {n_T} of {n_folds - 1} folds "
+              f"(matching B: {n_raw}).")
+        with np.printoptions(precision=3, suppress=True, linewidth=160):
+            print("  [joint alignment] fold-averaged T, jointly aligned (this is what is plotted):")
+            print(T_mean)
+            if np.abs(T_ind - T_mean).max() > 1e-9:
+                print("  [joint alignment] fold-averaged T, former independent alignment:")
+                print(T_ind)
+
+    return (B_mean, B_std, n_folds, B_stack, B_costs,
+            S_mean, S_std, S_stack, T_mean, T_std, T_stack)
+
+
 def nb_ci_old(mean, std, k, n_train, n_test, alpha=0.05):
     mean = np.asarray(mean, dtype=float)
     var = np.asarray(std, dtype=float) ** 2
@@ -2240,7 +2325,7 @@ def plot_robust_transition_clusters(T_mean, T_std, k_folds, out_path="robust_tra
     
     # Bold removed
     cbar.set_label(
-        r'Mean Transition Probability ($\bar{T}_{i,j}$)',
+        r"Mean Affinity ($\bar{T}_{e,e'}$)",
         size=25, labelpad=15
     )
 
@@ -4793,6 +4878,15 @@ def _tbl_paired_test(a_vals, b_vals, method="wilcoxon"):
     return p
 
 
+def _tbl_empty_bic():
+    return pd.DataFrame({"model": pd.Series(dtype=object), "K": pd.Series(dtype=float),
+                         "alpha": pd.Series(dtype=float), "BIC": pd.Series(dtype=float)})
+
+
+def _nan_if_none(v):
+    return np.nan if v is None else v
+
+
 def _tbl_dominant_Ks(bic_df, K_values, alpha, include_mc3):
     """K values whose full-data HMM BIC is <= best SB, MC1, MC2 (and MC3) at `alpha`."""
     baselines = {"SB (best K)": float(bic_df[bic_df["model"] == "SB"]["BIC"].min()),
@@ -4811,7 +4905,8 @@ def _tbl_dominant_Ks(bic_df, K_values, alpha, include_mc3):
 # -----------------------------------------------------------------------------
 #  Single seed
 # -----------------------------------------------------------------------------
-def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synthetic=True, k_label=None):
+def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synthetic=True, k_label=None,
+                            with_best=True, mc3=True, lenient=False):
     """
     -> dict(latex, rows, best_K, strongest, n_folds, use_mc3, notes)
     rows = one dict per table row (label, role, test-LL mean/sd, BIC, delta, p) for the csv copy.
@@ -4827,24 +4922,26 @@ def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synth
     n_folds = len(joint_folds)
 
     a_col = _tbl_alpha_col(alpha)
-    bic_df = _tbl_load_bic(bic_path)
+    bic_df = _tbl_empty_bic() if (lenient and bic_path is None) else _tbl_load_bic(bic_path)
     K_available = sorted(df["K"].unique())
 
     # MC3 is used only if it is in BOTH csv files
     mc3_ll_col = f"CV_Test_LL_MC3_{a_col}"
     mc3_in_report = mc3_ll_col in df.columns and _tbl_has_folds(row[mc3_ll_col])
     mc3_in_bic = _tbl_has_bic_model(bic_df, "MC3")
-    use_mc3 = mc3_in_report and mc3_in_bic
+    use_mc3 = mc3 and mc3_in_report and mc3_in_bic          # mc3=False: never a baseline (not a row, not a reference)
     if use_mc3:
         notes.append("MC3 found in both csv files -> added as an extra baseline row.")
-    elif mc3_in_report or mc3_in_bic:
+    elif mc3 and (mc3_in_report or mc3_in_bic):
         missing = "BIC_statistics.csv" if mc3_in_report else "report_statistics.csv"
         notes.append(f"MC3 found in only one csv (missing in {missing}) -> MC3 skipped everywhere.")
 
     # dagger K: the LARGEST K (among those with CV results) whose full-data HMM BIC <= every baseline
-    ok_Ks, base_bics = _tbl_dominant_Ks(bic_df, K_available, alpha, use_mc3)
+    ok_Ks, base_bics = _tbl_dominant_Ks(bic_df, K_available, alpha, use_mc3) if with_best else ([], {})
     best_K = max(ok_Ks) if ok_Ks else None
-    if best_K is None:
+    if not with_best:
+        pass                                           # no dagger row asked for: nothing to say about K*
+    elif best_K is None:
         notes.append("No K achieves full-dataset BIC dominance over every baseline: the dagger row and its "
                      "footnote are left out of the table.")
     else:
@@ -4857,20 +4954,25 @@ def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synth
                       (f"MC2 ($\\alpha={alpha}$)", f"CV_Test_LL_MC2_{a_col}", "MC2")]
     if use_mc3:
         baseline_specs.append((f"MC3 ($\\alpha={alpha}$)", mc3_ll_col, "MC3"))
+    dropped = []
+    if lenient:                                        # a baseline that was never evaluated is simply not a row
+        keep = [b for b in baseline_specs if b[1] in df.columns and _tbl_has_folds(row[b[1]])]
+        dropped = [b[0] for b in baseline_specs if b not in keep]
+        baseline_specs = keep
 
     rows_data = []
     for label, ll_col, bic_model in baseline_specs:
         folds = _tbl_fold_array(row[ll_col])
         bic_val = (float(bic_df[bic_df["model"] == "SB"]["BIC"].min()) if bic_model == "SB"
-                   else _tbl_get_bic(bic_df, bic_model, alpha=alpha))
+                   else _nan_if_none(_tbl_get_bic(bic_df, bic_model, alpha=alpha, missing_ok=lenient)))
         rows_data.append({"label": label, "mean_ll": folds.mean(), "sd_ll": folds.std(ddof=1), "bic": bic_val,
                           "folds": folds, "n_train": n_train, "n_test": n_test, "role": "baseline"})
 
     rows_data.append({"label": f"HMM ($K={target_k}$)", "mean_ll": joint_folds.mean(), "sd_ll": joint_folds.std(ddof=1),
-                      "bic": _tbl_get_bic(bic_df, "HMM", K=target_k), "folds": joint_folds,
+                      "bic": _nan_if_none(_tbl_get_bic(bic_df, "HMM", K=target_k, missing_ok=lenient)), "folds": joint_folds,
                       "n_train": n_train, "n_test": n_test, "role": "hmm_target"})
 
-    if best_K is not None:
+    if best_K is not None and with_best:
         best_row = df[df["K"] == best_K].iloc[0]
         best_folds = _tbl_fold_array(best_row["CV_Test_LL_Joint"])
         rows_data.append({"label": f"HMM ($K={best_K}$)$^\\dagger$", "mean_ll": best_folds.mean(),
@@ -4878,11 +4980,12 @@ def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synth
                           "folds": best_folds, "n_train": float(best_row["n_train_mean"]),
                           "n_test": float(best_row["n_test_mean"]), "role": "hmm_best"})
 
-    has_gt = (is_synthetic and "GT" in bic_df["model"].unique()
+    has_gt = (is_synthetic and ("GT" in bic_df["model"].unique() or lenient)
               and "Mean_LL_GT" in df.columns and pd.notna(row.get("Mean_LL_GT")))
     if has_gt:
         rows_data.append({"label": "\\textit{Ground Truth}", "mean_ll": float(row["Mean_LL_GT"]),
-                          "sd_ll": float(row["Std_LL_GT"]), "bic": _tbl_get_bic(bic_df, "GT"),
+                          "sd_ll": float(row["Std_LL_GT"]),
+                          "bic": _nan_if_none(_tbl_get_bic(bic_df, "GT", missing_ok=lenient)),
                           "folds": None, "role": "gt"})
 
     # Delta vs the strongest baseline (highest mean test LL), NB-corrected paired test, for EVERY row
@@ -4898,13 +5001,15 @@ def build_single_seed_table(report_path, bic_path, target_k, alpha=0.5, is_synth
 
     competing = [r for r in rows_data if r["role"] != "gt"]
     best_ll_label = max(competing, key=lambda r: r["mean_ll"])["label"]
-    best_bic_label = min(competing, key=lambda r: r["bic"])["label"]
+    best_bic_label = min(competing, key=lambda r: np.inf if pd.isna(r["bic"]) else r["bic"])["label"]
 
     def ll_cell(r):
         txt = f"{r['mean_ll']:.3f} \\pm {r['sd_ll']:.3f}"
         return f"$\\mathbf{{{txt}}}$" if r["label"] == best_ll_label else f"${txt}$"
 
     def bic_cell(r):
+        if pd.isna(r["bic"]):                          # only possible with lenient=True (no BIC file / row)
+            return "--"
         txt = f"{r['bic']:.0f}"
         return f"\\textbf{{\\num{{{txt}}}}}" if r["label"] == best_bic_label else f"\\num{{{txt}}}"
 
@@ -4977,14 +5082,17 @@ baseline.}}
     rows = [{"label": r["label"], "role": r["role"], "test_ll_mean": r["mean_ll"], "test_ll_sd": r["sd_ll"],
              "bic": r["bic"], "delta_vs_strongest": r["delta"], "p_one_sided": r["delta_p"]} for r in rows_sorted]
     return dict(latex=latex, rows=rows, best_K=best_K, strongest=strongest["label"], n_folds=n_folds,
-                use_mc3=use_mc3, notes=notes)
+                use_mc3=use_mc3, notes=notes, body_rows=body_rows, col_spec="l c c c",
+                dropped=dropped, no_bic=bool(bic_df.empty),
+                bic_na=[r["label"] for r in rows_data if r["role"] != "gt" and pd.isna(r["bic"])],
+                head_cols=r"\textbf{Model} & \textbf{Test LL (nats)} & \textbf{BIC} & {$\Delta$}", any_sig=any_sig)
 
 
 # -----------------------------------------------------------------------------
 #  Several seeds
 # -----------------------------------------------------------------------------
 def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_label="", k_label="expected $K$",
-                           sig_test="wilcoxon", bic_delta=True):
+                           sig_test="wilcoxon", bic_delta=True, with_best=True, mc3=True, lenient=False):
     """
     report_paths / bic_paths: {seed: path}. A seed is used only if BOTH files exist, are readable and the
     report has a row for target_k. -> dict(latex, per_seed, used_seeds, notes, ...)
@@ -4992,8 +5100,8 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
     notes = []
     report_only = sorted(set(report_paths) - set(bic_paths))
     bic_only = sorted(set(bic_paths) - set(report_paths))
-    candidates = sorted(set(report_paths) & set(bic_paths))
-    if report_only:
+    candidates = sorted(report_paths) if lenient else sorted(set(report_paths) & set(bic_paths))
+    if report_only and not lenient:
         notes.append(f"Seeds with report_statistics.csv but NO BIC_statistics.csv (excluded): {report_only}")
     if bic_only:
         notes.append(f"Seeds with BIC_statistics.csv but NO report_statistics.csv (excluded): {bic_only}")
@@ -5008,7 +5116,7 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
     for s in candidates:
         try:
             df = _tbl_load_report(report_paths[s])
-            bic_df = _tbl_load_bic(bic_paths[s])
+            bic_df = _tbl_load_bic(bic_paths[s]) if (s in bic_paths or not lenient) else _tbl_empty_bic()
         except Exception as e:
             notes.append(f"Could not read the csv files of seed {s} ({e}); skipping seed entirely.")
             skipped_missing.append(s)
@@ -5022,7 +5130,7 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
         vals = [sb_best, _tbl_get_bic(bic_df, "MC1", alpha=alpha, missing_ok=True),
                 _tbl_get_bic(bic_df, "MC2", alpha=alpha, missing_ok=True),
                 _tbl_get_bic(bic_df, "HMM", K=target_k, missing_ok=True)]
-        if any(v is None or pd.isna(v) for v in vals):
+        if not lenient and any(v is None or pd.isna(v) for v in vals):
             notes.append(f"Incomplete BIC rows (SB/MC1/MC2/HMM@K={target_k}) for seed {s}; skipping seed entirely.")
             skipped_missing.append(s)
             continue
@@ -5033,10 +5141,10 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
     # MC3 only if EVERY used seed has it in both files (same rule as the single-seed table)
     flags = {s: (mc3_col in d["df"].columns and _tbl_has_folds(d["row"][mc3_col]) and _tbl_has_bic_model(d["bic"], "MC3"))
              for s, d in loaded.items()}
-    use_mc3 = all(flags.values())
+    use_mc3 = mc3 and all(flags.values())                   # mc3=False: never a baseline (not a row, not a reference)
     if use_mc3:
         notes.append("MC3 found for every seed -> added as an extra baseline row.")
-    elif any(flags.values()):
+    elif mc3 and any(flags.values()):
         notes.append(f"MC3 present only for seeds {[s for s, f in flags.items() if f]} -> MC3 skipped everywhere.")
 
     baseline_specs = [("Null Model (SB)", "CV_Test_LL_Baseline", "SB"),
@@ -5044,6 +5152,12 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
                       (f"MC2 ($\\alpha={alpha}$)", f"CV_Test_LL_MC2_{a_col}", "MC2")]
     if use_mc3:
         baseline_specs.append((f"MC3 ($\\alpha={alpha}$)", mc3_col, "MC3"))
+    dropped = []
+    if lenient:                                        # a baseline missing in any used seed is not a row
+        keep = [b for b in baseline_specs
+                if all(b[1] in d["df"].columns and _tbl_has_folds(d["row"][b[1]]) for d in loaded.values())]
+        dropped = [b[0] for b in baseline_specs if b not in keep]
+        baseline_specs = keep
 
     # ---- pass 2: per-seed records ----
     records, skipped_no_dom = [], []
@@ -5052,14 +5166,17 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
         df, bic_df, row = d["df"], d["bic"], d["row"]
         sb_best = float(bic_df[bic_df["model"] == "SB"]["BIC"].min())
         bic_of = {"SB": sb_best}
-        for m in ("MC1", "MC2") + (("MC3",) if use_mc3 else ()):
-            bic_of[m] = _tbl_get_bic(bic_df, m, alpha=alpha)
+        for _, _, m in baseline_specs:
+            if m != "SB":
+                bic_of[m] = _nan_if_none(_tbl_get_bic(bic_df, m, alpha=alpha, missing_ok=lenient))
         for label, ll_col, m in baseline_specs:
             records.append({"seed": s, "model": label, "role": "baseline",
                             "ll": _tbl_fold_array(row[ll_col]).mean(), "bic": bic_of[m]})
         records.append({"seed": s, "model": f"HMM ($K={target_k}$)", "role": "hmm_target",
                         "ll": _tbl_fold_array(row["CV_Test_LL_Joint"]).mean(),
-                        "bic": _tbl_get_bic(bic_df, "HMM", K=target_k)})
+                        "bic": _nan_if_none(_tbl_get_bic(bic_df, "HMM", K=target_k, missing_ok=lenient))})
+        if not with_best:
+            continue
 
         # per-seed dagger K: largest K with full-data HMM BIC <= every baseline
         hmm_by_k = bic_df[bic_df["model"] == "HMM"].dropna(subset=["K", "BIC"])
@@ -5128,7 +5245,7 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
     # convention as the test-LL Delta: positive favours the row's model). Same paired one-sided test across seeds.
     bic_base_means = {label: per_seed[(per_seed["role"] == "baseline") & (per_seed["model"] == label)]["bic"].mean()
                       for label, _, _ in baseline_specs}
-    ref_bic_label = min(bic_base_means, key=bic_base_means.get)
+    ref_bic_label = min(bic_base_means, key=lambda k: np.inf if pd.isna(bic_base_means[k]) else bic_base_means[k])
     ref_bic_by_seed = per_seed[(per_seed["role"] == "baseline") &
                                (per_seed["model"] == ref_bic_label)].set_index("seed")
 
@@ -5138,6 +5255,8 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
         rb = per_seed[(per_seed["role"] == role) & (per_seed["model"] == model_label)].set_index("seed")
         common = rb.index.intersection(ref_bic_by_seed.index)
         a, b = ref_bic_by_seed.loc[common, "bic"].values, rb.loc[common, "bic"].values
+        if np.isnan(a).any() or np.isnan(b).any():      # no BIC for this run (lenient only; strict skips such seeds)
+            return np.nan, np.nan
         # K_best is chosen BY requiring BIC(HMM) <= every baseline, so its BIC gap is >= 0 by construction:
         # the difference is reported, but a significance test on it would be circular -> no test.
         p = np.nan if role == "hmm_best" else _tbl_paired_test(a, b, method=sig_test)
@@ -5152,17 +5271,20 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
         notes.append(f"Delta_BIC reference (lowest mean BIC among the baselines): {ref_bic_label}.")
 
     best_ll = agg.loc[agg["mean_ll"].idxmax()]
-    best_bic = agg.loc[agg["mean_bic"].idxmin()]
+    best_bic = agg.loc[agg["mean_bic"].idxmin()] if agg["mean_bic"].notna().any() else None
 
     def ll_cell(r):
         txt = f"{r['mean_ll']:.3f}" + ("" if pd.isna(r["sd_ll"]) else f" \\pm {r['sd_ll']:.3f}")
         return f"$\\mathbf{{{txt}}}$" if (r["model"], r["role"]) == (best_ll["model"], best_ll["role"]) else f"${txt}$"
 
     def bic_cell(r):
+        if pd.isna(r["mean_bic"]):
+            return "--"
         txt = f"\\num{{{r['mean_bic']:.0f}}}"
         if bic_delta and not pd.isna(r["sd_bic"]):
             txt += f" $\\pm$ \\num{{{r['sd_bic']:.0f}}}"
-        return f"\\textbf{{{txt}}}" if (r["model"], r["role"]) == (best_bic["model"], best_bic["role"]) else txt
+        return (f"\\textbf{{{txt}}}" if best_bic is not None and
+                (r["model"], r["role"]) == (best_bic["model"], best_bic["role"]) else txt)
 
     def delta_cell(label):
         if label == strongest_label:
@@ -5171,9 +5293,13 @@ def build_multi_seed_table(report_paths, bic_paths, target_k, alpha=0.5, team_la
         return f"{'+' if d >= 0 else ''}{d:.3f}{_tbl_stars(p)}"
 
     def bic_delta_cell(label):
+        if pd.isna(bic_base_means[ref_bic_label]):      # no baseline has a BIC (lenient only)
+            return "--"
         if label == ref_bic_label:
             return "ref."
         d, p = bic_delta_info[label]
+        if pd.isna(d):
+            return "--"
         return f"\\num{{{d:+.0f}}}{_tbl_stars(p)}"
 
     def row(r):
@@ -5276,7 +5402,11 @@ $\\pm$ 1 s.d. across seeds of these per-seed values is reported, alongside
 """
     return dict(latex=latex, per_seed=per_seed, used_seeds=sorted(per_seed["seed"].unique()),
                 n_used=n_base, n_best=n_best, strongest=strongest_label,
-                strongest_bic=ref_bic_label if bic_delta else None, notes=notes)
+                strongest_bic=ref_bic_label if bic_delta else None, notes=notes,
+                body_rows=body_rows, col_spec=col_spec, head_cols=head_cols, any_stars=any_stars,
+                bic_delta=bic_delta, sig_test=sig_test, dropped=dropped,
+                no_bic=bool(agg["mean_bic"].isna().all()),
+                bic_na=[r["model"] for _, r in agg.iterrows() if pd.isna(r["mean_bic"])])
 
 
 def _tbl_write(path, latex, header):
@@ -5639,9 +5769,10 @@ def run_empirical(cfg, run):
     print(f"[emp] seed dir: {seed_dir}\n      ceiling K={true_K} ({how}), fitted K={K}, folds={k_folds}, K on disk={Ks}\n      node map: {node_map_json}\n      figures -> {out}")
 
     sd = str(seed_dir)
-    T_mean, T_std, n_folds = aggregate_T_matrices_aligned(sd, K)
-    B_mean, B_std, n_folds, B_stack, B_align_costs = aggregate_B_matrices_aligned(sd, K, return_stack=True)
-    S_mean, S_std, n_folds, S_stack = aggregate_S_matrices_aligned(sd, K, return_stack=True)
+    # One permutation per fold (from B) is applied to B, S and T, so that state e is the same
+    # latent state in every panel (B, S, T).
+    (B_mean, B_std, n_folds, B_stack, B_align_costs,
+     S_mean, S_std, S_stack, T_mean, T_std, _T_stack) = aggregate_B_S_T_jointly_aligned(sd, K)
     print('Aligned cost for B', B_align_costs)
 
     on = c.plots
@@ -5801,7 +5932,7 @@ def run_table_single(cfg, run, required=False):
         print("[table] no ground truth (B.npy / T.npy) in the seed folder -> no Ground Truth row; "
               "K is called the 'expected K' (change it with tables.k_label)")
     res = build_single_seed_table(report, bic, target_k, alpha=alpha, is_synthetic=has_gt,
-                                  k_label=t.k_label)
+                                  k_label=t.k_label, mc3=bool(t.get("use_mc3", True)))
     for n in res["notes"]:
         print(f"        {n}")
     ceil = ceiling_K_from_bic(_tbl_load_bic(bic), alpha=alpha)
@@ -5861,7 +5992,8 @@ def run_table_multi(cfg, run_dir, seeds, required=False):
     out.mkdir(parents=True, exist_ok=True)
     k_label = t.k_label or ("true $K$" if (mode == "synth" and _has_gt_files(first)) else "expected $K$")
     res = build_multi_seed_table(reports, bics, target_k, alpha=alpha, team_label=_team_label(t, run_dir),
-                                 k_label=k_label, sig_test=str(t.sig_test), bic_delta=bool(t.bic_delta))
+                                 k_label=k_label, sig_test=str(t.sig_test), bic_delta=bool(t.bic_delta),
+                                 mc3=bool(t.get("use_mc3", True)))
     print(f"[multi-seed table] seeds requested: {seeds}\n        used: {res['used_seeds']}")
     for n in res["notes"]:
         print(f"        {n}")
@@ -5881,12 +6013,30 @@ def run_table_multi(cfg, run_dir, seeds, required=False):
 #      Delta = mean over folds of  ( test LL of the HMM  -  test LL of SB ),  mean +- 1 s.d. over folds.
 #  With `seeds:` (a list, or `all`) every run gets one Delta per seed (its mean over folds) and the cell is
 #  mean +- 1 s.d. over seeds instead.
+#  BIC columns (`bic: true`, the default): the BIC of the models in `bic_models` at K = target_k (one full-data
+#  fit per run, from each run's BIC_statistics.csv) and  Delta_BIC = BIC(SB) - BIC(HMM)  (positive = HMM
+#  preferred, same sign as the model-comparison tables). With `seeds:` mean +- 1 s.d. over seeds.
+#  Runs without a BIC_statistics.csv show "--"; no BIC file at all = the table without BIC columns.
+#
+#  Second table per sweep (`models: true`, the default): <name>_sweep_models_K<K>.tex = the model-comparison
+#  table of EVERY run, one block per swept value, built by the same code as model_comparison_K<K>.tex
+#  (single seed) / model_comparison_multiseed_K<K>.tex (`seeds:`): rows = SB, MC1, MC2 (+ MC3 if
+#  `models_mc3: true`; without MC3 the references are picked among SB, MC1, MC2 only),
+#  HMM at K = target_k and, for synthetic runs, the ground truth; columns = test LL, Delta vs the strongest
+#  baseline in test LL, BIC (+ Delta_BIC vs the baseline with the LOWEST mean BIC, multi-seed), with the
+#  tables.alpha / tables.sig_test / tables.bic_delta settings. The "ref." row of each block is its reference.
+#  The dagger row (HMM at the largest BIC-dominant K) is not shown: that K differs from run to run.
+#  `models_values: ["0.01"]` keeps only those swept values (keys of `runs:`) in this table (null = all of them).
 # =============================================================================
 SWEEP_DEFAULTS = dict(
     runs={}, seed=None, seeds=None, target_k=None,
     column="Parameter", what="values", noun="value", things="values", symbol=None,
     label="tab:{name}_sweep_k{target_k}", file="{name}_sweep_K{target_k}.tex",
     caption=None, note="auto",
+    bic=True, bic_models=["HMM", "SB"], bic_alpha=None,     # bic_models: GT, HMM, SB, MC1, MC2, MC3 (MC at bic_alpha)
+    models=True, models_file="{name}_sweep_models_K{target_k}.tex", models_label="tab:{name}_sweep_models_k{target_k}",
+    models_caption=None, models_mc3=False,                  # models_mc3: true adds MC3 (a row, and a candidate reference)
+    models_values=None,                                     # e.g. [0.01]: only these swept values in the all-models table
 )
 
 
@@ -5942,6 +6092,42 @@ def _sweep_value_sort_key(v):
         return (1, str(v))
 
 
+def _sweep_bic_path(seed_dir, run, seed):
+    """BIC_statistics.csv of a seed folder (new layout, or <run>/BIC/<seed>/ of the old one); None if absent."""
+    seed_dir = Path(seed_dir)
+    path = next((c for c in (seed_dir / "BIC_statistics.csv",
+                             seed_dir.parent / "BIC" / str(seed) / "BIC_statistics.csv") if c.is_file()), None)
+    return path or _find_bic(run, seed)
+
+
+def _sweep_bic_one(seed_dir, run, seed, target_k, alpha, models):
+    """{model: BIC} from the seed folder's BIC_statistics.csv (a model without a row is left out); None if no file."""
+    path = _sweep_bic_path(seed_dir, run, seed)
+    if path is None:
+        return None
+    df = _tbl_load_bic(path)
+    out = {}
+    for m in models:
+        if m == "GT":
+            v = _tbl_get_bic(df, "GT", missing_ok=True)
+        elif m in ("HMM", "SB"):
+            v = _tbl_get_bic(df, m, K=target_k, missing_ok=True)
+        else:                                         # MC1, MC2, MC3: one row per alpha
+            v = _tbl_get_bic(df, m, alpha=alpha, missing_ok=True)
+        if v is not None:
+            out[m] = v
+    if "HMM" in out and "SB" in out:
+        out["dBIC"] = out["SB"] - out["HMM"]          # > 0: HMM has the lower BIC
+    return out
+
+
+def _sweep_bic_cell(mean, sd, signed=False):
+    if mean is None:
+        return "--"
+    txt = (f"{mean:,.0f}" + (f" \\pm {sd:,.0f}" if sd is not None else "")).replace(",", "{,}")
+    return f"${txt}$"
+
+
 def _sweep_fmt(x):
     x = 0.0 if abs(x) < 0.0005 else x          # no "-0.000"
     return f"{x:.3f}"
@@ -5976,22 +6162,207 @@ def build_sweep_table(name, sc, rows, target_k, multi_seed):
     caption = sc.caption or (f"HMM advantage over the Null Model (SB) at $K={target_k}$ across {sc.what}. "
                              f"$\\Delta$ is the mean paired difference in test log-likelihood (HMM $-$ SB), "
                              f"mean $\\pm$ 1 s.d. {across}.")
+    bic_keys = [k for k in (list(sc.bic_models) + ["dBIC"]) if any(k in r.get("bic", {}) for r in rows)]
+    bic_head = {"dBIC": r"{$\Delta_{\mathrm{BIC}}$}", "GT": r"\textbf{BIC (GT)}",
+                **{m: rf"\textbf{{BIC ({m})}}" for m in ("HMM", "SB", "MC1", "MC2", "MC3")}}
+    if bic_keys and not sc.caption:
+        both = "dBIC" in bic_keys
+        caption += (" BIC is that of one full-dataset fit per run" +
+                    (f", mean $\\pm$ 1 s.d. across seeds" if multi_seed else "") + "; lower is better" +
+                    (f", and $\\Delta_{{\\mathrm{{BIC}}}}=\\mathrm{{BIC}}_{{\\mathrm{{SB}}}}-\\mathrm{{BIC}}_{{\\mathrm{{HMM}}}}$ "
+                     f"(positive favours the HMM)" if both else "") + ".")
     body = []
     for i, r in enumerate(rows):
         cell = f"{_sweep_fmt(r['mean'])} \\pm {_sweep_fmt(r['sd'])}"
         cell = f"\\mathbf{{{cell}}}" if i == peak else cell
-        body.append(f"{r['value']}  & ${cell}$ \\\\")
+        extra = "".join(" & " + _sweep_bic_cell(r.get("bic", {}).get(k), r.get("bic_sd", {}).get(k)) for k in bic_keys)
+        body.append(f"{r['value']}  & ${cell}${extra} \\\\")
     note = _sweep_note(sc, rows, peak) if str(sc.note) == "auto" else sc.note
     lines = ["\\begin{table}[htbp]", "\\centering", "\\begin{threeparttable}",
              f"\\caption{{{caption}}}",
              f"\\label{{{str(sc.label).format(name=name, target_k=target_k)}}}",
-             "\\setlength{\\tabcolsep}{70pt}",
-             "\\begin{tabular}{c c}", "\\toprule",
-             f"\\textbf{{{sc.column}}} & {{$\\Delta$}} \\\\", "\\midrule", *body, "\\bottomrule", "\\end{tabular}"]
+             f"\\setlength{{\\tabcolsep}}{{{'7pt' if bic_keys else '70pt'}}}",
+             *(["\\small"] if bic_keys else []),
+             f"\\begin{{tabular}}{{{'c ' * (1 + len(bic_keys)) + 'c'}}}", "\\toprule",
+             f"\\textbf{{{sc.column}}} & {{$\\Delta$}}" + "".join(f" & {bic_head[k]}" for k in bic_keys) + " \\\\",
+             "\\midrule", *body, "\\bottomrule", "\\end{tabular}"]
     if note:
         lines += ["\\begin{tablenotes}\\footnotesize", f"\\item[] {note}", "\\end{tablenotes}"]
     lines += ["\\end{threeparttable}", "\\end{table}", ""]
     return "\n".join(lines), rows, peak
+
+
+def _sweep_same_value(a, b):
+    """'0.10' and 0.1 are the same swept value."""
+    try:
+        return float(a) == float(b)
+    except ValueError:
+        return str(a) == str(b)
+
+
+def _sweep_gt_row_multi(report_paths, bic_paths, used, target_k, bic_delta):
+    """Ground-truth row for the multi-seed block (the multi-seed model-comparison table has none): mean +- sd over seeds."""
+    ll, bic = [], []
+    for s in used:
+        try:
+            df = _tbl_load_report(report_paths[s])
+            r = df[df["K"] == target_k].iloc[0]
+            v = float(r["Mean_LL_GT"])
+        except (KeyError, ValueError, IndexError, TypeError):
+            continue
+        if np.isnan(v):
+            continue
+        ll.append(v)
+        try:
+            b = _tbl_get_bic(_tbl_load_bic(bic_paths[s]), "GT", missing_ok=True) if s in bic_paths else None
+        except (KeyError, ValueError):
+            b = None
+        if b is not None:
+            bic.append(b)
+    if len(ll) < 2:
+        return None
+    sd = lambda x: float(np.std(x, ddof=1))
+    llc = f"${np.mean(ll):.3f} \\pm {sd(ll):.3f}$"
+    if len(bic) < 2:                                   # no GT BIC for (enough) seeds
+        bc = "--"
+    else:
+        bc = f"\\num{{{np.mean(bic):.0f}}} $\\pm$ \\num{{{sd(bic):.0f}}}" if bic_delta else f"\\num{{{np.mean(bic):.0f}}}"
+    cells = [llc, "--", bc, "--"] if bic_delta else [llc, bc, "--"]
+    return " & ".join(["\\textit{Ground Truth}", *cells]) + " \\\\"
+
+
+def build_sweep_models_table(name, sc, blocks, target_k, multi_seed, sig_test, alpha, missing_info=None):
+    """blocks = [(value, result of the model-comparison builder, gt_row_or_None)] -> latex (one block per value)."""
+    blocks = sorted(blocks, key=lambda b: _sweep_value_sort_key(b[0]))
+    res0 = blocks[0][1]
+    ncol = len(res0["col_spec"].split())
+    head_cols = res0["head_cols"].rstrip()
+    head_cols = head_cols[:-2].rstrip() if head_cols.endswith("\\\\") else head_cols      # the builders differ on a trailing \\
+    bic_delta = bool(res0.get("bic_delta", False))
+    ns = sorted({(b[1]["n_used"] if multi_seed else b[1]["n_folds"]) for b in blocks})
+    n = ns[0] if len(ns) == 1 else f"{ns[0]}$ to ${ns[-1]}"
+    body = []
+    for i, (value, res, gt) in enumerate(blocks):
+        body.append("\\midrule")
+        body.append(f"\\multicolumn{{{ncol}}}{{l}}{{\\textit{{{sc.column}}} $=$ \\textbf{{{value}}}}} \\\\")
+        body.append("\\addlinespace[2pt]")
+        rows = [r.replace("\\midrule", "\\addlinespace[3pt]") if r == "\\midrule" else r for r in res["body_rows"]]
+        if multi_seed and gt:
+            rows.append("\\addlinespace[3pt]")
+            rows.append(gt)
+        body += rows
+    if multi_seed:
+        gaps = ("the seed-matched gaps in test log-likelihood ($\\Delta_{\\mathrm{LL}}$) and in BIC ($\\Delta_{\\mathrm{BIC}}$), "
+                "relative to the strongest baseline in test log-likelihood and to the baseline with the lowest BIC, "
+                "respectively" if bic_delta else
+                "the seed-matched gap in test log-likelihood ($\\Delta$) relative to the strongest baseline")
+        what = (f"Test-set log-likelihood is averaged within a seed across cross-validation folds and BIC is that of a "
+                f"single full-dataset fit; mean $\\pm$ 1 s.d. across ${n}$ seeds, with {gaps}.")
+    else:
+        what = (f"Test-set log-likelihood (mean $\\pm$ 1 s.d. across $n={n}$ cross-validation folds), BIC of a single "
+                f"full-dataset fit, and the difference in test log-likelihood ($\\Delta$) relative to the strongest baseline.")
+    first = (f"Model comparison at $K={target_k}$ for {sc.column} $= {blocks[0][0]}$." if len(blocks) == 1
+             else f"Model comparison at $K={target_k}$ across {sc.what}.")
+    caption = sc.models_caption or (f"{first} {what} The reference row" +
+                                    (" is marked ref." if len(blocks) == 1 else " of each block is marked ref."))
+    foot = []
+    if multi_seed:
+        if any(b[1].get("any_stars") for b in blocks):
+            foot.append(f"\\item[*/**/***] $p<0.05/0.01/0.001$, paired one-sided {sig_test} test across seeds "
+                        f"(row's model better than the block's reference).")
+        foot.append("\\item[] Reference of each block: the strongest baseline in mean test log-likelihood "
+                    + ("($\\Delta_{\\mathrm{LL}}$) and the baseline with the lowest mean BIC ($\\Delta_{\\mathrm{BIC}}$)"
+                       if bic_delta else "") +
+                    "; positive favours the row's model. BIC is a single full-dataset fit per seed, so its s.d. includes "
+                    "optimiser noise as well as dataset variation; the paired difference removes the dataset component.")
+    else:
+        if any(b[1].get("any_sig") for b in blocks):
+            foot.append(f"\\item[*/**/***] $p<0.05/0.01/0.001$ (one-sided Nadeau--Bengio corrected paired $t$-test on "
+                        f"test log-likelihood; $n={n}$ folds).")
+        foot.append("\\item[] Reference of each block: its strongest baseline in mean test log-likelihood (ref.); positive "
+                    "$\\Delta$ favours the row's model. BIC values are point estimates from a single full-dataset fit.")
+    if missing_info:
+        foot.append("\\item[] Not available (not fitted or not evaluated for that run, shown as -- or omitted): " +
+                    "; ".join(f"{sc.column} {v}: {', '.join(m)}" for v, m in missing_info.items()) + ".")
+    if any(gt for _, _, gt in blocks) or any(r.startswith("\\textit{Ground") for b in blocks for r in b[1]["body_rows"]):
+        foot.append("\\item[] Ground truth is an oracle reference (upper bound) and is not tested.")
+    lines = ["\\begin{table}[htbp]", "\\centering", "\\begin{threeparttable}",
+             f"\\caption{{{caption}}}",
+             f"\\label{{{str(sc.models_label).format(name=name, target_k=target_k)}}}",
+             "\\setlength{\\tabcolsep}{5pt}", "\\small",
+             f"\\begin{{tabular}}{{{res0['col_spec']}}}", "\\toprule", head_cols + " \\\\", *body,
+             "\\bottomrule", "\\end{tabular}",
+             "\\begin{tablenotes}\\footnotesize", *foot, "\\end{tablenotes}",
+             "\\end{threeparttable}", "\\end{table}", ""]
+    return "\n".join(lines)
+
+
+def run_sweep_models(cfg, name, sc, runs, multi, seeds_req, seed, target_k, out):
+    """The all-models table of a sweep, from the same builders as the model-comparison tables. Never stops the sweep."""
+    t = table_cfg(cfg)
+    alpha = float(_pick(t.alpha, cfg.stats.bic_alpha))
+    sig_test, bic_delta = str(t.sig_test), bool(t.bic_delta)
+    blocks, notes, left_out, missing_info = [], [], [], {}
+    if sc.models_values:
+        want = [str(v) for v in sc.models_values]
+        sel = {v: r for v, r in runs.items() if v in want or any(_sweep_same_value(v, w) for w in want)}
+        unknown = [w for w in want if not any(_sweep_same_value(v, w) for v in runs)]
+        if unknown:
+            print(f"[warn]  models_values {unknown} are not keys of sweeps.{name}.runs ({list(runs)})")
+        runs = sel
+    for value, run in runs.items():
+        try:
+            if multi:
+                reports, bics = {}, {}
+                for s in _sweep_seed_names(run, seeds_req):
+                    try:
+                        sdir = _sweep_seed_dir(run, s)
+                    except (FileNotFoundError, ValueError):
+                        continue
+                    reports[s] = sdir / "report_statistics.csv"
+                    b = _sweep_bic_path(sdir, run, s)
+                    if b is not None:
+                        bics[s] = b
+                res = build_multi_seed_table(reports, bics, target_k, alpha=alpha, sig_test=sig_test,
+                                             bic_delta=bic_delta, with_best=False, mc3=bool(sc.models_mc3),
+                                             lenient=True)
+                gt = _sweep_gt_row_multi(reports, bics, res["used_seeds"], target_k, bic_delta)
+            else:
+                sdir = _sweep_seed_dir(run, seed)
+                b = _sweep_bic_path(sdir, run, seed)           # None = no BIC file: BIC shown as --
+                res = build_single_seed_table(sdir / "report_statistics.csv", b, target_k, alpha=alpha,
+                                              is_synthetic=True, with_best=False, mc3=bool(sc.models_mc3),
+                                              lenient=True)
+                gt = None
+        except Exception as e:
+            print(f"[WARN]  models table: {sc.column} {value} is LEFT OUT: {type(e).__name__}: {e}")
+            left_out.append(f"{value} ({type(e).__name__}: {e})")
+            continue
+        blocks.append((value, res, gt))
+        na = list(res.get("bic_na", []))
+        lack = list(res.get("dropped", [])) + (["BIC (no BIC_statistics.csv or no rows)"] if res.get("no_bic") else
+                                               [f"BIC of {', '.join(na)}"] if na else [])
+        if lack:
+            missing_info[value] = lack
+            print(f"[note]  models table, {sc.column} {value}: not available in this run -> {', '.join(lack)}")
+        ref = f"strongest baseline: {res['strongest']}" + (f", lowest-BIC baseline: {res['strongest_bic']}"
+                                                          if res.get("strongest_bic") else "")
+        notes.append(f"{sc.column} {value}: {ref}")
+        print(f"        models table {sc.column} {value}: {ref}")
+    if not blocks:
+        print(f"[skip]  models table of sweeps.{name}: no run could be built")
+        return None
+    if left_out:
+        print(f"[WARN]  models table: {len(left_out)} of {len(runs)} values are NOT in the table: "
+              + "; ".join(left_out))
+    print(f"        models table: {len(blocks)} of {len(runs)} values shown: {[b[0] for b in blocks]}")
+    latex = build_sweep_models_table(name, sc, blocks, target_k, multi, sig_test, alpha, missing_info)
+    header = [f"generated by generate_vec_plot.py: all-models sweep table '{name}' (K={target_k}, alpha={alpha}, "
+              f"test = {sig_test})", f"{'seeds: ' + str(seeds_req) if multi else 'seed: ' + str(seed)}"] + notes + \
+             [f"LEFT OUT {x}" for x in left_out] + [f"not available, {v}: {', '.join(m)}" for v, m in missing_info.items()]
+    tex = _tbl_write(out / str(sc.models_file).format(name=name, target_k=target_k), latex, header)
+    print(f"[table] {tex}")
+    return tex
 
 
 def run_sweep(cfg, name, sc_node):
@@ -6009,31 +6380,61 @@ def run_sweep(cfg, name, sc_node):
         raise ValueError(f"sweeps.{name}: give `seed:` (one seed, same in every run) or `seeds:` (a list, or all)")
     multi = bool(seeds_req)
 
+    bic_models = [str(m) for m in sc.bic_models]
+    bic_alpha = float(sc.bic_alpha if sc.bic_alpha is not None else cfg.stats.bic_alpha)
+    bic_missing = []
+
+    def _agg_bic(value, per_seed_bic):
+        """per_seed_bic = [{model: BIC}] -> ({model: mean}, {model: sd or None}); missing -> empty."""
+        if not per_seed_bic:
+            bic_missing.append(str(value))
+            return {}, {}
+        keys = sorted({k for b in per_seed_bic for k in b})
+        mean = {k: float(np.mean([b[k] for b in per_seed_bic if k in b])) for k in keys}
+        sd = ({k: float(np.std([b[k] for b in per_seed_bic if k in b], ddof=1)) for k in keys
+               if sum(k in b for b in per_seed_bic) > 1} if len(per_seed_bic) > 1 else {})
+        return mean, sd
+
     rows, per_seed_rows = [], []
     print(f"[sweep {name}] K={target_k}, {'seeds ' + str(seeds_req) if multi else 'seed ' + str(seed)}, {len(runs)} runs")
     for value, run in runs.items():
         if multi:
             names = _sweep_seed_names(run, seeds_req)
-            means = []
+            means, bics = [], []
             for s in names:
                 try:
-                    d = _sweep_fold_deltas(_sweep_seed_dir(run, s), target_k)
+                    sdir = _sweep_seed_dir(run, s)
+                    d = _sweep_fold_deltas(sdir, target_k)
                 except (FileNotFoundError, ValueError) as e:
                     print(f"        {value}: seed {s} skipped: {e}")
                     continue
                 means.append(float(d.mean()))
+                b = _sweep_bic_one(sdir, run, s, target_k, bic_alpha, bic_models) if sc.bic else None
+                if b:
+                    bics.append(b)
                 per_seed_rows.append(dict(value=value, seed=s, delta_mean_over_folds=float(d.mean()),
-                                          n_folds=len(d)))
+                                          n_folds=len(d), **{f"bic_{k}": v for k, v in (b or {}).items()}))
             if len(means) < 2:
                 raise ValueError(f"sweeps.{name}: {value}: need at least 2 usable seeds, got {len(means)} ({run})")
             r = dict(value=value, mean=float(np.mean(means)), sd=float(np.std(means, ddof=1)), n=len(means))
+            if sc.bic:
+                r["bic"], r["bic_sd"] = _agg_bic(value, bics)
+                if bics and len(bics) != len(means):
+                    print(f"        {value}: BIC from {len(bics)} of {len(means)} seeds")
         else:
-            d = _sweep_fold_deltas(_sweep_seed_dir(run, seed), target_k)
+            sdir = _sweep_seed_dir(run, seed)
+            d = _sweep_fold_deltas(sdir, target_k)
             r = dict(value=value, mean=float(d.mean()), sd=float(d.std(ddof=1)), n=len(d))
+            if sc.bic:
+                b = _sweep_bic_one(sdir, run, seed, target_k, bic_alpha, bic_models)
+                r["bic"], r["bic_sd"] = _agg_bic(value, [b] if b else [])
         rows.append(r)
         print(f"        {sc.column} {value}: Delta = {r['mean']:+.4f} +- {r['sd']:.4f}  (n={r['n']} {'seeds' if multi else 'folds'})")
     if len({r["n"] for r in rows}) > 1:
         print(f"[note]  the runs do not all have the same n: {[(r['value'], r['n']) for r in rows]}")
+    if sc.bic and bic_missing:
+        print(f"[note]  no BIC_statistics.csv for {', '.join(bic_missing)}" +
+              ("  -> no BIC columns" if len(bic_missing) == len(rows) else "  -> shown as --"))
 
     latex, rows, peak = build_sweep_table(name, sc, rows, target_k, multi)
     first_run = Path(next(iter(runs.values()))).expanduser()
@@ -6043,8 +6444,13 @@ def run_sweep(cfg, name, sc_node):
              [f"{sc.column} {r['value']}: {runs[r['value']]}" for r in rows]
     tex = _tbl_write(out / str(sc.file).format(name=name, target_k=target_k), latex, header)
     print(f"[table] {tex}")
+    if sc.models:
+        run_sweep_models(cfg, name, sc, runs, multi, seeds_req, seed, target_k, out)
     if table_cfg(cfg).save_csv:
-        pd.DataFrame(rows).to_csv(tex.with_suffix(".csv"), index=False)
+        flat = [{**{k: v for k, v in r.items() if k not in ("bic", "bic_sd")},
+                 **{f"bic_{k}": v for k, v in r.get("bic", {}).items()},
+                 **{f"bic_{k}_sd": v for k, v in r.get("bic_sd", {}).items()}} for r in rows]
+        pd.DataFrame(flat).to_csv(tex.with_suffix(".csv"), index=False)
         print(f"[table] {tex.with_suffix('.csv')}")
         if per_seed_rows:
             ps = tex.with_name(tex.stem + "_per_seed.csv")
