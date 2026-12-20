@@ -48,8 +48,8 @@
 # These are normally given on the command line (--root, --seed, --seeds, --out);
 # you can also write them here, then the command is just:  python generate_vec_plot.py
 # (anything given on the command line wins over the yaml).
-run_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/bayern_munich/formation_3421_3511/ball_possession_trajectories # --root   the folder that contains the <seed>/ sub-folders
-seed: 69         # --seed   seed to plot (figures + single-seed table)
+run_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/chelsea_FCW/formation_size_3 # --root   the folder that contains the <seed>/ sub-folders
+seed: 5         # --seed   seed to plot (figures + single-seed table)
 seeds: null          # --seeds  multi-seed table:  all  |  55  |  [55, 56, 57]   (null = no multi-seed table)
 out_dir: /home/rondeaua/PhD_AR/STAGE_1/HyperDynamics/experiments/HMM/paper_experiments/plots/empirical       # --out
 mode: emp         # auto | synth | emp
@@ -64,7 +64,7 @@ stats:
 # =============================================================================
 tables:
   enabled: true        # false = figures only
-  target_k: 4       # K of the first HMM row.  null = true K (rows of T.npy) for a synthetic run;
+  target_k: 3       # K of the first HMM row.  null = true K (rows of T.npy) for a synthetic run;
                        # empirical runs need it: --target-k 4  (the expected K, e.g. 4 for a 4-4-2)
   alpha: null          # Laplace alpha of the MC1/MC2/MC3 rows; null = stats.bic_alpha
   k_label: null        # wording in the caption; null = "true $K$" (synthetic) / "expected $K$" (empirical)
@@ -175,8 +175,8 @@ synth:
 #  EMPIRICAL  (StatsBomb possessions)
 # =============================================================================
 emp:
-  K_true: 4         # null = ceiling K: largest K whose full-data HMM BIC <= every baseline (same rule as the dagger K of the table)
-  K_fit: 4         # null = K_true: K at which B, S, T are averaged over folds
+  K_true: 3         # null = ceiling K: largest K whose full-data HMM BIC <= every baseline (same rule as the dagger K of the table)
+  K_fit: 3         # null = K_true: K at which B, S, T are averaged over folds
   k_folds: null        # null = number of fold folders found for K_fit
 
   panel:

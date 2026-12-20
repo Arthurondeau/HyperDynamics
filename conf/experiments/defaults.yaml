@@ -2,13 +2,13 @@ experiment_type: Empirical_HMM_MLE # Type of experiment to run choose among the 
 
 HMM_MLE:
   params:
-    #folds_seeds: [66] # Number of seed to test 
+    seeds: [55] # List of seeds to test
     n_folds: 10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
     K: 15 # For training and visualizing heatmaps
-    K_range: [0,40] #[1,25]
+    K_range: [1,25] # Range of K to test
     K_step: 5
-    n_iter_hmm: 1000
+    n_iter_hmm: 1000 
     n_iter_sb: 1000
     lr_T: 0.05
     lr_S: 0.05
@@ -28,17 +28,18 @@ HMM_MLE:
     alpha: 0.5
     ratio_traj: 1 
     MAX_COMBOS_PER_EM: 10
-    N_walks: 4000
+    N_walks: 200
     walk_type: NMC
     walk_length: 30
     p_stay: 0.35
 
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/synthetic/WS_heterogeneous_R_normal_test/NMC/55
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/synthetic/WS_homogeneous_R_normal_test/NMC/55
 
 Empirical_HMM_MLE:
   type: football #{football,cables}
   params:
     events_folder_path: /home/rondeaua/PhD_AR/STAGE_1/statsbomb/open-data/data/events/
+    seeds: [69] # List of seeds to test
     n_folds: 10 #10 # Number of k-folds for each seed
     # Model Architecture and Hyperparameters
     K: 3 # For training and visualizing heatmaps
@@ -46,8 +47,8 @@ Empirical_HMM_MLE:
     K_step: 2
     n_iter_hmm: 1000
     n_iter_sb: 1000
-    lr_T: 0.01 # learning rate for affinity matrix T
-    lr_S: 0.01 # learning rate for acceptance matrix S
+    lr_T: 0.05 # learning rate for affinity matrix T
+    lr_S: 0.05 # learning rate for acceptance matrix S
     lam_S: 0
     lam_T: 0
 
@@ -65,12 +66,12 @@ Empirical_HMM_MLE:
     start_index: 0
     max_length: 30
     beam_width: 1
-    target_formation: 422 # Target formation to analyze
+    target_formation: [3421,3511] # Target formation to analyze
     use_roles: True
     own_possession_only: False  # False to extract sequences of roles interacting with the ball, True to extract sequences of roles interacting with the ball only when the target team is in possession
     max_matches: 40000
     target_team_name: Atlético Madrid # Target team name to analyze
-  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/bayern_munich/formation_442/ball_possession_trajectories/96
+  output_path: ${hydra:runtime.cwd}/experiments/HMM/paper_experiments/bayern_munich/formation_3421_3511/69
 
 
 

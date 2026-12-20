@@ -16,7 +16,7 @@ def main(cfg: DictConfig):
             H, 
             cfg,
             experiment_type = experiment_type,
-            seeds = rng.integers(1,100,1).tolist(),
+            seeds = cfg['experiments'][experiment_type]['params']['seeds'],
         )
 
     elif experiment_type == 'Empirical_HMM_MLE':
@@ -24,7 +24,7 @@ def main(cfg: DictConfig):
             run_HMM_MLE_Emp(
             cfg,
             experiment_type = experiment_type,
-            seeds = rng.integers(1,100,1).tolist(),
+            seeds = cfg['experiments'][experiment_type]['params']['seeds'],
 
         )          
     else:

@@ -2481,7 +2481,7 @@ def plot_robust_data_driven_clusters_S(S_mean, S_std, node_map, k_folds, ax=None
                 cbar_kws={'pad': 0.02})
 
     cbar = ax.collections[0].colorbar
-    cbar.set_label(r'Mean Assignment Probability ($\bar{S}_{v,e}$)', labelpad=10)
+    cbar.set_label(r'Mean Acceptance Probability ($\bar{S}_{v,e}$)', labelpad=10)
 
     ax.set_xticks(np.arange(n_V) + 0.5)
     ax.set_yticks(np.arange(n_E) + 0.5)
